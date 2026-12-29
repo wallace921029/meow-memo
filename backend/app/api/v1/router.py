@@ -1,0 +1,15 @@
+from __future__ import annotations
+
+from fastapi import APIRouter
+
+from app.api.v1 import admin, auth, memories, note_groups, notes, search, settings, trash
+
+api_router = APIRouter(prefix="/api/v1")
+api_router.include_router(auth.router)
+api_router.include_router(admin.router)
+api_router.include_router(note_groups.router)
+api_router.include_router(notes.router)
+api_router.include_router(memories.router)
+api_router.include_router(search.router)
+api_router.include_router(trash.router)
+api_router.include_router(settings.router)

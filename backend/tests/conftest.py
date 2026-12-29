@@ -1,0 +1,70 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator
+
+import httpx
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core import database
+from app.main import create_app
+from app.mcp.server import mcp_server
+
+
+@pytest_asyncio.fixture
+async def client() -> AsyncGenerator[httpx.AsyncClient, None]:
+    test_engine = database.build_engine("sqlite+aiosqlite:///:memory:")
+    test_session_maker = async_sessionmaker(
+        bind=test_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+
+    orig_engine = database.engine
+    orig_session_local = database.AsyncSessionLocal
+    database.engine = test_engine
+    database.AsyncSessionLocal = test_session_maker
+
+    await database.init_db(test_engine)
+
+    app = create_app()
+    started = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def _run_mcp_lifespan() -> None:
+        async with mcp_server.session_manager.run():
+            started.set()
+            await stop.wait()
+
+    lifespan_task = asyncio.create_task(_run_mcp_lifespan())
+    await started.wait()
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            yield ac
+    finally:
+        stop.set()
+        await lifespan_task
+        await test_engine.dispose()
+        database.engine = orig_engine
+        database.AsyncSessionLocal = orig_session_local
+
+
+async def register_and_headers(
+    client: httpx.AsyncClient,
+    username: str,
+    email: str,
+    password: str = "secret123",
+    invite_code: str | None = None,
+) -> tuple[dict[str, str], dict]:
+    _ = username  # kept for call-site clarity; registration only requires email + password
+    payload: dict[str, str] = {"email": email, "password": password}
+    if invite_code is not None:
+        payload["invite_code"] = invite_code
+    resp = await client.post("/api/v1/auth/register", json=payload)
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    return {"Authorization": f"Bearer {body['access_token']}"}, body

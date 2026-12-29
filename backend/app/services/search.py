@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+import logging
+import re
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import utcnow
+from app.models.models import EmbeddingRecord, Memory, Note
+from app.schemas.search import SearchHit, SearchRequest, SearchResponse
+from app.services.embedding import (
+    build_model_signature,
+    cosine_similarity,
+    fetch_embedding,
+    get_active_embedding_credentials,
+    unpack_vector,
+)
+from app.services.memories import is_memory_expired
+
+logger = logging.getLogger(__name__)
+
+
+def _tokenize_query(query: str) -> list[str]:
+    cleaned = query.strip().lower()
+    if not cleaned:
+        return []
+    parts = [p for p in re.split(r"\s+", cleaned) if p]
+    tokens: list[str] = [cleaned]
+    for p in parts:
+        if p not in tokens:
+            tokens.append(p)
+    return tokens
+
+
+def _keyword_score(query: str, title: str, content: str, tags: list[str]) -> float:
+    q_lower = query.strip().lower()
+    if not q_lower:
+        return 0.0
+    title_l = title.lower()
+    content_l = content.lower()
+    tags_l = [t.lower() for t in tags]
+
+    score = 0.0
+    if q_lower in title_l:
+        score += 1.0 if title_l == q_lower else 0.75
+    if any(q_lower in t for t in tags_l):
+        score += 0.55
+    if q_lower in content_l:
+        occurrences = min(content_l.count(q_lower), 5)
+        score += 0.4 + occurrences * 0.06
+
+    tokens = _tokenize_query(query)
+    if len(tokens) > 1:
+        sub_tokens = tokens[1:]
+        matched = 0
+        for tok in sub_tokens:
+            if tok in title_l or tok in content_l or any(tok in t for t in tags_l):
+                matched += 1
+        if matched:
+            score += 0.45 * (matched / len(sub_tokens))
+
+    return min(score, 1.0)
+
+
+def _extract_snippet(content: str, query: str, max_len: int = 180) -> str:
+    compact = " ".join(content.strip().split())
+    if not compact:
+        return ""
+    idx = compact.lower().find(query.strip().lower())
+    if idx == -1:
+        return compact[: max_len - 1] + "…" if len(compact) > max_len else compact
+    start = max(0, idx - 50)
+    end = min(len(compact), idx + max_len - 50)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(compact) else ""
+    return f"{prefix}{compact[start:end]}{suffix}"
+
+
+async def unified_search(
+    db: AsyncSession, tenant_id: str, req: SearchRequest
+) -> SearchResponse:
+    now = utcnow()
+    query = req.query.strip()
+
+    # Load candidate notes and memories for this tenant
+    notes: list[Note] = []
+    if req.scope in ("all", "notes"):
+        stmt = select(Note).where(Note.tenant_id == tenant_id, Note.deleted_at.is_(None))
+        if req.note_group_id:
+            stmt = stmt.where(Note.group_id == req.note_group_id)
+        notes = list((await db.execute(stmt)).scalars().all())
+        if req.tag:
+            tl = req.tag.strip().lower()
+            notes = [n for n in notes if any(t.lower() == tl for t in (n.tags or []))]
+
+    memories: list[Memory] = []
+    if req.scope in ("all", "memories"):
+        stmt = select(Memory).where(
+            Memory.tenant_id == tenant_id,
+            Memory.deleted_at.is_(None),
+            Memory.status == "active",
+        )
+        if req.memory_tier:
+            stmt = stmt.where(Memory.tier == req.memory_tier)
+        raw_memories = list((await db.execute(stmt)).scalars().all())
+        for m in raw_memories:
+            if is_memory_expired(m, now):
+                continue
+            if req.tag:
+                tl = req.tag.strip().lower()
+                if not any(t.lower() == tl for t in (m.tags or [])):
+                    continue
+            memories.append(m)
+
+    # Attempt semantic embedding if tenant configured & enabled it
+    search_mode = "keyword"
+    fallback_reason: str | None = None
+    query_vec: list[float] | None = None
+    embed_map: dict[tuple[str, str], list[float]] = {}
+
+    creds = await get_active_embedding_credentials(db, tenant_id)
+    if creds is None:
+        fallback_reason = "embedding_not_configured"
+    else:
+        cfg, api_key = creds
+        model_sig = build_model_signature(cfg)
+        try:
+            query_vec = await fetch_embedding(
+                base_url=cfg.base_url,
+                api_key=api_key,
+                model=cfg.model,
+                text=query,
+                dimensions=cfg.dimensions,
+                timeout=10.0,
+            )
+            emb_res = await db.execute(
+                select(EmbeddingRecord).where(
+                    EmbeddingRecord.tenant_id == tenant_id,
+                    EmbeddingRecord.model_signature == model_sig,
+                )
+            )
+            for rec in emb_res.scalars().all():
+                if rec.dimensions == len(query_vec):
+                    embed_map[(rec.target_type, rec.target_id)] = unpack_vector(
+                        rec.vector_bytes, rec.dimensions
+                    )
+            search_mode = "hybrid"
+        except Exception as exc:
+            logger.warning("Semantic search failed for tenant %s, falling back to keyword: %s", tenant_id, exc)
+            search_mode = "keyword"
+            fallback_reason = f"embedding_error: {exc}"
+
+    hits: list[SearchHit] = []
+
+    for note in notes:
+        kw = _keyword_score(query, note.title, note.content, list(note.tags or []))
+        sem = 0.0
+        if query_vec is not None:
+            vec = embed_map.get(("note", note.id))
+            if vec is not None:
+                sem = max(0.0, cosine_similarity(query_vec, vec))
+
+        if search_mode == "hybrid":
+            final_score = 0.65 * sem + 0.35 * kw
+            if kw == 0.0 and sem < 0.25:
+                continue
+        else:
+            final_score = kw
+            if final_score <= 0.0:
+                continue
+
+        hits.append(
+            SearchHit(
+                resource_type="note",
+                id=note.id,
+                title=note.title,
+                snippet=_extract_snippet(note.content, query),
+                score=round(final_score, 4),
+                tags=list(note.tags or []),
+                note_type=note.note_type,
+                group_id=note.group_id,
+                updated_at=note.updated_at,
+            )
+        )
+
+    for mem in memories:
+        title = mem.summary or f"[{mem.tier.upper()}] {mem.content[:48]}"
+        kw = _keyword_score(query, mem.summary or "", mem.content, list(mem.tags or []))
+        sem = 0.0
+        if query_vec is not None:
+            vec = embed_map.get(("memory", mem.id))
+            if vec is not None:
+                sem = max(0.0, cosine_similarity(query_vec, vec))
+
+        if search_mode == "hybrid":
+            final_score = 0.65 * sem + 0.35 * kw
+            if kw == 0.0 and sem < 0.25:
+                continue
+        else:
+            final_score = kw
+            if final_score <= 0.0:
+                continue
+
+        # Slight importance boost (up to +0.06)
+        final_score = min(1.0, final_score + (mem.importance - 3) * 0.015)
+
+        hits.append(
+            SearchHit(
+                resource_type="memory",
+                id=mem.id,
+                title=title,
+                snippet=_extract_snippet(mem.content, query),
+                score=round(final_score, 4),
+                tags=list(mem.tags or []),
+                tier=mem.tier,
+                updated_at=mem.updated_at,
+            )
+        )
+
+    hits.sort(key=lambda h: (h.score, h.updated_at), reverse=True)
+    limited = hits[: req.limit]
+
+    return SearchResponse(
+        query=query,
+        search_mode=search_mode,  # type: ignore[arg-type]
+        fallback_reason=fallback_reason if search_mode == "keyword" else None,
+        total=len(hits),
+        hits=limited,
+    )

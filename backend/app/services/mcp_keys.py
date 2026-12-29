@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+from datetime import timedelta
+
+from fastapi import HTTPException
+from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import ensure_utc, utcnow
+from app.core.security import VALID_MCP_SCOPES, generate_mcp_api_key, hash_mcp_api_key
+from app.models.models import McpApiKey
+from app.schemas.settings import McpApiKeyCreate, McpApiKeyCreatedOut, McpApiKeyOut
+from app.services.audit import ActorContext, record_audit
+
+
+def to_key_out(key: McpApiKey) -> McpApiKeyOut:
+    return McpApiKeyOut(
+        id=key.id,
+        name=key.name,
+        key_prefix=key.key_prefix,
+        scopes=list(key.scopes or []),
+        last_used_at=ensure_utc(key.last_used_at),
+        expires_at=ensure_utc(key.expires_at),
+        revoked_at=ensure_utc(key.revoked_at),
+        created_at=ensure_utc(key.created_at) or key.created_at,
+    )
+
+
+async def list_mcp_keys(db: AsyncSession, tenant_id: str) -> list[McpApiKeyOut]:
+    res = await db.execute(
+        select(McpApiKey)
+        .where(McpApiKey.tenant_id == tenant_id)
+        .order_by(desc(McpApiKey.created_at))
+    )
+    return [to_key_out(k) for k in res.scalars().all()]
+
+
+async def create_mcp_key(
+    db: AsyncSession, actor: ActorContext, data: McpApiKeyCreate
+) -> McpApiKeyCreatedOut:
+    scopes = list(dict.fromkeys(s for s in data.scopes if s in VALID_MCP_SCOPES))
+    if not scopes:
+        raise HTTPException(status_code=400, detail="至少需要选择一个有效的权限 Scope")
+
+    raw_key, key_prefix, key_hash = generate_mcp_api_key()
+    expires_at = (
+        utcnow() + timedelta(days=data.expires_in_days) if data.expires_in_days else None
+    )
+
+    record = McpApiKey(
+        tenant_id=actor.tenant_id,
+        name=data.name.strip(),
+        key_prefix=key_prefix,
+        key_hash=key_hash,
+        scopes=scopes,
+        expires_at=expires_at,
+    )
+    db.add(record)
+    await db.flush()
+    await record_audit(
+        db,
+        actor,
+        "create_mcp_key",
+        "mcp_api_key",
+        record.id,
+        f"创建 MCP API Key「{record.name}」({', '.join(scopes)})",
+    )
+    await db.commit()
+    await db.refresh(record)
+
+    return McpApiKeyCreatedOut(
+        **to_key_out(record).model_dump(),
+        raw_key=raw_key,
+    )
+
+
+async def revoke_mcp_key(db: AsyncSession, actor: ActorContext, key_id: str) -> None:
+    res = await db.execute(
+        select(McpApiKey).where(McpApiKey.id == key_id, McpApiKey.tenant_id == actor.tenant_id)
+    )
+    record = res.scalar_one_or_none()
+    if not record:
+        raise HTTPException(status_code=404, detail="API Key 不存在")
+    if record.revoked_at is None:
+        record.revoked_at = utcnow()
+        await record_audit(
+            db, actor, "revoke_mcp_key", "mcp_api_key", record.id, f"吊销 MCP API Key「{record.name}」"
+        )
+        await db.commit()
+
+
+async def authenticate_mcp_key(db: AsyncSession, raw_key: str) -> ActorContext | None:
+    if not raw_key or not raw_key.strip():
+        return None
+    key_hash = hash_mcp_api_key(raw_key.strip())
+    res = await db.execute(select(McpApiKey).where(McpApiKey.key_hash == key_hash))
+    record = res.scalar_one_or_none()
+    if record is None:
+        return None
+    if record.revoked_at is not None:
+        return None
+    now = utcnow()
+    exp = ensure_utc(record.expires_at)
+    if exp is not None and exp <= now:
+        return None
+
+    record.last_used_at = now
+    await db.commit()
+    return ActorContext(
+        tenant_id=record.tenant_id,
+        actor_type="mcp",
+        api_key_id=record.id,
+        api_key_name=record.name,
+        scopes=list(record.scopes or []),
+    )

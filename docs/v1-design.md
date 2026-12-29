@@ -1,0 +1,284 @@
+# Meow Memo v1 产品与技术设计方案
+
+> 面向人类与 AI Agent 协同使用的多租户笔记与分层记忆系统。
+
+---
+
+## 1. 产品定位与 v1 目标
+
+**Meow Memo** 由两大核心模块和一套面向 AI Agent 的 MCP 接口组成：
+
+1. **笔记（Notes）**：面向人类阅读与沉淀的完整文档，支持 Markdown (`.md`) 与纯文本 (`.txt`)，具备多级树形分组、标签、导入导出和回收站保护。
+2. **记忆（Memories）**：面向人机共享的高密度原子化上下文条目，分为 **短期 / 中期 / 长期** 三层，支持 TTL 过期管理、来源标记，以及由人类或 AI 触发的提炼升级流转。
+3. **MCP 接口（Streamable HTTP）**：提供标准 MCP Tools & Resources，使外部 AI Agent（如 Claude Desktop、Cursor、Windsurf、自定义 Agent）能在细粒度权限与审计保护下安全读写用户的笔记与记忆。
+
+### v1 核心架构特性
+
+- **多租户隔离**：账号级多租户（`1 Account = 1 Tenant`），所有业务表严格按 `tenant_id`（即 `user_id`）隔离。
+- **双数据库可切换**：通过环境变量 `DATABASE_URL` 自由切换 **SQLite**（默认轻量开箱）与 **PostgreSQL**（生产扩展）。
+- **渐进式语义检索**：允许每个账户自行配置 OpenAI-compatible Embedding 模型（如 `openrouter.ai`），配置后自动启用语义/混合检索；未配置或外部接口异常时无感降级为纯文本关键词检索。
+- **AI 操作安全可控**：多把精细权限 MCP API Key、写操作标注来源、全量 MCP 审计日志、删除一律进入回收站软删除。
+
+### v1 明确非目标（Non-Goals）
+
+- 不包含团队/组织协作、成员邀请与复杂 RBAC 权限。
+- 后端 v1 不内置 LLM 自动定时总结任务（记忆提炼由用户手动或外部 AI Agent 通过 MCP 工具触发）。
+- 不做所见即所得块级富文本编辑器（v1 专注高质量 Markdown 编辑/分屏/预览与 TXT 纯文本体验）。
+- 不做实时多人协同编辑（CRDT/OT）。
+
+---
+
+## 2. 系统架构总览
+
+```mermaid
+flowchart TB
+    subgraph Clients["客户端"]
+        Web["Web 前端\nReact 19 + Vite 8 + Tailwind v4 + shadcn/ui"]
+        Agent["外部 AI Agent\n(Cursor / Claude / 自定义 Agent)"]
+    end
+
+    subgraph Backend["Python 后端 (FastAPI, Port 8000)"]
+        REST["REST API\n/api/v1/* (JWT 鉴权)"]
+        MCP["MCP Server\n/mcp (Streamable HTTP + API Key 鉴权)"]
+        Service["核心领域服务层\nAuth / Notes / Memories / Search / Audit"]
+        Embed["Embedding 适配器\n(OpenAI-compatible / 自动降级)"]
+        ORM["SQLAlchemy 2.0 Async + Alembic"]
+    end
+
+    subgraph Storage["可切换数据库"]
+        SQLite["SQLite (aiosqlite)\n默认本地开箱"]
+        PG["PostgreSQL (asyncpg)\n生产部署"]
+    end
+
+    External["用户配置的 Embedding 服务\n(如 OpenRouter / OpenAI)"]
+
+    Web -->|HTTP/JSON| REST
+    Agent -->|MCP Streamable HTTP| MCP
+    REST --> Service
+    MCP --> Service
+    Service --> Embed
+    Service --> ORM
+    Embed -.可选调用.-> External
+    ORM --> SQLite
+    ORM --> PG
+```
+
+---
+
+## 3. 核心模块功能设计
+
+### 3.1 账号与多租户隔离
+
+- 支持邮箱/用户名注册、登录、登出、修改密码。
+- Web 端使用 JWT（Access Token + Refresh Token）认证。
+- 后端通过统一的依赖注入获取 `current_tenant_id`，所有 Repository 查询强制附带 `WHERE tenant_id = :tenant_id`，杜绝跨租户越权。
+
+### 3.2 笔记模块（Notes）
+
+- **格式支持**：
+  - `md`（Markdown）：支持「纯编辑 / 左右分屏 / 纯预览」三种模式切换，支持 GFM（表格、任务列表、代码高亮）。
+  - `txt`（纯文本）：纯净等宽/无格式文本编辑体验。
+- **组织方式**：
+  - **多级树形分组**：支持创建/重命名/移动/删除分组（删除分组时可选择将子笔记移至未分组或连同软删除）。
+  - **标签系统**：每篇笔记支持多个标签，支持按分组、标签、格式（`.md` / `.txt`）组合筛选。
+  - **置顶**：支持常用笔记置顶。
+- **导入导出**：
+  - 支持上传单个或多个 `.md` / `.txt` 文件导入为笔记（保留文件名作为标题，按扩展名自动识别类型）。
+  - 支持单篇导出为 `.md` / `.txt`，以及按分组或全量导出为 `.zip`。
+- **软删除与回收站**：
+  - 删除笔记仅写入 `deleted_at`，进入回收站；支持一键恢复或彻底清除。
+
+### 3.3 记忆模块（Memories）
+
+每条记忆为一条**原子化短文本条目**，按生命周期分为三层：
+
+| 层级 | 枚举值 | 定位与典型内容 | 默认 TTL / 生命周期 |
+| --- | --- | --- | --- |
+| **短期记忆** | `short` | 当前对话/近期任务上下文、临时想法、待确认事项 | 默认 7 天过期（可自定义天数或设为不过期），过期后自动归入 `archived` 或待清理区 |
+| **中期记忆** | `mid` | 阶段性项目背景、近期决策结论、进行中的工作流约定 | 默认不过期（可选设过期时间），适合按项目/主题周期维护 |
+| **长期记忆** | `long` | 个人长期偏好、身份画像、通用原则、长期有效事实 | 永不过期，作为 AI 长期上下文基石 |
+
+#### 记忆条目核心属性
+- `content`：记忆正文（原子化短文本）
+- `summary`（可选）：一句话标题/摘要，便于列表快速扫读
+- `tier`：`short` | `mid` | `long`
+- `importance`：重要度 `1 ~ 5`（默认 `3`）
+- `tags`：字符串标签列表（如 `preference`、`project:meow-memo`、`coding`）
+- `expires_at`：过期时间（短期记忆默认 `now + 7d`，中期/长期默认 `NULL`）
+- `status`：`active`（生效中）| `promoted`（已提炼升级）| `archived`（已归档/过期）
+- `linked_note_id`（可选）：关联到某篇笔记，打通「记忆 ↔ 文档」
+- `promoted_from_ids`（可选）：记录该记忆由哪些低层级记忆提炼合并而来（形成可追溯的演化链路）
+- `source_type` / `source_label`：来源标记（`human` 或 `mcp:<key_name>`），在界面清晰区分人工写入与 AI 写入
+- `access_count` / `last_accessed_at`：被 AI 检索命中次数与最近命中时间，辅助判断记忆价值
+
+#### 分层流转机制（提炼与升级）
+1. **单条直接升级**：用户或 AI 可将一条 `short` 记忆直接升级为 `mid` 或 `long`（自动清除或调整过期时间）。
+2. **多条合并提炼（Distill / Promote）**：选中多条 `short`（或 `mid`）记忆，生成一条精炼后的 `mid` / `long` 记忆；新记忆通过 `promoted_from_ids` 记录原条目 ID，原条目自动标记为 `promoted`（保留可追溯，不再干扰默认活跃检索）。
+3. **过期处理**：超过 `expires_at` 的短期记忆不再进入默认活跃检索，前端提供「已过期 / 待整理」视图，用户可选择「延期 / 提炼升级 / 归档 / 删除」。
+
+### 3.4 检索系统与可选 Embedding 配置
+
+#### 配置方式（按账户隔离）
+在设置页提供「语义检索（Embedding）」配置项：
+- `base_url`：OpenAI-compatible 接口地址（例如 `https://openrouter.ai/api/v1`）
+- `api_key`：用户密钥（后端使用 `APP_SECRET_KEY` 派生密钥通过 Fernet 加密落库，前端永不回传明文）
+- `model`：Embedding 模型名（例如 `openai/text-embedding-3-small`、`baai/bge-m3` 等）
+- `is_enabled`：开关
+- 操作按钮：**测试连接**、**一键重建向量索引**（在首次启用或更换模型后后台异步重建当前租户所有笔记与记忆的向量）。
+
+#### 检索与降级策略
+- **未配置 / 已关闭 / 外部接口调用失败**：自动无感降级为**纯文本关键词检索**（匹配标题、正文、摘要、标签，兼容 SQLite 与 PostgreSQL，并在响应中返回 `search_mode: "keyword"`）。
+- **已启用且 Embedding 可用**：
+  - 写入/更新笔记或记忆时，异步（或快速内联+失败容错）计算并缓存文本向量；
+  - 检索时将 Query 向量化，与当前租户缓存向量计算余弦相似度，并与关键词匹配得分进行**混合融合排序（Hybrid Ranking）**，返回 `search_mode: "hybrid"`；
+  - 若当次 Query 向量化超时或报错，立即回退到关键词检索，保证搜索永不中断。
+- **双库向量兼容设计**：
+  - v1 使用通用 `embeddings` 表（以紧凑 `float32` 二进制或 JSON 存储向量，并记录 `model_signature` 与 `content_hash` 避免重复计算），按租户加载计算余弦相似度；
+  - SQLite 与 PostgreSQL 行为 100% 一致，无需强装数据库原生扩展；同时将向量存储与检索封装为独立 `VectorStore` 接口，后续可为 PostgreSQL 无缝切换 `pgvector` 实现。
+
+### 3.5 MCP 接口与安全审计
+
+- **传输协议**：标准 **Streamable HTTP**，挂载在 FastAPI 路径 `/mcp`。
+- **认证方式**：`Authorization: Bearer mm_live_xxxxxxxx`。
+- **API Key 管理**：
+  - 每个账户可创建多把 API Key（如 `Cursor-主力`、`只读助手`、`总结 Agent`）。
+  - 创建时仅展示一次完整明文 Key；数据库只保存 `key_prefix`（用于识别）与 `SHA-256` 哈希。
+  - 支持随时吊销（Revoke）与设置过期时间。
+- **精细权限 Scope**：
+  - `notes:read`：读取分组树、笔记列表、笔记正文、搜索笔记
+  - `notes:write`：创建/编辑/移动/软删除笔记与分组
+  - `memories:read`：读取与搜索各层级记忆、获取上下文聚合包
+  - `memories:write`：新增/更新/提炼升级/归档/软删除记忆
+- **防误操作与可审计**：
+  - MCP 删除操作全部走**软删除**，不暴露永久物理删除工具；
+  - 所有 MCP 写操作写入 `audit_logs`（记录时间、使用的 API Key 名称、动作、目标资源 ID 与变更摘要），前端设置页可直接查看 AI 操作历史。
+
+---
+
+## 4. 数据库 Schema 设计（SQLite & PostgreSQL 通用）
+
+所有主键采用 `UUID`（字符串 36 位存储以兼容双库），时间统一使用 UTC `TIMESTAMP`。
+
+| 表名 | 核心字段 | 说明 |
+| --- | --- | --- |
+| `users` | `id`, `username`, `email`, `password_hash`, `created_at`, `updated_at` | 账号即租户（`tenant_id = users.id`） |
+| `note_groups` | `id`, `tenant_id`, `parent_id`, `name`, `sort_order`, `created_at`, `updated_at`, `deleted_at` | 多级树形分组（自引用 `parent_id`） |
+| `notes` | `id`, `tenant_id`, `group_id`, `title`, `note_type` (`md`/`txt`), `content`, `tags` (JSON), `is_pinned`, `source_type`, `source_key_id`, `created_at`, `updated_at`, `deleted_at` | 笔记主表 |
+| `memories` | `id`, `tenant_id`, `tier` (`short`/`mid`/`long`), `summary`, `content`, `importance`, `tags` (JSON), `status` (`active`/`promoted`/`archived`), `expires_at`, `linked_note_id`, `promoted_from_ids` (JSON), `source_type`, `source_key_id`, `access_count`, `last_accessed_at`, `created_at`, `updated_at`, `deleted_at` | 原子化分层记忆表 |
+| `tenant_embedding_configs` | `tenant_id` (PK), `base_url`, `api_key_encrypted`, `model`, `dimensions`, `is_enabled`, `last_indexed_at`, `updated_at` | 每租户独立 Embedding 模型配置 |
+| `embeddings` | `id`, `tenant_id`, `target_type` (`note`/`memory`), `target_id`, `model_signature`, `content_hash`, `vector_bytes` (LargeBinary), `dimensions`, `updated_at` | 双库通用向量缓存表 |
+| `mcp_api_keys` | `id`, `tenant_id`, `name`, `key_prefix`, `key_hash`, `scopes` (JSON), `last_used_at`, `expires_at`, `revoked_at`, `created_at` | 多把精细权限 MCP Key |
+| `audit_logs` | `id`, `tenant_id`, `actor_type` (`user`/`mcp`), `api_key_id`, `api_key_name`, `action`, `resource_type`, `resource_id`, `summary`, `created_at` | 操作审计日志 |
+
+> 注：所有业务表建立 `(tenant_id, deleted_at)` 及高频筛选字段复合索引（如 `memories(tenant_id, tier, status, deleted_at)`、`notes(tenant_id, group_id, deleted_at)`）。
+
+---
+
+## 5. REST API 规划（`/api/v1`）
+
+- **认证 `/auth`**：`POST /register`、`POST /login`、`POST /refresh`、`GET /me`、`PUT /password`
+- **笔记分组 `/note-groups`**：`GET /`（返回树）、`POST /`、`PATCH /{id}`、`DELETE /{id}`
+- **笔记 `/notes`**：`GET /`（分组/标签/类型/关键词筛选）、`POST /`、`GET /{id}`、`PATCH /{id}`、`DELETE /{id}`（软删除）、`POST /import`、`GET /{id}/export`、`GET /export-all`
+- **记忆 `/memories`**：`GET /`（层级/状态/标签/过期筛选）、`POST /`、`GET /{id}`、`PATCH /{id}`、`DELETE /{id}`、`POST /promote`（单条升级或多条合并提炼）、`POST /{id}/archive`
+- **检索 `/search`**：`POST /`（支持范围 `all`/`notes`/`memories`，返回 `search_mode: "hybrid" | "keyword"` 与相关性分数）
+- **回收站 `/trash`**：`GET /`、`POST /{resource_type}/{id}/restore`、`DELETE /{resource_type}/{id}`（永久删除）、`DELETE /empty`
+- **设置与 Embedding `/settings/embedding`**：`GET /`、`PUT /`、`POST /test`、`POST /reindex`
+- **MCP Key 与审计 `/mcp-keys` & `/audit-logs`**：`GET /mcp-keys`、`POST /mcp-keys`、`DELETE /mcp-keys/{id}`、`GET /audit-logs`
+
+---
+
+## 6. MCP 接口设计（`/mcp` Streamable HTTP）
+
+### 6.1 MCP Tools
+
+| Tool 名称 | 所需 Scope | 功能说明 |
+| --- | --- | --- |
+| `list_note_groups` | `notes:read` | 获取笔记分组树结构 |
+| `create_note_group` | `notes:write` | 创建分组（支持指定 `parent_id`） |
+| `list_notes` | `notes:read` | 按分组/标签/类型分页列出笔记元数据（不含长正文，省 Token） |
+| `get_note` | `notes:read` | 获取单篇笔记完整正文与元数据 |
+| `create_note` | `notes:write` | 创建 `.md` 或 `.txt` 笔记 |
+| `update_note` | `notes:write` | 更新笔记标题、正文、分组、标签（支持追加或覆盖） |
+| `delete_note` | `notes:write` | 软删除笔记到回收站 |
+| `search_notes` | `notes:read` | 搜索笔记（自动按租户配置走混合或关键词检索） |
+| `list_memories` | `memories:read` | 按层级（`short`/`mid`/`long`）、状态、标签列出记忆 |
+| `add_memory` | `memories:write` | 写入新记忆条目（可指定层级、重要度、标签、TTL、关联笔记） |
+| `update_memory` | `memories:write` | 更新记忆正文、重要度、标签或过期时间 |
+| `promote_memory` | `memories:write` | 将一条或多条低层记忆提炼合并升级到 `mid` 或 `long` |
+| `delete_memory` | `memories:write` | 软删除记忆到回收站 |
+| `search_memories` | `memories:read` | 检索相关记忆（并自动更新命中计数与最近访问时间） |
+| `get_memory_context` | `memories:read` | **Agent 开场专用**：一次返回长期核心记忆 + 活跃中期记忆 + 最近短期记忆 + 可选 query 召回 |
+| `unified_search` | `notes:read` + `memories:read` | 跨笔记与记忆统一搜索 |
+
+### 6.2 MCP Resources
+
+- `meow://notes/tree`（需 `notes:read`）：当前租户的分组与笔记目录树摘要
+- `meow://memories/long`（需 `memories:read`）：所有活跃长期记忆列表
+- `meow://memories/active`（需 `memories:read`）：近期活跃记忆概览（长期 + 中期 + 未过期短期）
+
+---
+
+## 7. 前端页面与交互规划
+
+沿用仓库已有的 React 19 + Tailwind v4 + shadcn/ui + Lucide Icons 体系：
+
+1. **登录 / 注册页（`/login`, `/register`）**：简洁卡片式鉴权入口。
+2. **主工作台布局**：左侧窄主导航栏（笔记 / 记忆 / 全局搜索 / 回收站 / 设置 + 账户切换退出）。
+3. **笔记页（`/notes`）**：经典三栏可调宽度布局（复用已安装的 `react-resizable-panels`）：
+   - 左栏：多级树形分组目录 + 标签筛选 + 新建/导入入口；
+   - 中栏：笔记列表（类型角标 `MD`/`TXT`、置顶标识、更新时间和 AI 来源角标）；
+   - 右栏：标题、分组与标签编辑栏 + Markdown（编辑 / 分屏 / 预览）或 TXT 纯文本编辑器 + 导出/删除操作。
+4. **记忆页（`/memories`）**：
+   - 顶部三层切换（短期 / 中期 / 长期）+ 「已过期待整理」筛选 + 重要度/标签过滤；
+   - 卡片流展示原子记忆（标注来源 `人工` / `AI · Key名`、剩余有效期、重要度、命中次数、溯源折叠展开）；
+   - 支持勾选多条记忆点击「提炼升级」，弹出提炼弹窗生成中期/长期记忆。
+5. **全局搜索（Command Palette `Cmd/Ctrl + K` + 搜索页）**：复用已安装的 `cmdk`，展示当前检索模式角标（`混合语义检索` / `纯文本检索`），同时呈现笔记与记忆结果。
+6. **回收站（`/trash`）**：按笔记与记忆分类展示软删除项目，支持一键恢复或永久清理。
+7. **设置页（`/settings`）**：
+   - **Embedding 模型配置**：Base URL（预置 OpenRouter 快捷填充）、API Key、Model、测试连接、一键重建索引；
+   - **MCP 接入与 API Keys**：创建/吊销 Key、勾选权限 Scope、直接生成可复制的 MCP 客户端 JSON 配置片段（含当前服务 `/mcp` 地址）；
+   - **AI 操作审计日志**：按时间轴查看每次 MCP 读写与变更记录。
+
+---
+
+## 8. 目录结构规划
+
+```text
+meow-memo/
+├── backend/
+│   ├── pyproject.toml           # Python 依赖与工具配置 (uv / pip)
+│   ├── alembic.ini              # 数据库迁移配置
+│   ├── alembic/                 # 迁移脚本（兼容 SQLite & PostgreSQL）
+│   ├── .env.example             # DATABASE_URL / APP_SECRET_KEY 示例
+│   ├── app/
+│   │   ├── main.py              # FastAPI 入口，挂载 /api/v1 与 /mcp
+│   │   ├── core/                # config, database, security (JWT/Fernet/API Key)
+│   │   ├── models/              # SQLAlchemy 2.0 模型定义
+│   │   ├── schemas/             # Pydantic 请求/响应模型
+│   │   ├── services/            # auth, notes, memories, search, embedding, audit
+│   │   ├── api/v1/              # REST 路由
+│   │   └── mcp/                 # MCP Server (Streamable HTTP)、Tools & Resources
+│   └── tests/                   # pytest 集成测试（覆盖多租户隔离、双库、MCP、检索降级）
+├── src/                         # 前端 React 应用
+│   ├── lib/                     # api.ts (JWT 拦截器), auth.ts
+│   ├── components/              # 布局、分组树、MD/TXT 编辑器、记忆卡片、提炼弹窗
+│   ├── pages/                   # Login, Notes, Memories, Trash, Settings
+│   └── router/                  # 受保护路由与页面注册
+└── docs/
+    └── v1-design.md             # 本文档
+```
+
+---
+
+## 9. 分阶段实施计划
+
+- **M1：后端基础设施与多租户鉴权**
+  搭建 `backend/` FastAPI + SQLAlchemy 2.0 Async + Alembic，验证 SQLite 与 PostgreSQL 配置切换，完成注册/登录/JWT 鉴权与租户隔离底座。
+- **M2：笔记与记忆核心 API**
+  实现多级分组、笔记 CRUD、`.md`/`.txt` 导入导出、软删除回收站，以及短期/中期/长期记忆 CRUD、TTL 过期处理与提炼升级链路。
+- **M3：检索引擎与可选 Embedding 配置**
+  实现纯文本关键词检索、租户级 OpenAI-compatible Embedding 配置（加密存储）、向量缓存与混合排序、自动降级与索引重建。
+- **M4：MCP Streamable HTTP 服务与安全审计**
+  实现 API Key 精细权限管理、`/mcp` Streamable HTTP 挂载、全套 Notes/Memories Tools & Resources 及审计日志。
+- **M5：前端完整界面联调与端到端测试**
+  落地登录、笔记三栏工作台（MD/TXT 编辑器）、记忆分层与提炼界面、全局搜索、回收站、设置页（Embedding + MCP Keys + 审计日志），并补全自动化测试。
