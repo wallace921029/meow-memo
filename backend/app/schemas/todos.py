@@ -1,12 +1,59 @@
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 TodoPriority = Literal["low", "medium", "high"]
 TodoSmartView = Literal["inbox", "today", "upcoming", "all", "completed"]
+
+TODO_LIST_COLOR_PRESETS: tuple[str, ...] = (
+    "red",
+    "rose",
+    "pink",
+    "fuchsia",
+    "purple",
+    "violet",
+    "indigo",
+    "blue",
+    "sky",
+    "cyan",
+    "teal",
+    "emerald",
+    "green",
+    "lime",
+    "yellow",
+    "amber",
+    "orange",
+    "slate",
+)
+_TODO_LIST_COLOR_SET = frozenset(TODO_LIST_COLOR_PRESETS)
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _clean_non_empty(value: str, field_label: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_label}不能为空白字符")
+    return cleaned
+
+
+def _validate_list_color(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    if lowered in _TODO_LIST_COLOR_SET:
+        return lowered
+    if _HEX_COLOR_RE.match(cleaned):
+        return lowered
+    raise ValueError(
+        f"无效的清单颜色「{value}」，请使用预设色名（{', '.join(TODO_LIST_COLOR_PRESETS)}）或 #RRGGBB 十六进制色值"
+    )
 
 
 class TodoListCreate(BaseModel):
@@ -14,11 +61,31 @@ class TodoListCreate(BaseModel):
     color: str | None = Field(default=None, max_length=24)
     sort_order: int = 0
 
+    @field_validator("name")
+    @classmethod
+    def _v_name(cls, v: str) -> str:
+        return _clean_non_empty(v, "清单名称")
+
+    @field_validator("color")
+    @classmethod
+    def _v_color(cls, v: str | None) -> str | None:
+        return _validate_list_color(v)
+
 
 class TodoListUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     color: str | None = Field(default=None, max_length=24)
     sort_order: int | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _v_name(cls, v: str | None) -> str | None:
+        return _clean_non_empty(v, "清单名称") if v is not None else None
+
+    @field_validator("color")
+    @classmethod
+    def _v_color(cls, v: str | None) -> str | None:
+        return _validate_list_color(v)
 
 
 class TodoListOut(BaseModel):
@@ -36,11 +103,21 @@ class TodoSubtaskCreate(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     sort_order: int | None = None
 
+    @field_validator("title")
+    @classmethod
+    def _v_title(cls, v: str) -> str:
+        return _clean_non_empty(v, "子任务标题")
+
 
 class TodoSubtaskUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=255)
     is_completed: bool | None = None
     sort_order: int | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _v_title(cls, v: str | None) -> str | None:
+        return _clean_non_empty(v, "子任务标题") if v is not None else None
 
 
 class TodoSubtaskOut(BaseModel):
@@ -63,6 +140,11 @@ class TodoCreate(BaseModel):
     linked_note_id: str | None = None
     subtasks: list[str] = Field(default_factory=list)
 
+    @field_validator("title")
+    @classmethod
+    def _v_title(cls, v: str) -> str:
+        return _clean_non_empty(v, "待办标题")
+
 
 class TodoUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=255)
@@ -75,10 +157,16 @@ class TodoUpdate(BaseModel):
     linked_note_id: str | None = None
     sort_order: int | None = None
 
+    @field_validator("title")
+    @classmethod
+    def _v_title(cls, v: str | None) -> str | None:
+        return _clean_non_empty(v, "待办标题") if v is not None else None
+
 
 class TodoOut(BaseModel):
     id: str
     list_id: str | None
+    list_name: str | None = None
     title: str
     description: str
     is_completed: bool

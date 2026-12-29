@@ -46,6 +46,7 @@ def to_todo_out(
     item: TodoItem,
     subtasks: list[TodoSubtask] | None = None,
     today: date | None = None,
+    list_name: str | None = None,
 ) -> TodoOut:
     ref_today = _today_date(today)
     is_overdue = bool(
@@ -54,6 +55,7 @@ def to_todo_out(
     return TodoOut(
         id=item.id,
         list_id=item.list_id,
+        list_name=list_name,
         title=item.title,
         description=item.description,
         is_completed=item.is_completed,
@@ -112,6 +114,22 @@ async def _load_subtasks_map(
     for sub in res.scalars().all():
         grouped[sub.todo_id].append(sub)
     return grouped
+
+
+async def _load_list_names_map(
+    db: AsyncSession, tenant_id: str, list_ids: list[str]
+) -> dict[str, str]:
+    unique_ids = list({lid for lid in list_ids if lid})
+    if not unique_ids:
+        return {}
+    res = await db.execute(
+        select(TodoList.id, TodoList.name).where(
+            TodoList.tenant_id == tenant_id,
+            TodoList.id.in_(unique_ids),
+            TodoList.deleted_at.is_(None),
+        )
+    )
+    return {lid: name for lid, name in res.all()}
 
 
 # ---------------------------------------------------------------------------
@@ -307,19 +325,27 @@ async def list_todos_page(
     tag: str | None = None,
     q: str | None = None,
     include_completed: bool = False,
+    overdue_only: bool = False,
+    due_from: date | None = None,
+    due_to: date | None = None,
     today: date | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> TodoPageOut:
+    if due_from is not None and due_to is not None and due_from > due_to:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="due_from 不能晚于 due_to",
+        )
+
     ref_today = _today_date(today)
     counts = await compute_view_counts(db, tenant_id, ref_today)
 
     conditions = [TodoItem.tenant_id == tenant_id, TodoItem.deleted_at.is_(None)]
     if list_id:
         conditions.append(TodoItem.list_id == list_id)
-        if not include_completed:
-            conditions.append(TodoItem.is_completed.is_(False))
-    elif view == "inbox":
+
+    if view == "inbox":
         conditions.append(TodoItem.is_completed.is_(False))
         conditions.append(TodoItem.list_id.is_(None))
     elif view == "today":
@@ -333,9 +359,20 @@ async def list_todos_page(
     elif view == "completed":
         conditions.append(TodoItem.is_completed.is_(True))
     else:
-        # "all" active open todos
+        # "all" active open todos (combinable with list_id and include_completed)
         if not include_completed:
             conditions.append(TodoItem.is_completed.is_(False))
+
+    if overdue_only:
+        conditions.append(TodoItem.is_completed.is_(False))
+        conditions.append(TodoItem.due_date.is_not(None))
+        conditions.append(TodoItem.due_date < ref_today)
+    if due_from is not None:
+        conditions.append(TodoItem.due_date.is_not(None))
+        conditions.append(TodoItem.due_date >= due_from)
+    if due_to is not None:
+        conditions.append(TodoItem.due_date.is_not(None))
+        conditions.append(TodoItem.due_date <= due_to)
 
     if priority in ("low", "medium", "high"):
         conditions.append(TodoItem.priority == priority)
@@ -347,7 +384,7 @@ async def list_todos_page(
     )
     due_null_last = case((TodoItem.due_date.is_(None), 1), else_=0)
 
-    if view == "completed" and not list_id:
+    if view == "completed":
         order_by = (desc(TodoItem.completed_at), desc(TodoItem.updated_at), TodoItem.id)
     else:
         order_by = (
@@ -369,7 +406,18 @@ async def list_todos_page(
         )
         sliced = list(rows_res.scalars().all())
         sub_map = await _load_subtasks_map(db, tenant_id, [t.id for t in sliced])
-        items = [to_todo_out(t, sub_map.get(t.id, []), ref_today) for t in sliced]
+        list_name_map = await _load_list_names_map(
+            db, tenant_id, [t.list_id for t in sliced if t.list_id]
+        )
+        items = [
+            to_todo_out(
+                t,
+                sub_map.get(t.id, []),
+                ref_today,
+                list_name=list_name_map.get(t.list_id) if t.list_id else None,
+            )
+            for t in sliced
+        ]
         return TodoPageOut(
             items=items,
             total=total,
@@ -403,7 +451,18 @@ async def list_todos_page(
 
     total = len(filtered)
     sliced = filtered[offset : offset + limit]
-    items = [to_todo_out(t, sub_map.get(t.id, []), ref_today) for t in sliced]
+    list_name_map = await _load_list_names_map(
+        db, tenant_id, [t.list_id for t in sliced if t.list_id]
+    )
+    items = [
+        to_todo_out(
+            t,
+            sub_map.get(t.id, []),
+            ref_today,
+            list_name=list_name_map.get(t.list_id) if t.list_id else None,
+        )
+        for t in sliced
+    ]
     return TodoPageOut(
         items=items,
         total=total,
@@ -428,12 +487,22 @@ async def get_todo(
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="待办不存在")
     sub_map = await _load_subtasks_map(db, tenant_id, [item.id])
-    return to_todo_out(item, sub_map.get(item.id, []), today)
+    list_name_map = (
+        await _load_list_names_map(db, tenant_id, [item.list_id]) if item.list_id else {}
+    )
+    return to_todo_out(
+        item,
+        sub_map.get(item.id, []),
+        today,
+        list_name=list_name_map.get(item.list_id) if item.list_id else None,
+    )
 
 
 async def create_todo(db: AsyncSession, actor: ActorContext, data: TodoCreate) -> TodoOut:
+    list_name: str | None = None
     if data.list_id:
-        await _ensure_list_exists(db, actor.tenant_id, data.list_id)
+        lst = await _ensure_list_exists(db, actor.tenant_id, data.list_id)
+        list_name = lst.name
     await _validate_linked_note(db, actor.tenant_id, data.linked_note_id)
 
     item = TodoItem(
@@ -476,7 +545,7 @@ async def create_todo(db: AsyncSession, actor: ActorContext, data: TodoCreate) -
     await db.refresh(item)
     for sub in created_subs:
         await db.refresh(sub)
-    return to_todo_out(item, created_subs)
+    return to_todo_out(item, created_subs, list_name=list_name)
 
 
 async def update_todo(
@@ -521,11 +590,6 @@ async def update_todo(
             item.is_completed = False
             item.completed_at = None
 
-    if actor.actor_type == "mcp":
-        item.source_type = "mcp"
-        item.source_label = actor.source_label
-        item.source_key_id = actor.api_key_id
-
     item.updated_at = utcnow()
     action = "complete_todo" if ("is_completed" in fields_set and item.is_completed) else "update_todo"
     summary = (
@@ -537,7 +601,14 @@ async def update_todo(
     await db.commit()
     await db.refresh(item)
     sub_map = await _load_subtasks_map(db, actor.tenant_id, [item.id])
-    return to_todo_out(item, sub_map.get(item.id, []))
+    list_name_map = (
+        await _load_list_names_map(db, actor.tenant_id, [item.list_id]) if item.list_id else {}
+    )
+    return to_todo_out(
+        item,
+        sub_map.get(item.id, []),
+        list_name=list_name_map.get(item.list_id) if item.list_id else None,
+    )
 
 
 async def soft_delete_todo(db: AsyncSession, actor: ActorContext, todo_id: str) -> None:
@@ -606,6 +677,58 @@ async def create_subtask(
     return to_subtask_out(sub)
 
 
+async def create_subtasks_batch(
+    db: AsyncSession, actor: ActorContext, todo_id: str, titles: list[str]
+) -> list[TodoSubtaskOut]:
+    cleaned_titles = [t.strip() for t in titles if isinstance(t, str) and t.strip()]
+    if not cleaned_titles:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="至少提供一个非空子任务标题",
+        )
+    for t in cleaned_titles:
+        if len(t) > 255:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="子任务标题长度不能超过 255 个字符",
+            )
+
+    todo = await _ensure_todo_exists(db, actor.tenant_id, todo_id)
+    max_res = await db.execute(
+        select(func.max(TodoSubtask.sort_order)).where(
+            TodoSubtask.tenant_id == actor.tenant_id, TodoSubtask.todo_id == todo_id
+        )
+    )
+    max_order = max_res.scalar_one()
+    start_order = 0 if max_order is None else int(max_order) + 1
+
+    created: list[TodoSubtask] = []
+    for offset, sub_title in enumerate(cleaned_titles):
+        sub = TodoSubtask(
+            tenant_id=actor.tenant_id,
+            todo_id=todo.id,
+            title=sub_title,
+            is_completed=False,
+            sort_order=start_order + offset,
+        )
+        db.add(sub)
+        created.append(sub)
+
+    todo.updated_at = utcnow()
+    await record_audit(
+        db,
+        actor,
+        "update_todo",
+        "todo",
+        todo.id,
+        f"为待办「{todo.title}」批量添加 {len(created)} 条子任务",
+    )
+    await db.commit()
+    for sub in created:
+        await db.refresh(sub)
+    return [to_subtask_out(sub) for sub in created]
+
+
 async def update_subtask(
     db: AsyncSession,
     actor: ActorContext,
@@ -642,6 +765,58 @@ async def update_subtask(
     await db.commit()
     await db.refresh(sub)
     return to_subtask_out(sub)
+
+
+async def create_subtasks_batch(
+    db: AsyncSession, actor: ActorContext, todo_id: str, titles: list[str]
+) -> list[TodoSubtaskOut]:
+    cleaned_titles = [t.strip() for t in titles if isinstance(t, str) and t.strip()]
+    if not cleaned_titles:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="至少提供一个非空子任务标题",
+        )
+    for t in cleaned_titles:
+        if len(t) > 255:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="子任务标题长度不能超过 255 个字符",
+            )
+
+    todo = await _ensure_todo_exists(db, actor.tenant_id, todo_id)
+    max_res = await db.execute(
+        select(func.max(TodoSubtask.sort_order)).where(
+            TodoSubtask.tenant_id == actor.tenant_id, TodoSubtask.todo_id == todo_id
+        )
+    )
+    max_order = max_res.scalar_one()
+    start_order = 0 if max_order is None else int(max_order) + 1
+
+    created: list[TodoSubtask] = []
+    for offset, sub_title in enumerate(cleaned_titles):
+        sub = TodoSubtask(
+            tenant_id=actor.tenant_id,
+            todo_id=todo.id,
+            title=sub_title,
+            is_completed=False,
+            sort_order=start_order + offset,
+        )
+        db.add(sub)
+        created.append(sub)
+
+    todo.updated_at = utcnow()
+    await record_audit(
+        db,
+        actor,
+        "update_todo",
+        "todo",
+        todo.id,
+        f"为待办「{todo.title}」批量添加 {len(created)} 条子任务",
+    )
+    await db.commit()
+    for sub in created:
+        await db.refresh(sub)
+    return [to_subtask_out(sub) for sub in created]
 
 
 async def delete_subtask(

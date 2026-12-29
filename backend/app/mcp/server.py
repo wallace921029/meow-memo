@@ -12,6 +12,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -61,6 +62,12 @@ DELETE_ANNOTATIONS = ToolAnnotations(
     idempotent_hint=True,
     open_world_hint=False,
 )
+SUBTASK_MANAGE_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=True,
+    idempotent_hint=False,
+    open_world_hint=False,
+)
 
 
 def _require_actor(*required_scopes: str) -> ActorContext:
@@ -81,15 +88,22 @@ async def _mcp_session() -> AsyncIterator[AsyncSession]:
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, str) else json.dumps(exc.detail, ensure_ascii=False)
             raise ToolError(detail) from exc
+        except ValidationError as exc:
+            messages = [
+                str(err.get("msg", "")).removeprefix("Value error, ")
+                for err in exc.errors()
+            ]
+            raise ToolError("; ".join(m for m in messages if m) or str(exc)) from exc
 
 
 mcp_server = MCPServer(
     name="Meow Memo",
     instructions=(
         "Meow Memo 是一个多租户 Markdown 笔记、待办清单（TODO）与分层记忆（短期/中期/长期）系统。"
-        "对话开始时可优先调用 get_memory_context 获取用户的长期偏好与近期记忆，或调用 list_todos(view='today') 查看今日与逾期待办；"
+        "对话开始时可优先调用 get_memory_context 获取用户的长期偏好与近期记忆，或调用 list_todos(view='today', today='YYYY-MM-DD') 查看用户本地日期的今日与逾期待办；"
         "需要按 ID 查看完整详情时调用 get_note / get_todo / get_memory；列表工具（list_notes / list_todos / list_memories）均返回含 total 与 has_more 的分页结构并支持 limit/offset 翻页；"
-        "遇到可执行任务请使用待办工具（create_todo / update_todo / manage_todo_subtask），重要结论或阶段总结使用记忆工具（add_memory / promote_memory），长文档使用笔记工具（create_note / update_note）；"
+        "list_todos 支持将 list_id 与 view（inbox=未归类 / today / upcoming / all / completed）及 overdue_only / due_from / due_to 组合筛选，返回条目标注 list_name；"
+        "遇到可执行任务请使用待办工具（create_todo / update_todo / manage_todo_subtask，支持 titles 批量新增子任务），重要结论或阶段总结使用记忆工具（add_memory / promote_memory），长文档使用笔记工具（create_note / update_note）；"
         "在 update_note / update_note_group / update_todo / update_memory 中传入空字符串 \"\" 可清空分组、清单、截止日期或解除关联笔记。"
     ),
 )
@@ -372,21 +386,32 @@ async def list_todos(
     tag: str | None = None,
     q: str | None = None,
     include_completed: bool = False,
+    overdue_only: bool = False,
+    due_from: str | None = None,
+    due_to: str | None = None,
+    today: str | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """分页列出待办事项（含子任务与各智能视图计数 counts），返回 items / total / limit / offset / has_more / counts。"""
+    """分页列出待办事项（含 list_name、子任务与各智能视图计数 counts）。view='inbox' 对应界面「未归类」；list_id 可与 view / overdue_only / due_from / due_to 组合过滤；q 同时检索标题、备注、标签和子任务（默认仅含未完成，除非传 include_completed=True 或 view='completed'）；建议传入用户本地日期 today（YYYY-MM-DD）以准确判断今日与逾期。"""
     actor = _require_actor("todos:read")
+    parsed_today = _parse_optional_date(today)
+    parsed_due_from = _parse_optional_date(due_from)
+    parsed_due_to = _parse_optional_date(due_to)
     async with _mcp_session() as db:
         page = await todos_service.list_todos_page(
             db,
             tenant_id=actor.tenant_id,
             view=view,
-            list_id=list_id,
+            list_id=list_id.strip() or None if list_id is not None else None,
             priority=priority,
             tag=tag,
             q=q,
             include_completed=include_completed,
+            overdue_only=overdue_only,
+            due_from=parsed_due_from,
+            due_to=parsed_due_to,
+            today=parsed_today,
             limit=max(1, min(limit, 200)),
             offset=max(0, offset),
         )
@@ -394,11 +419,12 @@ async def list_todos(
 
 
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
-async def get_todo(todo_id: str) -> dict[str, Any]:
-    """按 ID 获取单条待办的完整详情与全部子任务。"""
+async def get_todo(todo_id: str, today: str | None = None) -> dict[str, Any]:
+    """按 ID 获取单条待办的完整详情（含 list_name 与全部子任务）；可传 today（YYYY-MM-DD）按用户本地日期计算 is_overdue。"""
     actor = _require_actor("todos:read")
+    parsed_today = _parse_optional_date(today)
     async with _mcp_session() as db:
-        item = await todos_service.get_todo(db, actor.tenant_id, todo_id)
+        item = await todos_service.get_todo(db, actor.tenant_id, todo_id, today=parsed_today)
         return item.model_dump(mode="json")
 
 
@@ -480,20 +506,33 @@ async def delete_todo(todo_id: str) -> dict[str, str]:
         return {"status": "soft_deleted", "todo_id": todo_id}
 
 
-@mcp_server.tool(annotations=UPDATE_ANNOTATIONS)
+@mcp_server.tool(annotations=SUBTASK_MANAGE_ANNOTATIONS)
 async def manage_todo_subtask(
     todo_id: str,
     action: Literal["add", "update", "delete"],
     subtask_id: str | None = None,
     title: str | None = None,
+    titles: list[str] | None = None,
     is_completed: bool | None = None,
 ) -> dict[str, Any]:
-    """管理指定待办的子任务：action='add' 新增（需 title），'update' 更新名称或勾选状态（需 subtask_id），'delete' 删除（需 subtask_id）。"""
+    """管理指定待办的子任务：action='add' 支持单条新增（传 title）或批量新增（传 titles 列表）；'update' 更新名称或勾选状态（需 subtask_id）；'delete' 永久删除子任务（需 subtask_id，不可恢复）。"""
     actor = _require_actor("todos:write")
     async with _mcp_session() as db:
         if action == "add":
+            if titles is not None:
+                batch_titles = list(titles)
+                if title and title.strip():
+                    batch_titles.insert(0, title.strip())
+                created = await todos_service.create_subtasks_batch(
+                    db, actor, todo_id, batch_titles
+                )
+                return {
+                    "todo_id": todo_id,
+                    "created": [s.model_dump(mode="json") for s in created],
+                    "count": len(created),
+                }
             if not title or not title.strip():
-                raise ToolError("新增子任务必须提供 title")
+                raise ToolError("新增子任务必须提供 title 或 titles")
             sub = await todos_service.create_subtask(
                 db, actor, todo_id, TodoSubtaskCreate(title=title.strip())
             )

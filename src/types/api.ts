@@ -133,6 +133,7 @@ export interface TodoSubtask {
 export interface TodoItem {
   id: string;
   list_id: string | null;
+  list_name?: string | null;
   title: string;
   description: string;
   is_completed: boolean;

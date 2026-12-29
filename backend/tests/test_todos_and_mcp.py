@@ -345,5 +345,273 @@ async def test_mcp_todo_tools_scopes_and_today_resource(client):
         )
     )
     assert updated["list_id"] is None
+    assert updated["list_name"] is None
     assert updated["due_date"] is None
     assert updated["is_completed"] is True
+
+
+@pytest.mark.asyncio
+async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client):
+    headers, _ = await register_and_headers(client, "todoopt", "todoopt@example.com")
+    rw_key = (
+        await client.post(
+            "/api/v1/mcp-keys",
+            json={"name": "Todo Optimizer", "scopes": ["todos:read", "todos:write"]},
+            headers=headers,
+        )
+    ).json()["raw_key"]
+
+    # 1. Verify updated manage_todo_subtask annotations (destructive + non-idempotent)
+    tools_resp = await _mcp_rpc(client, rw_key, "tools/list", {})
+    tools = {t["name"]: t for t in tools_resp.json()["result"]["tools"]}
+    sub_ann = tools["manage_todo_subtask"]["annotations"]
+    assert sub_ann["destructiveHint"] is True
+    assert sub_ann["idempotentHint"] is False
+
+    # 2. Validation errors become clean ToolError (color + whitespace-only name/title)
+    bad_color = await _mcp_rpc(
+        client,
+        rw_key,
+        "tools/call",
+        {"name": "create_todo_list", "arguments": {"name": "Work", "color": "not-a-color"}},
+    )
+    assert bad_color.json()["result"]["isError"] is True
+    assert "无效的清单颜色" in bad_color.json()["result"]["content"][0]["text"]
+
+    blank_title = await _mcp_rpc(
+        client,
+        rw_key,
+        "tools/call",
+        {"name": "create_todo", "arguments": {"title": "   "}},
+    )
+    assert blank_title.json()["result"]["isError"] is True
+    assert "空白字符" in blank_title.json()["result"]["content"][0]["text"]
+
+    # Valid custom hex color normalized to lowercase
+    list_a = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {"name": "create_todo_list", "arguments": {"name": "Backend", "color": "#AA55FF"}},
+        )
+    )
+    assert list_a["color"] == "#aa55ff"
+    list_b = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {"name": "create_todo_list", "arguments": {"name": "Personal", "color": "teal"}},
+        )
+    )
+
+    # 3. Create manual todo via REST, then update via MCP -> original source_type="manual" preserved!
+    manual_todo = (
+        await client.post(
+            "/api/v1/todos",
+            json={
+                "title": "Manual task",
+                "due_date": "2026-12-28",
+                "list_id": list_a["id"],
+            },
+            headers=headers,
+        )
+    ).json()
+    assert manual_todo["source_type"] == "human"
+    assert manual_todo["list_name"] == "Backend"
+
+    patched = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "update_todo",
+                "arguments": {"todo_id": manual_todo["id"], "tags": ["triaged"]},
+            },
+        )
+    )
+    assert patched["source_type"] == "human"
+    assert patched["list_name"] == "Backend"
+    assert patched["tags"] == ["triaged"]
+
+    # Create additional todos across dates & lists
+    t_today_a = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "create_todo",
+                "arguments": {
+                    "title": "Today in Backend",
+                    "due_date": "2026-12-29",
+                    "list_id": list_a["id"],
+                },
+            },
+        )
+    )
+    assert t_today_a["list_name"] == "Backend"
+
+    t_future_a = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "create_todo",
+                "arguments": {
+                    "title": "Next week in Backend",
+                    "due_date": "2027-01-05",
+                    "list_id": list_a["id"],
+                },
+            },
+        )
+    )
+    t_today_b = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "create_todo",
+                "arguments": {
+                    "title": "Today in Personal",
+                    "due_date": "2026-12-29",
+                    "list_id": list_b["id"],
+                },
+            },
+        )
+    )
+
+    # 4. Local today param on get_todo changes is_overdue accurately
+    as_29 = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {"name": "get_todo", "arguments": {"todo_id": t_today_a["id"], "today": "2026-12-29"}},
+        )
+    )
+    assert as_29["is_overdue"] is False
+    assert as_29["list_name"] == "Backend"
+
+    as_30 = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {"name": "get_todo", "arguments": {"todo_id": t_today_a["id"], "today": "2026-12-30"}},
+        )
+    )
+    assert as_30["is_overdue"] is True
+
+    # 5. Composable list_id + view filtering (view is no longer ignored when list_id is set)
+    backend_today = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "list_todos",
+                "arguments": {
+                    "view": "today",
+                    "list_id": list_a["id"],
+                    "today": "2026-12-29",
+                },
+            },
+        )
+    )
+    assert {item["id"] for item in backend_today["items"]} == {manual_todo["id"], t_today_a["id"]}
+    assert all(item["list_name"] == "Backend" for item in backend_today["items"])
+
+    backend_upcoming = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "list_todos",
+                "arguments": {
+                    "view": "upcoming",
+                    "list_id": list_a["id"],
+                    "today": "2026-12-29",
+                },
+            },
+        )
+    )
+    assert [item["id"] for item in backend_upcoming["items"]] == [t_future_a["id"]]
+
+    # 6. overdue_only & due_from / due_to date range filtering
+    overdue_res = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "list_todos",
+                "arguments": {"overdue_only": True, "today": "2026-12-29"},
+            },
+        )
+    )
+    assert [item["id"] for item in overdue_res["items"]] == [manual_todo["id"]]
+
+    range_res = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "list_todos",
+                "arguments": {
+                    "due_from": "2026-12-29",
+                    "due_to": "2026-12-31",
+                    "today": "2026-12-29",
+                },
+            },
+        )
+    )
+    assert {item["id"] for item in range_res["items"]} == {t_today_a["id"], t_today_b["id"]}
+
+    bad_range = await _mcp_rpc(
+        client,
+        rw_key,
+        "tools/call",
+        {
+            "name": "list_todos",
+            "arguments": {"due_from": "2027-01-10", "due_to": "2027-01-01"},
+        },
+    )
+    assert bad_range.json()["result"]["isError"] is True
+    assert "due_from" in bad_range.json()["result"]["content"][0]["text"]
+
+    # 7. Batch subtask creation via manage_todo_subtask(action="add", titles=[...])
+    batch = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "manage_todo_subtask",
+                "arguments": {
+                    "todo_id": t_today_a["id"],
+                    "action": "add",
+                    "titles": ["Step 1", "  ", "Step 2", "Step 3"],
+                },
+            },
+        )
+    )
+    assert batch["count"] == 3
+    assert [s["title"] for s in batch["created"]] == ["Step 1", "Step 2", "Step 3"]
+    assert [s["sort_order"] for s in batch["created"]] == [0, 1, 2]
+
+    refetched = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {"name": "get_todo", "arguments": {"todo_id": t_today_a["id"]}},
+        )
+    )
+    assert [s["title"] for s in refetched["subtasks"]] == ["Step 1", "Step 2", "Step 3"]
