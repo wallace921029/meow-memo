@@ -373,6 +373,9 @@ export const en: TranslationSchema = {
     paginationNext: "Next",
   },
   memories: {
+    drawerTitle: "Memory Directory",
+    openDrawer: "Open memory directory",
+    toggleSearch: "Search memories",
     tierAll: "All Memories",
     tierAllShort: "All",
     tierShort: "Short-term",

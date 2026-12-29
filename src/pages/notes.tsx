@@ -222,7 +222,7 @@ export default function NotesPage() {
   const [viewMode, setViewMode] = useState<EditorViewMode>(() =>
     typeof window !== "undefined" && window.innerWidth < 768 ? "edit" : "split",
   );
-  const [metaExpanded, setMetaExpanded] = useState(true);
+  const [metaExpanded, setMetaExpanded] = useState(false);
   const [outlineOpen, setOutlineOpen] = useState(true);
   const [activeHeadingLine, setActiveHeadingLine] = useState<number | null>(null);
   const [editingMetaKey, setEditingMetaKey] = useState<string | null>(null);

@@ -523,7 +523,6 @@ export default function TodosPage() {
 
   const activeListObj = selectedListId ? listMap.get(selectedListId) || null : null;
   const activeSmartViewObj = smartViews.find((v) => v.id === activeView) || smartViews[3];
-  const ActiveSmartIcon = activeSmartViewObj.icon;
   const activeHeaderTitle = activeListObj ? activeListObj.name : activeSmartViewObj.label;
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
@@ -743,13 +742,11 @@ export default function TodosPage() {
             className="-ml-1 flex min-w-0 items-center gap-2 rounded-xl px-2 py-1.5 text-left transition-colors active:bg-foreground/[0.06]"
           >
             <PanelLeft className="size-4 shrink-0 text-muted-foreground" />
-            {activeListObj ? (
+            {activeListObj && (
               <span
-                className={`size-2.5 shrink-0 rounded-full ${getListDotClass(activeListObj.color)}`}
+                className={`size-2 shrink-0 rounded-full ${getListDotClass(activeListObj.color)}`}
                 style={getListDotStyle(activeListObj.color)}
               />
-            ) : (
-              <ActiveSmartIcon className={`size-4 shrink-0 ${activeSmartViewObj.iconClass}`} />
             )}
             <span className="truncate text-[15px] font-bold tracking-tight">
               {activeHeaderTitle}
@@ -864,11 +861,12 @@ export default function TodosPage() {
 
           <Button
             size="sm"
-            className="h-8 rounded-[10px] px-2.5 text-xs sm:px-3"
+            aria-label={t("todos.newTodo")}
+            className="size-8 shrink-0 rounded-[10px] p-0 text-xs md:w-auto md:px-3"
             onClick={() => openTodoEditor()}
           >
-            <Plus className="size-3.5" />
-            <span>{t("todos.newTodo")}</span>
+            <Plus className="size-4 md:size-3.5" />
+            <span className="hidden md:inline">{t("todos.newTodo")}</span>
           </Button>
         </div>
       </div>

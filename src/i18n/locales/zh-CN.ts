@@ -369,6 +369,9 @@ export const zhCN = {
     paginationNext: "下一页",
   },
   memories: {
+    drawerTitle: "记忆目录",
+    openDrawer: "打开记忆目录",
+    toggleSearch: "搜索记忆",
     tierAll: "全部记忆",
     tierAllShort: "全部",
     tierShort: "短期记忆",

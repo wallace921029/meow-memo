@@ -13,6 +13,7 @@ import {
   GitBranch,
   Layers,
   MoreHorizontal,
+  PanelLeft,
   Pencil,
   Plus,
   Search,
@@ -63,6 +64,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 
 const PAGE_SIZE = 18;
 
@@ -165,6 +167,8 @@ export default function MemoriesPage() {
   );
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
 
   const [memories, setMemories] = useState<Memory[]>([]);
   const [total, setTotal] = useState(0);
@@ -434,6 +438,14 @@ export default function MemoriesPage() {
   };
 
   const activeTitle = tierFilter === "all" ? t("memories.tierAll") : tierMeta[tierFilter].label;
+  const activeStatusObj = statusOptions.find((st) => st.id === viewFilter) || statusOptions[0];
+  const ActiveStatusIcon = activeStatusObj.icon;
+  const tierItems = [
+    { id: "all", label: t("memories.tierAll"), dot: null },
+    { id: "short", label: t("memories.tierShort"), dot: "bg-[#f2a93b]" },
+    { id: "mid", label: t("memories.tierMid"), dot: "bg-[#5196f0]" },
+    { id: "long", label: t("memories.tierLong"), dot: "bg-[#3cb584]" },
+  ] as const;
 
   return (
     <div className="relative flex h-full flex-col overflow-hidden bg-transparent">
@@ -476,14 +488,7 @@ export default function MemoriesPage() {
             <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
               {t("memories.tierSection")}
             </div>
-            {(
-              [
-                { id: "all", label: t("memories.tierAll"), dot: null },
-                { id: "short", label: t("memories.tierShort"), dot: "bg-[#f2a93b]" },
-                { id: "mid", label: t("memories.tierMid"), dot: "bg-[#5196f0]" },
-                { id: "long", label: t("memories.tierLong"), dot: "bg-[#3cb584]" },
-              ] as const
-            ).map((item) => {
+            {tierItems.map((item) => {
               const active = tierFilter === item.id;
               return (
                 <button
@@ -568,86 +573,116 @@ export default function MemoriesPage() {
       </SidebarPortal>
 
       {/* Main Sheet Single-Row Header */}
-      <div className="flex h-12.5 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-4 sm:px-5">
-        <div className="flex items-center gap-2">
+      <div className="flex h-12.5 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3 sm:px-5">
+        {/* Mobile: Tappable Drawer Trigger + Active Tier Title */}
+        <div className="flex min-w-0 items-center gap-1.5 md:hidden">
+          <button
+            type="button"
+            aria-label={t("memories.openDrawer")}
+            onClick={() => setMobileDrawerOpen(true)}
+            className="-ml-1 flex min-w-0 items-center gap-2 rounded-xl px-2 py-1.5 text-left transition-colors active:bg-foreground/[0.06]"
+          >
+            <PanelLeft className="size-4 shrink-0 text-muted-foreground" />
+            {tierFilter !== "all" && (
+              <span className={`size-2 shrink-0 rounded-full ${tierMeta[tierFilter].dotClass}`} />
+            )}
+            <span className="truncate text-[15px] font-bold tracking-tight">{activeTitle}</span>
+            <span className="shrink-0 rounded-full bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+              {total}
+            </span>
+          </button>
+
+          {viewFilter !== "active" && (
+            <button
+              type="button"
+              onClick={() => {
+                setViewFilter("active");
+                setSelectedIds([]);
+              }}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-accent px-2 py-0.5 text-[10.5px] font-semibold text-accent-foreground"
+            >
+              <ActiveStatusIcon className={`size-2.5 shrink-0 ${activeStatusObj.iconClass}`} />
+              <span>{activeStatusObj.label}</span>
+              <X className="size-2.5 opacity-75" />
+            </button>
+          )}
+        </div>
+
+        {/* Desktop: Expand Sidebar Logo + Active Tier Title */}
+        <div className="hidden min-w-0 items-center gap-2 md:flex">
           <SidebarExpandLogoButton />
-          <h1 className="text-sm font-bold tracking-tight">{activeTitle}</h1>
-          <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
+          <h1 className="truncate text-sm font-bold tracking-tight">{activeTitle}</h1>
+          <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
             {t("memories.countBadge", { count: total })}
           </span>
         </div>
 
-        <Button
-          size="sm"
-          className="h-8 rounded-[10px] px-3 text-xs"
-          onClick={() => openEditor()}
-        >
-          <Plus className="size-3.5" />
-          {t("memories.newMemory")}
-        </Button>
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          {/* Mobile collapsible search toggle */}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t("memories.toggleSearch")}
+            onClick={() => {
+              setMobileSearchOpen((prev) => {
+                if (prev) setSearchQuery("");
+                return !prev;
+              });
+            }}
+            className={`size-8 rounded-xl md:hidden ${
+              mobileSearchOpen || searchQuery
+                ? "bg-accent text-accent-foreground"
+                : "text-muted-foreground"
+            }`}
+          >
+            <Search className="size-4" />
+          </Button>
+
+          <Button
+            size="sm"
+            aria-label={t("memories.newMemory")}
+            className="size-8 shrink-0 rounded-[10px] p-0 text-xs md:w-auto md:px-3"
+            onClick={() => openEditor()}
+          >
+            <Plus className="size-4 md:size-3.5" />
+            <span className="hidden md:inline">{t("memories.newMemory")}</span>
+          </Button>
+        </div>
       </div>
 
-      {/* Mobile Compact Filters */}
-      <div className="shrink-0 space-y-2 border-b border-border/60 bg-secondary/50 px-3.5 py-2.5 md:hidden">
-        <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto">
-          {(
-            [
-              { id: "all", label: t("memories.tierAllShort"), dot: null },
-              { id: "short", label: t("memories.tierShortLabel"), dot: "bg-[#f2a93b]" },
-              { id: "mid", label: t("memories.tierMidLabel"), dot: "bg-[#5196f0]" },
-              { id: "long", label: t("memories.tierLongLabel"), dot: "bg-[#3cb584]" },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                setTierFilter(item.id);
-                setSelectedIds([]);
-              }}
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
-                tierFilter === item.id
-                  ? "border-primary bg-primary text-primary-foreground"
-                  : "border-border bg-card text-muted-foreground"
-              }`}
-            >
-              {item.dot && <span className={`size-1.5 rounded-full ${item.dot}`} />}
-              {item.label}
-            </button>
-          ))}
-          <div className="mx-0.5 h-3.5 w-px shrink-0 bg-border" />
-          {statusOptions.map((st) => {
-            const StatusIcon = st.icon;
-            return (
-              <button
-                key={st.id}
-                type="button"
-                onClick={() => {
-                  setViewFilter(st.id);
-                  setSelectedIds([]);
-                }}
-                className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium ${
-                  viewFilter === st.id
-                    ? "bg-accent text-accent-foreground"
-                    : "text-muted-foreground"
-                }`}
-              >
-                <StatusIcon className={`size-3 shrink-0 ${st.iconClass}`} />
-                <span>{st.label}</span>
-              </button>
-            );
-          })}
-        </div>
-        <div className="relative">
-          <Search className="pointer-events-none absolute top-2.5 left-3 size-3.5 text-muted-foreground" />
-          <Input
-            placeholder={t("memories.filterPlaceholder")}
-            className="h-8.5 rounded-xl bg-card pl-8.5 text-xs"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
-        </div>
-      </div>
+      {/* Mobile Collapsible Search Bar */}
+      <AnimatePresence initial={false}>
+        {(mobileSearchOpen || searchQuery) && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={SPRING_GENTLE}
+            className="shrink-0 overflow-hidden border-b border-border/60 bg-secondary/45 md:hidden"
+          >
+            <div className="relative px-3.5 py-2">
+              <Search className="pointer-events-none absolute top-1/2 left-6 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                autoFocus={mobileSearchOpen}
+                placeholder={t("memories.filterPlaceholder")}
+                className="h-9 rounded-xl bg-card pr-8 pl-8.5 text-xs"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  className="absolute top-1/2 right-5.5 -translate-y-1/2 rounded-md p-1 text-muted-foreground hover:text-foreground"
+                >
+                  <X className="size-3.5" />
+                </button>
+              )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Clean Memory Cards Canvas */}
       <div
@@ -1051,6 +1086,88 @@ export default function MemoriesPage() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Mobile Slide-Out Directory Drawer */}
+      <Sheet open={mobileDrawerOpen} onOpenChange={setMobileDrawerOpen}>
+        <SheetContent side="left" className="w-[min(82vw,19rem)] p-0">
+          <SheetHeader className="border-b border-border/60 px-4 py-3.5">
+            <SheetTitle className="text-sm font-bold">{t("memories.drawerTitle")}</SheetTitle>
+          </SheetHeader>
+
+          <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-3 py-4">
+            {/* Memory Tiers */}
+            <div className="space-y-1">
+              <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
+                {t("memories.tierSection")}
+              </div>
+              {tierItems.map((item) => {
+                const active = tierFilter === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setTierFilter(item.id);
+                      setSelectedIds([]);
+                      setMobileDrawerOpen(false);
+                    }}
+                    className={`flex h-10 w-full items-center gap-2.5 rounded-xl px-2.5 text-[13.5px] transition-colors ${
+                      active
+                        ? "glass-active-row font-semibold text-foreground"
+                        : "text-muted-foreground active:bg-foreground/[0.06]"
+                    }`}
+                  >
+                    <span className="flex size-4 shrink-0 items-center justify-center">
+                      {item.dot ? (
+                        <span className={`size-2 rounded-full ${item.dot}`} />
+                      ) : (
+                        <Layers className={`size-4 ${active ? "text-primary" : ""}`} />
+                      )}
+                    </span>
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Status Views */}
+            <div className="space-y-1">
+              <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
+                {t("memories.statusSection")}
+              </div>
+              {statusOptions.map((st) => {
+                const active = viewFilter === st.id;
+                const StatusIcon = st.icon;
+                return (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => {
+                      setViewFilter(st.id);
+                      setSelectedIds([]);
+                      setMobileDrawerOpen(false);
+                    }}
+                    className={`flex h-10 w-full items-center gap-2.5 rounded-xl px-2.5 text-[13.5px] transition-colors ${
+                      active
+                        ? "bg-accent font-semibold text-accent-foreground"
+                        : "text-muted-foreground active:bg-foreground/[0.06]"
+                    }`}
+                  >
+                    <span className="flex size-4 shrink-0 items-center justify-center">
+                      <StatusIcon
+                        className={`size-4 transition-opacity ${st.iconClass} ${
+                          active ? "opacity-100" : "opacity-75"
+                        }`}
+                      />
+                    </span>
+                    <span className="truncate">{st.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </SheetContent>
+      </Sheet>
 
       <Dialog open={!!dialog} onOpenChange={(open) => { if (!open) setDialog(null); }}>
         <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl sm:max-w-lg">
