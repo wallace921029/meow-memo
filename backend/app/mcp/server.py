@@ -325,7 +325,7 @@ async def create_todo_list(
     color: str | None = None,
     sort_order: int = 0,
 ) -> dict[str, Any]:
-    """创建一个新的自定义待办清单（color 可选 violet/sky/emerald/amber/rose/slate）。"""
+    """创建一个新的自定义待办清单（color 可选 18 种预设色名如 violet/sky/emerald/amber/rose/indigo/teal 等，或任意 #RRGGBB 十六进制色值）。"""
     actor = _require_actor("todos:write")
     async with _mcp_session() as db:
         lst = await todos_service.create_todo_list(
@@ -357,7 +357,7 @@ async def update_todo_list(
 
 @mcp_server.tool(annotations=DELETE_ANNOTATIONS)
 async def delete_todo_list(list_id: str, delete_todos: bool = False) -> dict[str, Any]:
-    """软删除待办清单（移入回收站）；delete_todos=False 时清单内待办会保留并移回收集箱。"""
+    """软删除待办清单（移入回收站）；delete_todos=False 时清单内待办会保留并移回「未归类」。"""
     actor = _require_actor("todos:write")
     async with _mcp_session() as db:
         await todos_service.delete_todo_list(db, actor, list_id, delete_todos=delete_todos)

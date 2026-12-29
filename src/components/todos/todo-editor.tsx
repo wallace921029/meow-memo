@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
-import { Calendar, Check, ChevronLeft, Plus, Trash2, X } from "lucide-react";
+import { Calendar, Check, ChevronLeft, Flag, Plus, Trash2, X } from "lucide-react";
 import { LinkedNotePicker } from "@/components/memories/linked-note-picker";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -20,20 +20,58 @@ import { toast } from "@/components/ui/toast";
 import { api, getApiError } from "@/lib/api";
 import type { TodoItem, TodoList, TodoPriority, TodoSubtask } from "@/types/api";
 
-export const TODO_LIST_COLORS: Record<string, { dot: string; label: string }> = {
-  violet: { dot: "bg-violet-500", label: "Violet" },
-  sky: { dot: "bg-sky-500", label: "Sky" },
-  emerald: { dot: "bg-emerald-500", label: "Emerald" },
-  amber: { dot: "bg-amber-500", label: "Amber" },
-  rose: { dot: "bg-rose-500", label: "Rose" },
-  slate: { dot: "bg-slate-400", label: "Slate" },
+export const TODO_LIST_COLORS: Record<string, { dot: string; label: string; hex: string }> = {
+  red: { dot: "bg-red-500", label: "Red", hex: "#ef4444" },
+  rose: { dot: "bg-rose-500", label: "Rose", hex: "#f43f5e" },
+  pink: { dot: "bg-pink-500", label: "Pink", hex: "#ec4899" },
+  fuchsia: { dot: "bg-fuchsia-500", label: "Fuchsia", hex: "#d946ef" },
+  purple: { dot: "bg-purple-500", label: "Purple", hex: "#a855f7" },
+  violet: { dot: "bg-violet-500", label: "Violet", hex: "#8b5cf6" },
+  indigo: { dot: "bg-indigo-500", label: "Indigo", hex: "#6366f1" },
+  blue: { dot: "bg-blue-500", label: "Blue", hex: "#3b82f6" },
+  sky: { dot: "bg-sky-500", label: "Sky", hex: "#0ea5e9" },
+  cyan: { dot: "bg-cyan-500", label: "Cyan", hex: "#06b6d4" },
+  teal: { dot: "bg-teal-500", label: "Teal", hex: "#14b8a6" },
+  emerald: { dot: "bg-emerald-500", label: "Emerald", hex: "#10b981" },
+  green: { dot: "bg-green-500", label: "Green", hex: "#22c55e" },
+  lime: { dot: "bg-lime-500", label: "Lime", hex: "#84cc16" },
+  yellow: { dot: "bg-yellow-500", label: "Yellow", hex: "#eab308" },
+  amber: { dot: "bg-amber-500", label: "Amber", hex: "#f59e0b" },
+  orange: { dot: "bg-orange-500", label: "Orange", hex: "#f97316" },
+  slate: { dot: "bg-slate-400", label: "Slate", hex: "#94a3b8" },
 };
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+export function isCustomHexColor(color: string | null | undefined): boolean {
+  return Boolean(color && HEX_COLOR_RE.test(color));
+}
+
+export function resolveListHex(color: string | null | undefined): string {
+  if (color && color in TODO_LIST_COLORS) {
+    return TODO_LIST_COLORS[color].hex;
+  }
+  if (isCustomHexColor(color)) {
+    return color as string;
+  }
+  return TODO_LIST_COLORS.violet.hex;
+}
 
 export function getListDotClass(color: string | null | undefined): string {
   if (color && color in TODO_LIST_COLORS) {
     return TODO_LIST_COLORS[color].dot;
   }
+  if (isCustomHexColor(color)) {
+    return "";
+  }
   return "bg-primary";
+}
+
+export function getListDotStyle(color: string | null | undefined): { backgroundColor: string } | undefined {
+  if (isCustomHexColor(color)) {
+    return { backgroundColor: color as string };
+  }
+  return undefined;
 }
 
 interface TodoEditorProps {
@@ -46,10 +84,28 @@ interface TodoEditorProps {
   onSaved: () => void;
 }
 
-const PRIORITY_STYLES: Record<TodoPriority, string> = {
-  low: "aria-pressed:text-sky-600 dark:aria-pressed:text-sky-400",
-  medium: "aria-pressed:text-amber-600 dark:aria-pressed:text-amber-400",
-  high: "aria-pressed:text-rose-600 dark:aria-pressed:text-rose-400",
+export const PRIORITY_META: Record<
+  TodoPriority,
+  { iconClass: string; badgeClass: string; ringClass: string; activeTextClass: string }
+> = {
+  high: {
+    iconClass: "fill-rose-500/25 text-rose-500",
+    badgeClass: "bg-rose-500/12 text-rose-600 dark:text-rose-400",
+    ringClass: "border-rose-500/80 hover:border-rose-500 hover:bg-rose-500/10",
+    activeTextClass: "aria-pressed:text-rose-600 dark:aria-pressed:text-rose-400",
+  },
+  medium: {
+    iconClass: "fill-amber-500/25 text-amber-500",
+    badgeClass: "bg-amber-500/12 text-amber-700 dark:text-amber-400",
+    ringClass: "border-amber-500/75 hover:border-amber-500 hover:bg-amber-500/10",
+    activeTextClass: "aria-pressed:text-amber-600 dark:aria-pressed:text-amber-400",
+  },
+  low: {
+    iconClass: "fill-sky-500/20 text-sky-500",
+    badgeClass: "bg-sky-500/12 text-sky-600 dark:text-sky-400",
+    ringClass: "border-sky-500/65 hover:border-sky-500 hover:bg-sky-500/10",
+    activeTextClass: "aria-pressed:text-sky-600 dark:aria-pressed:text-sky-400",
+  },
 };
 
 export function TodoEditor({
@@ -78,12 +134,11 @@ export function TodoEditor({
 
   const todayStr = dayjs().format("YYYY-MM-DD");
   const tomorrowStr = dayjs().add(1, "day").format("YYYY-MM-DD");
+  const nextWeekStr = dayjs().add(7, "day").format("YYYY-MM-DD");
 
   const resolvedListId = listId === "__inbox__" ? null : listId;
-  const activeListName =
-    resolvedListId === null
-      ? t("todos.listInboxOption")
-      : lists.find((l) => l.id === resolvedListId)?.name || t("todos.listInboxOption");
+  const activeList = resolvedListId ? lists.find((l) => l.id === resolvedListId) : undefined;
+  const activeListName = activeList?.name || t("todos.listInboxOption");
 
   const doneCount = todo
     ? subtasks.filter((s) => s.is_completed).length
@@ -272,11 +327,15 @@ export function TodoEditor({
 
           {/* Priority + Due Date */}
           <div className="grid gap-4 sm:grid-cols-2">
-            <fieldset className="min-w-0">
-              <legend className="mb-2 text-sm font-medium md:text-xs">
+            <div
+              role="group"
+              aria-labelledby="todo-priority-label"
+              className="min-w-0 space-y-2"
+            >
+              <Label id="todo-priority-label" className="md:text-xs">
                 {t("todos.priorityLabel")}
-              </legend>
-              <div className="grid grid-cols-3 gap-1 rounded-xl bg-secondary p-1">
+              </Label>
+              <div className="grid h-11 grid-cols-3 gap-1 rounded-xl bg-secondary p-1 md:h-9.5">
                 {(
                   [
                     { value: "low", label: t("todos.priorityShortLow") },
@@ -289,13 +348,14 @@ export function TodoEditor({
                     type="button"
                     aria-pressed={priority === item.value}
                     onClick={() => setPriority(item.value)}
-                    className={`rounded-lg py-2 text-sm font-medium text-muted-foreground transition-colors aria-pressed:bg-card aria-pressed:shadow-xs md:py-1.5 md:text-xs ${PRIORITY_STYLES[item.value]}`}
+                    className={`inline-flex h-full items-center justify-center gap-1.5 rounded-lg text-sm font-medium text-muted-foreground transition-colors aria-pressed:bg-card aria-pressed:shadow-xs md:text-xs ${PRIORITY_META[item.value].activeTextClass}`}
                   >
-                    {item.label}
+                    <Flag className={`size-3.5 ${PRIORITY_META[item.value].iconClass}`} />
+                    <span>{item.label}</span>
                   </button>
                 ))}
               </div>
-            </fieldset>
+            </div>
 
             <div className="min-w-0 space-y-2">
               <Label htmlFor="todo-due" className="md:text-xs">
@@ -309,7 +369,7 @@ export function TodoEditor({
                     type="date"
                     value={dueDate}
                     onChange={(e) => setDueDate(e.target.value)}
-                    className="h-10 rounded-xl bg-card pl-8 text-xs md:h-9 md:bg-secondary"
+                    className="h-11 rounded-xl bg-card pl-8 text-sm md:h-9.5 md:bg-secondary md:text-xs"
                   />
                 </div>
                 {dueDate && (
@@ -318,7 +378,7 @@ export function TodoEditor({
                     size="icon-sm"
                     variant="ghost"
                     aria-label={t("todos.dueClear")}
-                    className="size-9 shrink-0 rounded-xl text-muted-foreground"
+                    className="size-11 shrink-0 rounded-xl text-muted-foreground md:size-9.5"
                     onClick={() => setDueDate("")}
                   >
                     <X className="size-3.5" />
@@ -326,28 +386,28 @@ export function TodoEditor({
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => setDueDate(todayStr)}
-                  className={`rounded-lg px-2 py-0.5 font-medium transition-colors ${
-                    dueDate === todayStr
-                      ? "bg-accent text-primary"
-                      : "bg-secondary text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {t("todos.dueToday")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDueDate(tomorrowStr)}
-                  className={`rounded-lg px-2 py-0.5 font-medium transition-colors ${
-                    dueDate === tomorrowStr
-                      ? "bg-accent text-primary"
-                      : "bg-secondary text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {t("todos.dueTomorrow")}
-                </button>
+                {(
+                  [
+                    { value: todayStr, label: t("todos.dueToday") },
+                    { value: tomorrowStr, label: t("todos.dueTomorrow") },
+                    { value: nextWeekStr, label: t("todos.dueNextWeek") },
+                  ] as const
+                ).map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() =>
+                      setDueDate((prev) => (prev === preset.value ? "" : preset.value))
+                    }
+                    className={`rounded-lg px-2 py-0.5 font-medium transition-colors ${
+                      dueDate === preset.value
+                        ? "bg-accent text-primary"
+                        : "bg-secondary text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
               </div>
             </div>
           </div>
@@ -360,15 +420,30 @@ export function TodoEditor({
                 value={listId}
                 onValueChange={(val) => setListId(val || "__inbox__")}
               >
-                <SelectTrigger className="h-10 w-full rounded-xl bg-card md:h-9.5 md:bg-secondary">
-                  <SelectValue>{activeListName}</SelectValue>
+                <SelectTrigger className="h-11 w-full rounded-xl bg-card px-2.5 md:h-9.5 md:bg-secondary">
+                  <SelectValue>
+                    {activeList ? (
+                      <span className="inline-flex min-w-0 items-center gap-2">
+                        <span
+                          className={`size-2 shrink-0 rounded-full ${getListDotClass(activeList.color)}`}
+                          style={getListDotStyle(activeList.color)}
+                        />
+                        <span className="truncate">{activeListName}</span>
+                      </span>
+                    ) : (
+                      activeListName
+                    )}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__inbox__">{t("todos.listInboxOption")}</SelectItem>
                   {lists.map((lst) => (
                     <SelectItem key={lst.id} value={lst.id}>
                       <span className="inline-flex items-center gap-2">
-                        <span className={`size-2 rounded-full ${getListDotClass(lst.color)}`} />
+                        <span
+                          className={`size-2 rounded-full ${getListDotClass(lst.color)}`}
+                          style={getListDotStyle(lst.color)}
+                        />
                         <span>{lst.name}</span>
                       </span>
                     </SelectItem>
@@ -386,7 +461,7 @@ export function TodoEditor({
                 value={tags}
                 onChange={(e) => setTags(e.target.value)}
                 placeholder="sprint, backend"
-                className="h-10 rounded-xl bg-card md:h-9.5 md:bg-secondary"
+                className="h-11 rounded-xl bg-card md:h-9.5 md:bg-secondary"
               />
             </div>
           </div>

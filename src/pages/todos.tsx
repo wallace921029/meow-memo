@@ -17,6 +17,7 @@ import {
   ListChecks,
   ListTodo,
   MoreHorizontal,
+  PanelLeft,
   Pencil,
   Plus,
   Search,
@@ -37,6 +38,10 @@ import type {
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
 import {
   getListDotClass,
+  getListDotStyle,
+  isCustomHexColor,
+  PRIORITY_META,
+  resolveListHex,
   TODO_LIST_COLORS,
   TodoEditor,
 } from "@/components/todos/todo-editor";
@@ -82,20 +87,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 
 const PAGE_SIZE = 20;
-
-const PRIORITY_RING: Record<TodoPriority, string> = {
-  high: "border-rose-500/80 hover:border-rose-500 hover:bg-rose-500/10",
-  medium: "border-amber-500/75 hover:border-amber-500 hover:bg-amber-500/10",
-  low: "border-sky-500/65 hover:border-sky-500 hover:bg-sky-500/10",
-};
-
-const PRIORITY_FLAG_CLASS: Record<TodoPriority, string> = {
-  high: "text-rose-500",
-  medium: "text-amber-500",
-  low: "text-sky-500",
-};
 
 function getPaginationPages(current: number, totalPages: number): Array<number | "ellipsis"> {
   if (totalPages <= 7) {
@@ -151,6 +145,10 @@ export default function TodosPage() {
   const [quickPriority, setQuickPriority] = useState<TodoPriority>("medium");
   const [quickDue, setQuickDue] = useState<string>("");
   const [quickAdding, setQuickAdding] = useState(false);
+
+  // Mobile directory drawer & inline search toggle
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
 
   // Desktop Todo Editor Dialog
   const [editorDialog, setEditorDialog] = useState<{ todo?: TodoItem } | null>(null);
@@ -340,14 +338,12 @@ export default function TodosPage() {
   const listMap = useMemo(() => new Map(lists.map((l) => [l.id, l])), [lists]);
 
   function openTodoEditor(todo?: TodoItem) {
-    const defaultDue = !selectedListId && activeView === "today" ? todayStr : null;
     if (isMobile) {
       if (todo) {
         void navigate(`/todos/${todo.id}/edit`, { state: { from: "/todos" } });
       } else {
         const q = new URLSearchParams();
         if (selectedListId) q.set("list_id", selectedListId);
-        if (defaultDue) q.set("due_date", defaultDue);
         const suffix = q.toString() ? `?${q.toString()}` : "";
         void navigate(`/todos/new${suffix}`, { state: { from: "/todos" } });
       }
@@ -526,9 +522,9 @@ export default function TodosPage() {
   ] as const;
 
   const activeListObj = selectedListId ? listMap.get(selectedListId) || null : null;
-  const activeHeaderTitle = activeListObj
-    ? activeListObj.name
-    : smartViews.find((v) => v.id === activeView)?.label || t("todos.title");
+  const activeSmartViewObj = smartViews.find((v) => v.id === activeView) || smartViews[3];
+  const ActiveSmartIcon = activeSmartViewObj.icon;
+  const activeHeaderTitle = activeListObj ? activeListObj.name : activeSmartViewObj.label;
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const paginationPages = getPaginationPages(page, totalPages);
@@ -547,6 +543,13 @@ export default function TodosPage() {
     if (item.due_date === tomorrowStr) return t("todos.dueTomorrow");
     return dayjs(item.due_date).format("MM-DD");
   };
+
+  const priorityShortLabel = (p: TodoPriority) =>
+    p === "high"
+      ? t("todos.priorityShortHigh")
+      : p === "low"
+        ? t("todos.priorityShortLow")
+        : t("todos.priorityShortMedium");
 
   const priorityFilterLabel =
     priorityFilter === "all"
@@ -686,7 +689,10 @@ export default function TodosPage() {
                       className="relative z-10 flex min-w-0 flex-1 items-center gap-2.5 text-left"
                     >
                       <span className="flex size-4 shrink-0 items-center justify-center">
-                        <span className={`size-2 rounded-full ${getListDotClass(lst.color)}`} />
+                        <span
+                          className={`size-2 rounded-full ${getListDotClass(lst.color)}`}
+                          style={getListDotStyle(lst.color)}
+                        />
                       </span>
                       <TruncatedText text={lst.name} side="right" className="min-w-0 flex-1" />
                     </button>
@@ -727,11 +733,53 @@ export default function TodosPage() {
       </SidebarPortal>
 
       {/* Main Sheet Header */}
-      <div className="flex h-12.5 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-4 sm:px-5">
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="flex h-12.5 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3 sm:px-5">
+        {/* Mobile: Tappable Drawer Trigger + Active View/List Title */}
+        <div className="flex min-w-0 items-center gap-1.5 md:hidden">
+          <button
+            type="button"
+            aria-label={t("todos.openDrawer")}
+            onClick={() => setMobileDrawerOpen(true)}
+            className="-ml-1 flex min-w-0 items-center gap-2 rounded-xl px-2 py-1.5 text-left transition-colors active:bg-foreground/[0.06]"
+          >
+            <PanelLeft className="size-4 shrink-0 text-muted-foreground" />
+            {activeListObj ? (
+              <span
+                className={`size-2.5 shrink-0 rounded-full ${getListDotClass(activeListObj.color)}`}
+                style={getListDotStyle(activeListObj.color)}
+              />
+            ) : (
+              <ActiveSmartIcon className={`size-4 shrink-0 ${activeSmartViewObj.iconClass}`} />
+            )}
+            <span className="truncate text-[15px] font-bold tracking-tight">
+              {activeHeaderTitle}
+            </span>
+            <span className="shrink-0 rounded-full bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+              {total}
+            </span>
+          </button>
+
+          {priorityFilter !== "all" && (
+            <button
+              type="button"
+              onClick={() => setPriorityFilter("all")}
+              className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${PRIORITY_META[priorityFilter].badgeClass}`}
+            >
+              <Flag className={`size-2.5 ${PRIORITY_META[priorityFilter].iconClass}`} />
+              <span>{priorityShortLabel(priorityFilter)}</span>
+              <X className="size-2.5 opacity-75" />
+            </button>
+          )}
+        </div>
+
+        {/* Desktop: Expand Sidebar Logo + Active View/List Title */}
+        <div className="hidden min-w-0 items-center gap-2 md:flex">
           <SidebarExpandLogoButton />
           {activeListObj && (
-            <span className={`size-2.5 shrink-0 rounded-full ${getListDotClass(activeListObj.color)}`} />
+            <span
+              className={`size-2.5 shrink-0 rounded-full ${getListDotClass(activeListObj.color)}`}
+              style={getListDotStyle(activeListObj.color)}
+            />
           )}
           <h1 className="truncate text-sm font-bold tracking-tight">{activeHeaderTitle}</h1>
           <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
@@ -739,9 +787,30 @@ export default function TodosPage() {
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          {/* Mobile collapsible search toggle */}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t("todos.toggleSearch")}
+            onClick={() => {
+              setMobileSearchOpen((prev) => {
+                if (prev) setSearchQuery("");
+                return !prev;
+              });
+            }}
+            className={`size-8 rounded-xl md:hidden ${
+              mobileSearchOpen || searchQuery
+                ? "bg-accent text-accent-foreground"
+                : "text-muted-foreground"
+            }`}
+          >
+            <Search className="size-4" />
+          </Button>
+
           {selectedListId && (
-            <label className="hidden cursor-pointer items-center gap-1.5 text-xs text-muted-foreground sm:inline-flex">
+            <label className="hidden cursor-pointer items-center gap-1.5 text-xs text-muted-foreground md:inline-flex">
               <Switch checked={showCompletedInList} onCheckedChange={setShowCompletedInList} />
               <span>{t("todos.showCompletedInList")}</span>
             </label>
@@ -751,106 +820,98 @@ export default function TodosPage() {
             value={priorityFilter}
             onValueChange={(val) => setPriorityFilter((val || "all") as "all" | TodoPriority)}
           >
-            <SelectTrigger className="hidden h-8 w-32 rounded-[10px] bg-secondary/80 text-xs sm:inline-flex">
-              <SelectValue>{priorityFilterLabel}</SelectValue>
+            <SelectTrigger className="hidden h-8 w-36 rounded-[10px] bg-secondary/80 text-xs md:inline-flex">
+              <SelectValue>
+                <span className="inline-flex items-center gap-1.5">
+                  <Flag
+                    className={`size-3 shrink-0 ${
+                      priorityFilter === "all"
+                        ? "text-muted-foreground"
+                        : PRIORITY_META[priorityFilter].iconClass
+                    }`}
+                  />
+                  <span>{priorityFilterLabel}</span>
+                </span>
+              </SelectValue>
             </SelectTrigger>
             <SelectContent align="end">
-              <SelectItem value="all">{t("todos.priorityAll")}</SelectItem>
-              <SelectItem value="high">{t("todos.priorityHigh")}</SelectItem>
-              <SelectItem value="medium">{t("todos.priorityMedium")}</SelectItem>
-              <SelectItem value="low">{t("todos.priorityLow")}</SelectItem>
+              <SelectItem value="all">
+                <span className="inline-flex items-center gap-2">
+                  <Flag className="size-3.5 text-muted-foreground" />
+                  <span>{t("todos.priorityAll")}</span>
+                </span>
+              </SelectItem>
+              <SelectItem value="high">
+                <span className="inline-flex items-center gap-2">
+                  <Flag className={`size-3.5 ${PRIORITY_META.high.iconClass}`} />
+                  <span>{t("todos.priorityHigh")}</span>
+                </span>
+              </SelectItem>
+              <SelectItem value="medium">
+                <span className="inline-flex items-center gap-2">
+                  <Flag className={`size-3.5 ${PRIORITY_META.medium.iconClass}`} />
+                  <span>{t("todos.priorityMedium")}</span>
+                </span>
+              </SelectItem>
+              <SelectItem value="low">
+                <span className="inline-flex items-center gap-2">
+                  <Flag className={`size-3.5 ${PRIORITY_META.low.iconClass}`} />
+                  <span>{t("todos.priorityLow")}</span>
+                </span>
+              </SelectItem>
             </SelectContent>
           </Select>
 
           <Button
             size="sm"
-            className="h-8 rounded-[10px] px-3 text-xs"
+            className="h-8 rounded-[10px] px-2.5 text-xs sm:px-3"
             onClick={() => openTodoEditor()}
           >
             <Plus className="size-3.5" />
-            {t("todos.newTodo")}
+            <span>{t("todos.newTodo")}</span>
           </Button>
         </div>
       </div>
 
-      {/* Mobile Compact Filters */}
-      <div className="shrink-0 space-y-2 border-b border-border/60 bg-secondary/50 px-3.5 py-2.5 md:hidden">
-        <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto">
-          {smartViews.map((item) => {
-            const active = !selectedListId && activeView === item.id;
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  setSelectedListId(null);
-                  setActiveView(item.id);
-                }}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
-                  active
-                    ? "border-primary bg-primary text-primary-foreground"
-                    : "border-border bg-card text-muted-foreground"
-                }`}
-              >
-                <Icon className={`size-3 ${active ? "text-primary-foreground" : item.iconClass}`} />
-                <span>{item.label}</span>
-                {item.count > 0 && (
-                  <span className="text-[10.5px] opacity-80 tabular-nums">{item.count}</span>
-                )}
-              </button>
-            );
-          })}
-
-          {lists.length > 0 && <div className="mx-0.5 h-3.5 w-px shrink-0 bg-border" />}
-
-          {lists.map((lst) => {
-            const active = selectedListId === lst.id;
-            return (
-              <button
-                key={lst.id}
-                type="button"
-                onClick={() => setSelectedListId(lst.id)}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
-                  active
-                    ? "border-primary bg-accent text-accent-foreground"
-                    : "border-border bg-card text-muted-foreground"
-                }`}
-              >
-                <span className={`size-1.5 rounded-full ${getListDotClass(lst.color)}`} />
-                <span>{lst.name}</span>
-              </button>
-            );
-          })}
-
-          <button
-            type="button"
-            onClick={openCreateList}
-            aria-label={t("todos.newList")}
-            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-border bg-card/70 px-2.5 py-1 text-xs text-muted-foreground"
+      {/* Mobile Collapsible Search Bar (hidden by default to maximize task list space) */}
+      <AnimatePresence initial={false}>
+        {(mobileSearchOpen || searchQuery) && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={SPRING_GENTLE}
+            className="shrink-0 overflow-hidden border-b border-border/60 bg-secondary/45 md:hidden"
           >
-            <Plus className="size-3" />
-            <span>{t("todos.newList")}</span>
-          </button>
-        </div>
-
-        <div className="relative">
-          <Search className="pointer-events-none absolute top-2.5 left-3 size-3.5 text-muted-foreground" />
-          <Input
-            placeholder={t("todos.filterPlaceholder")}
-            className="h-8.5 rounded-xl bg-card pl-8.5 text-xs"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
-        </div>
-      </div>
+            <div className="relative px-3.5 py-2">
+              <Search className="pointer-events-none absolute top-4.5 left-6.5 size-3.5 text-muted-foreground" />
+              <Input
+                autoFocus
+                placeholder={t("todos.filterPlaceholder")}
+                className="h-8.5 rounded-xl bg-card pr-8 pl-8.5 text-xs"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  className="absolute top-4 right-5.5 rounded-md p-0.5 text-muted-foreground hover:text-foreground"
+                >
+                  <X className="size-3.5" />
+                </button>
+              )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Main Scroll Canvas */}
       <div
         ref={scrollContainerRef}
-        className="flex-1 overflow-y-auto px-4 py-5 pb-24 sm:px-7 sm:py-6 md:pb-8"
+        className="flex-1 overflow-y-auto px-3.5 py-3.5 pb-24 sm:px-7 sm:py-6 md:pb-8"
       >
-        <div className="mx-auto max-w-4xl space-y-4">
+        <div className="mx-auto max-w-4xl space-y-3 md:space-y-4">
           {/* Quick-Add Bar (shown in all active views) */}
           {(selectedListId || activeView !== "completed") && (
             <form
@@ -888,16 +949,10 @@ export default function TodosPage() {
                         prev === "medium" ? "high" : prev === "high" ? "low" : "medium",
                       )
                     }
-                    className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.05] hover:text-foreground"
+                    className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-semibold transition-colors ${PRIORITY_META[quickPriority].badgeClass}`}
                   >
-                    <Flag className={`size-3 ${PRIORITY_FLAG_CLASS[quickPriority]}`} />
-                    <span>
-                      {quickPriority === "high"
-                        ? t("todos.priorityShortHigh")
-                        : quickPriority === "low"
-                          ? t("todos.priorityShortLow")
-                          : t("todos.priorityShortMedium")}
-                    </span>
+                    <Flag className={`size-3 ${PRIORITY_META[quickPriority].iconClass}`} />
+                    <span>{priorityShortLabel(quickPriority)}</span>
                   </button>
                 </SimpleTooltip>
 
@@ -959,7 +1014,7 @@ export default function TodosPage() {
                         ...SPRING_GENTLE,
                         delay: Math.min((idx % PAGE_SIZE) * 0.02, 0.12),
                       }}
-                      className={`glass-card group rounded-2xl px-4 py-3 transition-colors hover:border-primary/40 ${
+                      className={`glass-card group rounded-2xl px-3.5 py-2.5 transition-colors hover:border-primary/40 md:px-4 md:py-3 ${
                         item.is_completed ? "opacity-75" : ""
                       }`}
                     >
@@ -974,7 +1029,7 @@ export default function TodosPage() {
                           className={`mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border-2 transition-all ${
                             item.is_completed
                               ? "border-emerald-500 bg-emerald-500 text-white"
-                              : PRIORITY_RING[item.priority]
+                              : PRIORITY_META[item.priority].ringClass
                           }`}
                         >
                           {item.is_completed && <Check className="size-3" strokeWidth={2.8} />}
@@ -1011,16 +1066,18 @@ export default function TodosPage() {
                           )}
 
                           {/* Compact metadata line */}
-                          {(dueLabel ||
-                            listObj ||
-                            subTotal > 0 ||
-                            visibleTags.length > 0 ||
-                            item.linked_note_id) && (
-                            <div
-                              className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[11px] text-muted-foreground"
-                              onClick={(e) => e.stopPropagation()}
+                          <div
+                            className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[11px] text-muted-foreground"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-semibold ${PRIORITY_META[item.priority].badgeClass}`}
                             >
-                              {dueLabel && (
+                              <Flag className={`size-2.5 ${PRIORITY_META[item.priority].iconClass}`} />
+                              <span>{priorityShortLabel(item.priority)}</span>
+                            </span>
+
+                            {dueLabel && (
                                 <span
                                   className={`inline-flex items-center gap-1 font-medium tabular-nums ${
                                     item.is_overdue
@@ -1043,6 +1100,7 @@ export default function TodosPage() {
                                 >
                                   <span
                                     className={`size-1.5 rounded-full ${getListDotClass(listObj.color)}`}
+                                    style={getListDotStyle(listObj.color)}
                                   />
                                   <span>{listObj.name}</span>
                                 </button>
@@ -1095,7 +1153,6 @@ export default function TodosPage() {
                                 </button>
                               )}
                             </div>
-                          )}
                         </div>
 
                         {/* Actions menu */}
@@ -1259,6 +1316,192 @@ export default function TodosPage() {
         </div>
       </div>
 
+      {/* Mobile Slide-Out Directory Drawer */}
+      <Sheet open={mobileDrawerOpen} onOpenChange={setMobileDrawerOpen}>
+        <SheetContent
+          side="left"
+          className="glass-popover w-[82vw] max-w-[300px] gap-0 p-0 md:hidden"
+        >
+          <SheetHeader className="border-b border-border/60 px-4 py-3.5">
+            <SheetTitle className="text-sm font-bold">{t("todos.drawerTitle")}</SheetTitle>
+          </SheetHeader>
+
+          <div className="flex-1 space-y-5 overflow-y-auto px-3 py-3.5 pb-[calc(1.5rem+env(safe-area-inset-bottom))]">
+            {/* Smart Views */}
+            <div className="space-y-0.5">
+              <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
+                {t("todos.smartSection")}
+              </div>
+              {smartViews.map((item) => {
+                const active = !selectedListId && activeView === item.id;
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedListId(null);
+                      setActiveView(item.id);
+                      setMobileDrawerOpen(false);
+                    }}
+                    className={`flex h-10 w-full items-center gap-2.5 rounded-xl px-2.5 text-[13.5px] transition-colors ${
+                      active
+                        ? "glass-active-row font-semibold text-foreground"
+                        : "text-muted-foreground active:bg-foreground/[0.05]"
+                    }`}
+                  >
+                    <span className="flex size-4 shrink-0 items-center justify-center">
+                      <Icon className={`size-4 ${item.iconClass}`} />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>
+                    {item.count > 0 && (
+                      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                        {item.count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Custom Lists */}
+            <div className="space-y-0.5">
+              <div className="flex items-center justify-between px-2.5 pb-1">
+                <span className="text-[11px] font-semibold tracking-wide text-muted-foreground/75">
+                  {t("todos.listsSection")}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileDrawerOpen(false);
+                    openCreateList();
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium text-primary active:bg-accent"
+                >
+                  <Plus className="size-3.5" />
+                  <span>{t("todos.newList")}</span>
+                </button>
+              </div>
+
+              {lists.length === 0 ? (
+                <div className="px-2.5 py-2 text-xs text-muted-foreground/75">
+                  {t("todos.listEmptyHint")}
+                </div>
+              ) : (
+                lists.map((lst) => {
+                  const active = selectedListId === lst.id;
+                  return (
+                    <div
+                      key={lst.id}
+                      className={`flex h-10 w-full items-center gap-2 rounded-xl px-2.5 text-[13.5px] transition-colors ${
+                        active
+                          ? "glass-active-row font-semibold text-foreground"
+                          : "text-muted-foreground"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedListId(lst.id);
+                          setMobileDrawerOpen(false);
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                      >
+                        <span className="flex size-4 shrink-0 items-center justify-center">
+                          <span
+                            className={`size-2.5 rounded-full ${getListDotClass(lst.color)}`}
+                            style={getListDotStyle(lst.color)}
+                          />
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{lst.name}</span>
+                        {lst.pending_count > 0 && (
+                          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                            {lst.pending_count}
+                          </span>
+                        )}
+                      </button>
+
+                      <DropdownMenu>
+                        <DropdownMenuTrigger
+                          aria-label={t("todos.cardActions")}
+                          className="flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none active:bg-foreground/[0.06]"
+                        >
+                          <MoreHorizontal className="size-4" />
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-36">
+                          <DropdownMenuItem
+                            onClick={() => {
+                              setMobileDrawerOpen(false);
+                              openEditList(lst);
+                            }}
+                          >
+                            <Pencil className="size-3.5" />
+                            {t("todos.editList")}
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
+                            variant="destructive"
+                            onClick={() => {
+                              setMobileDrawerOpen(false);
+                              setDeleteListTarget(lst);
+                            }}
+                          >
+                            <Trash2 className="size-3.5" />
+                            {t("todos.deleteList")}
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Priority Filter + Show Completed inside Drawer */}
+            <div className="space-y-3 border-t border-border/60 pt-4">
+              <div className="space-y-1.5 px-1">
+                <div className="px-1.5 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
+                  {t("todos.priorityLabel")}
+                </div>
+                <div className="grid grid-cols-4 gap-1 rounded-xl bg-secondary p-1">
+                  {(
+                    [
+                      { value: "all", label: t("common.all") },
+                      { value: "high", label: t("todos.priorityShortHigh") },
+                      { value: "medium", label: t("todos.priorityShortMedium") },
+                      { value: "low", label: t("todos.priorityShortLow") },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setPriorityFilter(opt.value)}
+                      className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-xs font-medium transition-colors ${
+                        priorityFilter === opt.value
+                          ? "bg-card text-foreground shadow-2xs"
+                          : "text-muted-foreground"
+                      }`}
+                    >
+                      {opt.value !== "all" && (
+                        <Flag className={`size-3 ${PRIORITY_META[opt.value].iconClass}`} />
+                      )}
+                      <span>{opt.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {selectedListId && (
+                <label className="flex cursor-pointer items-center justify-between rounded-xl px-2.5 py-2 text-xs text-foreground">
+                  <span>{t("todos.showCompletedInList")}</span>
+                  <Switch checked={showCompletedInList} onCheckedChange={setShowCompletedInList} />
+                </label>
+              )}
+            </div>
+          </div>
+        </SheetContent>
+      </Sheet>
+
       {/* Desktop Todo Editor Dialog */}
       <Dialog open={Boolean(editorDialog)} onOpenChange={(open) => !open && setEditorDialog(null)}>
         <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl sm:max-w-lg">
@@ -1267,7 +1510,6 @@ export default function TodosPage() {
               todo={editorDialog.todo}
               lists={lists}
               defaultListId={selectedListId}
-              defaultDueDate={!selectedListId && activeView === "today" ? todayStr : null}
               onCancel={() => setEditorDialog(null)}
               onSaved={() => {
                 setEditorDialog(null);
@@ -1305,9 +1547,19 @@ export default function TodosPage() {
               />
             </div>
 
-            <div className="space-y-1.5">
-              <Label className="text-xs">{t("todos.listColorLabel")}</Label>
-              <div className="flex items-center gap-2">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs">{t("todos.listColorLabel")}</Label>
+                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                  <span
+                    className={`size-2.5 rounded-full ${getListDotClass(listColorInput)}`}
+                    style={getListDotStyle(listColorInput)}
+                  />
+                  {resolveListHex(listColorInput).toUpperCase()}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-6 gap-2.5">
                 {Object.entries(TODO_LIST_COLORS).map(([key, meta]) => {
                   const selected = listColorInput === key;
                   return (
@@ -1316,15 +1568,40 @@ export default function TodosPage() {
                       type="button"
                       aria-label={meta.label}
                       onClick={() => setListColorInput(key)}
-                      className={`flex size-7 items-center justify-center rounded-full transition-transform ${
-                        selected ? "scale-110 ring-2 ring-primary ring-offset-2 ring-offset-card" : ""
+                      className={`mx-auto flex size-8 items-center justify-center rounded-full transition-transform hover:scale-110 ${
+                        selected
+                          ? "scale-110 ring-2 ring-primary ring-offset-2 ring-offset-card"
+                          : ""
                       }`}
                     >
-                      <span className={`size-5 rounded-full ${meta.dot}`} />
+                      <span
+                        className={`flex size-6 items-center justify-center rounded-full ${meta.dot}`}
+                      >
+                        {selected && <Check className="size-3.5 text-white" strokeWidth={2.8} />}
+                      </span>
                     </button>
                   );
                 })}
               </div>
+
+              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-border/70 bg-secondary/60 px-3 py-2 text-xs transition-colors hover:border-primary/40">
+                <span className="font-medium text-foreground/85">
+                  {t("todos.listCustomColor")}
+                </span>
+                <div className="flex items-center gap-2">
+                  {isCustomHexColor(listColorInput) && (
+                    <span className="rounded-md bg-accent px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                      {t("todos.listCustomActive")}
+                    </span>
+                  )}
+                  <input
+                    type="color"
+                    value={resolveListHex(listColorInput)}
+                    onChange={(e) => setListColorInput(e.target.value)}
+                    className="size-6 cursor-pointer rounded-md border-0 bg-transparent p-0"
+                  />
+                </div>
+              </label>
             </div>
           </div>
           <DialogFooter>
