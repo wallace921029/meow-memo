@@ -57,6 +57,7 @@ class McpApiKeyOut(BaseModel):
     id: str
     name: str
     key_prefix: str
+    raw_key: str | None = None
     scopes: list[str]
     last_used_at: datetime | None
     expires_at: datetime | None

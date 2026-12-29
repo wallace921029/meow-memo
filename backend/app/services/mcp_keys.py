@@ -7,17 +7,27 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import ensure_utc, utcnow
-from app.core.security import VALID_MCP_SCOPES, generate_mcp_api_key, hash_mcp_api_key
+from app.core.security import (
+    VALID_MCP_SCOPES,
+    decrypt_secret,
+    encrypt_secret,
+    generate_mcp_api_key,
+    hash_mcp_api_key,
+)
 from app.models.models import McpApiKey
 from app.schemas.settings import McpApiKeyCreate, McpApiKeyCreatedOut, McpApiKeyOut
 from app.services.audit import ActorContext, record_audit
 
 
-def to_key_out(key: McpApiKey) -> McpApiKeyOut:
+def to_key_out(key: McpApiKey, raw_key_override: str | None = None) -> McpApiKeyOut:
+    raw_key = raw_key_override
+    if raw_key is None and key.key_encrypted:
+        raw_key = decrypt_secret(key.key_encrypted)
     return McpApiKeyOut(
         id=key.id,
         name=key.name,
         key_prefix=key.key_prefix,
+        raw_key=raw_key,
         scopes=list(key.scopes or []),
         last_used_at=ensure_utc(key.last_used_at),
         expires_at=ensure_utc(key.expires_at),
@@ -52,6 +62,7 @@ async def create_mcp_key(
         name=data.name.strip(),
         key_prefix=key_prefix,
         key_hash=key_hash,
+        key_encrypted=encrypt_secret(raw_key),
         scopes=scopes,
         expires_at=expires_at,
     )
@@ -69,8 +80,7 @@ async def create_mcp_key(
     await db.refresh(record)
 
     return McpApiKeyCreatedOut(
-        **to_key_out(record).model_dump(),
-        raw_key=raw_key,
+        **to_key_out(record, raw_key_override=raw_key).model_dump(),
     )
 
 
@@ -81,12 +91,12 @@ async def revoke_mcp_key(db: AsyncSession, actor: ActorContext, key_id: str) -> 
     record = res.scalar_one_or_none()
     if not record:
         raise HTTPException(status_code=404, detail="API Key 不存在")
-    if record.revoked_at is None:
-        record.revoked_at = utcnow()
-        await record_audit(
-            db, actor, "revoke_mcp_key", "mcp_api_key", record.id, f"吊销 MCP API Key「{record.name}」"
-        )
-        await db.commit()
+    key_name = record.name
+    await db.delete(record)
+    await record_audit(
+        db, actor, "delete_mcp_key", "mcp_api_key", key_id, f"删除 MCP API Key「{key_name}」"
+    )
+    await db.commit()
 
 
 async def authenticate_mcp_key(db: AsyncSession, raw_key: str) -> ActorContext | None:

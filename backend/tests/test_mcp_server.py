@@ -42,6 +42,11 @@ async def test_mcp_streamable_http_auth_scopes_tools_resources_and_audit(client)
     ).json()
     mem_raw_key = mem_key["raw_key"]
 
+    # Listing MCP keys returns the decrypted raw_key so users can view it repeatedly
+    listed_keys = (await client.get("/api/v1/mcp-keys", headers=headers)).json()
+    matched = next(k for k in listed_keys if k["id"] == mem_key["id"])
+    assert matched["raw_key"] == mem_raw_key
+
     # Initialize & list tools
     init_resp = await _mcp_rpc(
         client,
@@ -185,7 +190,9 @@ async def test_mcp_streamable_http_auth_scopes_tools_resources_and_audit(client)
     actions = {log["action"] for log in audit_logs}
     assert {"create_memory", "promote_memory", "create_note", "update_note", "delete_note"} <= actions
 
-    # 4. Revoke key -> immediately rejected with 401
+    # 4. Delete key -> removed from list & immediately rejected with 401
     await client.delete(f"/api/v1/mcp-keys/{mem_key['id']}", headers=headers)
-    revoked = await _mcp_rpc(client, mem_raw_key, "tools/list", {})
-    assert revoked.status_code == 401
+    remaining_keys = (await client.get("/api/v1/mcp-keys", headers=headers)).json()
+    assert all(k["id"] != mem_key["id"] for k in remaining_keys)
+    deleted_resp = await _mcp_rpc(client, mem_raw_key, "tools/list", {})
+    assert deleted_resp.status_code == 401

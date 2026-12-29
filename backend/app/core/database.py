@@ -91,13 +91,20 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
         await conn.run_sync(Base.metadata.create_all)
 
         # Lightweight schema evolution for pre-existing local SQLite dev DBs
-        def _ensure_user_superadmin_column(sync_conn) -> None:
+        def _ensure_sqlite_compat_columns(sync_conn) -> None:
             inspector = inspect(sync_conn)
-            if "users" in inspector.get_table_names():
+            tables = set(inspector.get_table_names())
+            if "users" in tables:
                 cols = {c["name"] for c in inspector.get_columns("users")}
                 if "is_superadmin" not in cols:
                     sync_conn.execute(
                         text("ALTER TABLE users ADD COLUMN is_superadmin BOOLEAN NOT NULL DEFAULT 0")
                     )
+            if "mcp_api_keys" in tables:
+                cols = {c["name"] for c in inspector.get_columns("mcp_api_keys")}
+                if "key_encrypted" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE mcp_api_keys ADD COLUMN key_encrypted TEXT")
+                    )
 
-        await conn.run_sync(_ensure_user_superadmin_column)
+        await conn.run_sync(_ensure_sqlite_compat_columns)

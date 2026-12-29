@@ -7,6 +7,7 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Crown,
   Globe,
@@ -96,7 +97,7 @@ export default function SettingsPage() {
     "memories:write",
   ]);
   const [newKeyExpiry, setNewKeyExpiry] = useState("");
-  const [createdKey, setCreatedKey] = useState<McpApiKeyCreated | null>(null);
+  const [expandedKeyIds, setExpandedKeyIds] = useState<Set<string>>(() => new Set());
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Audit logs
@@ -112,7 +113,7 @@ export default function SettingsPage() {
   const [inviteInfo, setInviteInfo] = useState<InviteCodeInfo | null>(null);
   const [refreshingInvite, setRefreshingInvite] = useState(false);
   const [inviteMsg, setInviteMsg] = useState<string | null>(null);
-  const [revokeTarget, setRevokeTarget] = useState<McpApiKey | null>(null);
+  const [deleteKeyTarget, setDeleteKeyTarget] = useState<McpApiKey | null>(null);
   const [refreshInviteConfirmOpen, setRefreshInviteConfirmOpen] = useState(false);
 
   const mcpEndpointUrl = `${window.location.origin}/mcp`;
@@ -248,7 +249,7 @@ export default function SettingsPage() {
       setKeyDialogOpen(false);
       setNewKeyName("");
       setNewKeyExpiry("");
-      setCreatedKey(res.data);
+      setMcpKeys((prev) => [res.data, ...prev.filter((item) => item.id !== res.data.id)]);
       toast.add({ title: t("settings.mcpCreatedToast", { name: res.data.name }), type: "success" });
       await Promise.all([loadKeys(), loadAudits()]);
     } catch (err) {
@@ -256,13 +257,28 @@ export default function SettingsPage() {
     }
   };
 
-  const handleRevokeKey = async (k: McpApiKey) => {
+  const toggleKeyExpanded = (keyId: string) => {
+    setExpandedKeyIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(keyId)) next.delete(keyId);
+      else next.add(keyId);
+      return next;
+    });
+  };
+
+  const handleDeleteKey = async (k: McpApiKey) => {
     try {
       await api.delete(`/mcp-keys/${k.id}`);
-      toast.add({ title: t("settings.mcpRevokedToast", { name: k.name }), type: "info" });
+      setExpandedKeyIds((prev) => {
+        if (!prev.has(k.id)) return prev;
+        const next = new Set(prev);
+        next.delete(k.id);
+        return next;
+      });
+      toast.add({ title: t("settings.mcpDeletedToast", { name: k.name }), type: "info" });
       await Promise.all([loadKeys(), loadAudits()]);
     } catch (err) {
-      toast.add({ title: getApiError(err, t("settings.mcpRevokeFailed")), type: "error" });
+      toast.add({ title: getApiError(err, t("settings.mcpDeleteFailed")), type: "error" });
     }
   };
 
@@ -851,58 +867,158 @@ export default function SettingsPage() {
                 <div className="space-y-2.5">
                   {mcpKeys.map((k) => {
                     const revoked = Boolean(k.revoked_at);
+                    const isExpanded = expandedKeyIds.has(k.id);
                     return (
                       <div
                         key={k.id}
-                        className="glass-card flex flex-col justify-between gap-3 rounded-2xl p-4 sm:flex-row sm:items-center"
+                        className="glass-card min-w-0 overflow-hidden rounded-2xl p-4"
                       >
-                        <div className="space-y-1.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-semibold">{k.name}</span>
-                            <code className="rounded-md bg-muted px-1.5 py-0.5 text-[11px]">
-                              {k.key_prefix}…
-                            </code>
-                            {revoked ? (
-                              <Badge variant="destructive" className="rounded-full text-[10px]">
-                                {t("settings.mcpRevoked")}
-                              </Badge>
-                            ) : (
-                              <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                                {t("settings.mcpActive")}
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex flex-wrap gap-1">
-                            {k.scopes.map((sc) => (
-                              <span
-                                key={sc}
-                                className="rounded-md border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
-                              >
-                                {sc}
-                              </span>
-                            ))}
-                          </div>
-                          <div className="text-[11px] text-muted-foreground">
-                            {t("settings.mcpCreatedAt", {
-                              time: dayjs(k.created_at).format("YYYY-MM-DD HH:mm"),
-                            })}
-                            {k.last_used_at &&
-                              t("settings.mcpLastUsed", {
-                                time: dayjs(k.last_used_at).format("MM-DD HH:mm"),
+                        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                          <div className="min-w-0 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-semibold">{k.name}</span>
+                              <code className="rounded-md bg-muted px-1.5 py-0.5 text-[11px]">
+                                {k.key_prefix}…
+                              </code>
+                              {revoked ? (
+                                <Badge variant="destructive" className="rounded-full text-[10px]">
+                                  {t("settings.mcpRevoked")}
+                                </Badge>
+                              ) : (
+                                <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                                  {t("settings.mcpActive")}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {k.scopes.map((sc) => (
+                                <span
+                                  key={sc}
+                                  className="rounded-md border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                                >
+                                  {sc}
+                                </span>
+                              ))}
+                            </div>
+                            <div className="text-[11px] text-muted-foreground">
+                              {t("settings.mcpCreatedAt", {
+                                time: dayjs(k.created_at).format("YYYY-MM-DD HH:mm"),
                               })}
+                              {k.last_used_at &&
+                                t("settings.mcpLastUsed", {
+                                  time: dayjs(k.last_used_at).format("MM-DD HH:mm"),
+                                })}
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 flex-wrap items-center gap-1.5 self-start sm:self-auto">
+                            {!revoked && (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                className="rounded-lg"
+                                onClick={() => toggleKeyExpanded(k.id)}
+                              >
+                                <ChevronDown
+                                  className={`size-3 transition-transform duration-150 ${
+                                    isExpanded ? "rotate-180" : ""
+                                  }`}
+                                />
+                                {isExpanded
+                                  ? t("settings.mcpHideButton")
+                                  : t("settings.mcpViewButton")}
+                              </Button>
+                            )}
+                            <Button
+                              variant="destructive"
+                              size="xs"
+                              className="rounded-lg"
+                              onClick={() => setDeleteKeyTarget(k)}
+                            >
+                              <Trash2 className="size-3" />
+                              {t("settings.mcpDeleteButton")}
+                            </Button>
                           </div>
                         </div>
-                        {!revoked && (
-                          <Button
-                            variant="destructive"
-                            size="xs"
-                            className="self-start rounded-lg sm:self-auto"
-                            onClick={() => setRevokeTarget(k)}
-                          >
-                            <Trash2 className="size-3" />
-                            {t("settings.mcpRevokeButton")}
-                          </Button>
-                        )}
+
+                        <AnimatePresence initial={false}>
+                          {isExpanded && !revoked && (
+                            <motion.div
+                              initial={{ height: 0, opacity: 0 }}
+                              animate={{ height: "auto", opacity: 1 }}
+                              exit={{ height: 0, opacity: 0 }}
+                              transition={SPRING_GENTLE}
+                              className="overflow-hidden"
+                            >
+                              <div className="mt-3.5 min-w-0 space-y-3 border-t border-border/60 pt-3.5">
+                                {k.raw_key ? (
+                                  <>
+                                    <div className="min-w-0 space-y-1.5">
+                                      <div className="flex items-center justify-between gap-2 text-xs font-medium">
+                                        <span>{t("settings.mcpKeyLabel")}</span>
+                                        <Button
+                                          size="xs"
+                                          variant="ghost"
+                                          className="shrink-0"
+                                          onClick={() =>
+                                            k.raw_key &&
+                                            void copyText(`raw-key-${k.id}`, k.raw_key)
+                                          }
+                                        >
+                                          {copiedId === `raw-key-${k.id}` ? (
+                                            <Check className="size-3 text-emerald-600" />
+                                          ) : (
+                                            <Copy className="size-3" />
+                                          )}
+                                          {t("common.copy")}
+                                        </Button>
+                                      </div>
+                                      <div className="min-w-0 rounded-xl border border-border/70 bg-secondary px-3 py-2 font-mono text-xs leading-5 break-all select-all text-foreground/90">
+                                        {k.raw_key}
+                                      </div>
+                                    </div>
+
+                                    <div className="min-w-0 space-y-1.5">
+                                      <div className="flex items-center justify-between gap-2 text-xs font-medium">
+                                        <span className="truncate">
+                                          {t("settings.mcpSnippetLabel")}
+                                        </span>
+                                        <Button
+                                          size="xs"
+                                          variant="ghost"
+                                          className="shrink-0"
+                                          onClick={() =>
+                                            k.raw_key &&
+                                            void copyText(
+                                              `mcp-json-${k.id}`,
+                                              buildMcpJsonConfig(k.raw_key),
+                                            )
+                                          }
+                                        >
+                                          {copiedId === `mcp-json-${k.id}` ? (
+                                            <Check className="size-3 text-emerald-600" />
+                                          ) : (
+                                            <Copy className="size-3" />
+                                          )}
+                                          {t("settings.mcpCopyJson")}
+                                        </Button>
+                                      </div>
+                                      <pre className="w-full max-w-full overflow-x-auto whitespace-pre-wrap break-all rounded-xl border border-border/70 bg-secondary p-3 font-mono text-[11px] leading-5 text-foreground/90 select-all">
+                                        {buildMcpJsonConfig(k.raw_key)}
+                                      </pre>
+                                    </div>
+                                  </>
+                                ) : (
+                                  <Alert className="rounded-xl border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-300">
+                                    <AlertCircle className="size-4" />
+                                    <AlertDescription className="text-xs text-amber-800 dark:text-amber-300">
+                                      {t("settings.mcpLegacyUnavailable")}
+                                    </AlertDescription>
+                                  </Alert>
+                                )}
+                              </div>
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
                       </div>
                     );
                   })}
@@ -1197,72 +1313,15 @@ export default function SettingsPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Created Key One-Time Reveal Dialog */}
-      <Dialog open={Boolean(createdKey)} onOpenChange={(open) => !open && setCreatedKey(null)}>
-        <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl sm:max-w-xl">
-          <DialogHeader>
-            <DialogTitle>{t("settings.mcpRevealTitle")}</DialogTitle>
-            <DialogDescription>{t("settings.mcpRevealDesc")}</DialogDescription>
-          </DialogHeader>
-          {createdKey && (
-            <div className="space-y-3">
-              <div className="flex items-center gap-2 rounded-xl border bg-secondary p-2.5 font-mono text-xs">
-                <span className="flex-1 break-all">{createdKey.raw_key}</span>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  className="shrink-0 rounded-lg"
-                  onClick={() => void copyText("raw-key", createdKey.raw_key)}
-                >
-                  {copiedId === "raw-key" ? (
-                    <Check className="size-3 text-emerald-600" />
-                  ) : (
-                    <Copy className="size-3" />
-                  )}
-                  {t("common.copy")}
-                </Button>
-              </div>
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs font-medium">
-                  <span>{t("settings.mcpSnippetLabel")}</span>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    onClick={() =>
-                      void copyText("mcp-json", buildMcpJsonConfig(createdKey.raw_key))
-                    }
-                  >
-                    {copiedId === "mcp-json" ? (
-                      <Check className="size-3 text-emerald-600" />
-                    ) : (
-                      <Copy className="size-3" />
-                    )}
-                    {t("settings.mcpCopyJson")}
-                  </Button>
-                </div>
-                <pre className="overflow-x-auto rounded-xl bg-secondary p-3 font-mono text-[11px] leading-5">
-                  {buildMcpJsonConfig(createdKey.raw_key)}
-                </pre>
-              </div>
-            </div>
-          )}
-          <DialogFooter>
-            <Button className="rounded-xl" onClick={() => setCreatedKey(null)}>
-              {t("settings.mcpSavedDone")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
       <ConfirmDialog
-        open={Boolean(revokeTarget)}
-        onOpenChange={(open) => !open && setRevokeTarget(null)}
-        title={t("settings.mcpRevokeConfirmTitle")}
-        description={t("settings.mcpRevokeConfirmDesc", { name: revokeTarget?.name || "" })}
-        confirmLabel={t("settings.mcpConfirmRevoke")}
+        open={Boolean(deleteKeyTarget)}
+        onOpenChange={(open) => !open && setDeleteKeyTarget(null)}
+        title={t("settings.mcpDeleteConfirmTitle")}
+        description={t("settings.mcpDeleteConfirmDesc", { name: deleteKeyTarget?.name || "" })}
+        confirmLabel={t("settings.mcpConfirmDelete")}
         destructive
         onConfirm={() => {
-          if (revokeTarget) void handleRevokeKey(revokeTarget);
+          if (deleteKeyTarget) void handleDeleteKey(deleteKeyTarget);
         }}
       />
 

@@ -146,6 +146,7 @@ export interface McpApiKey {
   id: string;
   name: string;
   key_prefix: string;
+  raw_key: string | null;
   scopes: McpScope[];
   last_used_at: string | null;
   expires_at: string | null;

@@ -14,6 +14,7 @@ import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  ArchiveRestore,
   Brain,
   Check,
   Crown,
@@ -28,7 +29,6 @@ import {
   Settings,
   Sparkles,
   Sun,
-  Trash2,
 } from "lucide-react";
 import { useAuth } from "@/context/auth-context";
 import { useLanguage } from "@/context/language-context";
@@ -62,7 +62,7 @@ import {
 const MOBILE_NAV_ITEMS = [
   { to: "/notes", labelKey: "nav.notes", icon: FileText },
   { to: "/memories", labelKey: "nav.memories", icon: Brain },
-  { to: "/trash", labelKey: "nav.trash", icon: Trash2 },
+  { to: "/trash", labelKey: "nav.trash", icon: ArchiveRestore },
   { to: "/settings", labelKey: "nav.settings", icon: Settings },
 ] as const;
 
@@ -295,7 +295,6 @@ export function AppShell() {
   };
 
   const isTrashActive = location.pathname.startsWith("/trash");
-  const isSettingsActive = location.pathname.startsWith("/settings");
   const ThemeTriggerIcon = theme === "system" ? Monitor : theme === "dark" ? Moon : Sun;
 
   return (
@@ -379,7 +378,7 @@ export function AppShell() {
                 <DropdownMenuSeparator />
                 <DropdownMenuItem onClick={() => navigate("/settings")}>
                   <Settings className="size-3.5" />
-                  {t("nav.settingsAndAccess")}
+                  {t("nav.settings")}
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   variant="destructive"
@@ -531,7 +530,7 @@ export function AppShell() {
           {/* Dynamic Contextual Middle Slot (Portaled by current page: Tree / Filters / Settings Nav) */}
           <div ref={setSidebarSlotEl} className="flex min-h-0 flex-1 flex-col overflow-hidden" />
 
-          {/* Clean Sidebar Footer: User Dropdown + Trash & Settings Icons */}
+          {/* Clean Sidebar Footer: User Dropdown (with Settings) + ArchiveRestore Trash Icon */}
           <div className="flex items-center justify-between gap-1 border-t border-border/60 px-1 pt-2 pb-0.5">
             <DropdownMenu>
               <DropdownMenuTrigger className="flex min-w-0 flex-1 items-center gap-2 rounded-xl px-1.5 py-1 text-left transition-colors outline-none hover:bg-foreground/[0.05]">
@@ -557,7 +556,7 @@ export function AppShell() {
                 <DropdownMenuSeparator />
                 <DropdownMenuItem onClick={() => navigate("/settings")}>
                   <Settings className="size-3.5" />
-                  {t("nav.settingsAndMcp")}
+                  {t("nav.settings")}
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
@@ -573,40 +572,23 @@ export function AppShell() {
               </DropdownMenuContent>
             </DropdownMenu>
 
-            <div className="flex shrink-0 items-center gap-0.5">
-              <SimpleTooltip content={t("nav.trash")} side="top">
-                <motion.button
-                  type="button"
-                  whileHover={{ scale: 1.1 }}
-                  whileTap={{ scale: 0.9 }}
-                  transition={SPRING_BOUNCY}
-                  onClick={() => navigate("/trash")}
-                  className={`flex size-7.5 items-center justify-center rounded-xl transition-colors ${
-                    isTrashActive
-                      ? "bg-accent text-accent-foreground"
-                      : "text-muted-foreground hover:bg-foreground/[0.055] hover:text-foreground"
-                  }`}
-                >
-                  <Trash2 className="size-3.75" />
-                </motion.button>
-              </SimpleTooltip>
-              <SimpleTooltip content={t("nav.settingsAndAccess")} side="top">
-                <motion.button
-                  type="button"
-                  whileHover={{ scale: 1.1, rotate: 24 }}
-                  whileTap={{ scale: 0.9 }}
-                  transition={SPRING_BOUNCY}
-                  onClick={() => navigate("/settings")}
-                  className={`flex size-7.5 items-center justify-center rounded-xl transition-colors ${
-                    isSettingsActive
-                      ? "bg-accent text-accent-foreground"
-                      : "text-muted-foreground hover:bg-foreground/[0.055] hover:text-foreground"
-                  }`}
-                >
-                  <Settings className="size-3.75" />
-                </motion.button>
-              </SimpleTooltip>
-            </div>
+            <SimpleTooltip content={t("nav.trash")} side="top">
+              <motion.button
+                type="button"
+                aria-label={t("nav.trash")}
+                whileHover={{ scale: 1.08 }}
+                whileTap={{ scale: 0.9 }}
+                transition={SPRING_BOUNCY}
+                onClick={() => navigate("/trash")}
+                className={`flex size-8 shrink-0 items-center justify-center rounded-xl transition-colors ${
+                  isTrashActive
+                    ? "bg-accent text-accent-foreground"
+                    : "text-muted-foreground hover:bg-foreground/[0.055] hover:text-foreground"
+                }`}
+              >
+                <ArchiveRestore className="size-4" strokeWidth={1.9} />
+              </motion.button>
+            </SimpleTooltip>
           </div>
         </motion.aside>
 
