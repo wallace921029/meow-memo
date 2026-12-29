@@ -6,7 +6,14 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
-McpScope = Literal["notes:read", "notes:write", "memories:read", "memories:write"]
+McpScope = Literal[
+    "notes:read",
+    "notes:write",
+    "todos:read",
+    "todos:write",
+    "memories:read",
+    "memories:write",
+]
 
 
 class EmbeddingConfigUpdate(BaseModel):

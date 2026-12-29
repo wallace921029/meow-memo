@@ -5,7 +5,7 @@ from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import utcnow
-from app.models.models import Memory, Note, NoteGroup
+from app.models.models import Memory, Note, NoteGroup, TodoItem, TodoList
 from app.schemas.trash import TrashItemOut
 from app.services.audit import ActorContext, record_audit
 from app.services.embedding import (
@@ -71,6 +71,43 @@ async def list_trash(db: AsyncSession, tenant_id: str) -> list[TrashItemOut]:
             )
         )
 
+    todos_res = await db.execute(
+        select(TodoItem)
+        .where(TodoItem.tenant_id == tenant_id, TodoItem.deleted_at.is_not(None))
+        .order_by(desc(TodoItem.deleted_at))
+    )
+    for todo in todos_res.scalars().all():
+        items.append(
+            TrashItemOut(
+                resource_type="todo",
+                id=todo.id,
+                title=todo.title,
+                preview=make_excerpt(todo.description, 120),
+                deleted_at=todo.deleted_at or utcnow(),
+                extra={
+                    "priority": todo.priority,
+                    "due_date": todo.due_date.isoformat() if todo.due_date else None,
+                },
+            )
+        )
+
+    todo_lists_res = await db.execute(
+        select(TodoList)
+        .where(TodoList.tenant_id == tenant_id, TodoList.deleted_at.is_not(None))
+        .order_by(desc(TodoList.deleted_at))
+    )
+    for tlist in todo_lists_res.scalars().all():
+        items.append(
+            TrashItemOut(
+                resource_type="todo_list",
+                id=tlist.id,
+                title=tlist.name,
+                preview="待办清单",
+                deleted_at=tlist.deleted_at or utcnow(),
+                extra={"color": tlist.color},
+            )
+        )
+
     items.sort(key=lambda x: x.deleted_at, reverse=True)
     return items
 
@@ -126,6 +163,38 @@ async def restore_trash_item(
         await db.commit()
         return
 
+    if resource_type == "todo":
+        res = await db.execute(
+            select(TodoItem).where(
+                TodoItem.id == item_id,
+                TodoItem.tenant_id == actor.tenant_id,
+                TodoItem.deleted_at.is_not(None),
+            )
+        )
+        item = res.scalar_one_or_none()
+        if not item:
+            raise HTTPException(status_code=404, detail="回收站中未找到该待办")
+        item.deleted_at = None
+        await record_audit(db, actor, "restore_todo", "todo", item.id, f"从回收站恢复待办「{item.title}」")
+        await db.commit()
+        return
+
+    if resource_type == "todo_list":
+        res = await db.execute(
+            select(TodoList).where(
+                TodoList.id == item_id,
+                TodoList.tenant_id == actor.tenant_id,
+                TodoList.deleted_at.is_not(None),
+            )
+        )
+        item = res.scalar_one_or_none()
+        if not item:
+            raise HTTPException(status_code=404, detail="回收站中未找到该待办清单")
+        item.deleted_at = None
+        await record_audit(db, actor, "restore_todo_list", "todo_list", item.id, f"从回收站恢复待办清单「{item.name}」")
+        await db.commit()
+        return
+
     raise HTTPException(status_code=400, detail="不支持的资源类型")
 
 
@@ -178,6 +247,38 @@ async def permanently_delete_trash_item(
         await db.commit()
         return
 
+    if resource_type == "todo":
+        res = await db.execute(
+            select(TodoItem).where(
+                TodoItem.id == item_id,
+                TodoItem.tenant_id == actor.tenant_id,
+                TodoItem.deleted_at.is_not(None),
+            )
+        )
+        item = res.scalar_one_or_none()
+        if not item:
+            raise HTTPException(status_code=404, detail="回收站中未找到该待办")
+        await db.delete(item)
+        await record_audit(db, actor, "purge_todo", "todo", item_id, f"永久删除待办「{item.title}」")
+        await db.commit()
+        return
+
+    if resource_type == "todo_list":
+        res = await db.execute(
+            select(TodoList).where(
+                TodoList.id == item_id,
+                TodoList.tenant_id == actor.tenant_id,
+                TodoList.deleted_at.is_not(None),
+            )
+        )
+        item = res.scalar_one_or_none()
+        if not item:
+            raise HTTPException(status_code=404, detail="回收站中未找到该待办清单")
+        await db.delete(item)
+        await record_audit(db, actor, "purge_todo_list", "todo_list", item_id, f"永久删除待办清单「{item.name}」")
+        await db.commit()
+        return
+
     raise HTTPException(status_code=400, detail="不支持的资源类型")
 
 
@@ -203,6 +304,20 @@ async def empty_trash(db: AsyncSession, actor: ActorContext) -> int:
     )
     group_ids = list(groups_res.scalars().all())
 
+    todos_res = await db.execute(
+        select(TodoItem.id).where(
+            TodoItem.tenant_id == actor.tenant_id, TodoItem.deleted_at.is_not(None)
+        )
+    )
+    todo_ids = list(todos_res.scalars().all())
+
+    todo_lists_res = await db.execute(
+        select(TodoList.id).where(
+            TodoList.tenant_id == actor.tenant_id, TodoList.deleted_at.is_not(None)
+        )
+    )
+    todo_list_ids = list(todo_lists_res.scalars().all())
+
     await db.execute(
         delete(Note).where(Note.tenant_id == actor.tenant_id, Note.deleted_at.is_not(None))
     )
@@ -214,7 +329,17 @@ async def empty_trash(db: AsyncSession, actor: ActorContext) -> int:
             NoteGroup.tenant_id == actor.tenant_id, NoteGroup.deleted_at.is_not(None)
         )
     )
-    total = len(note_ids) + len(mem_ids) + len(group_ids)
+    await db.execute(
+        delete(TodoItem).where(
+            TodoItem.tenant_id == actor.tenant_id, TodoItem.deleted_at.is_not(None)
+        )
+    )
+    await db.execute(
+        delete(TodoList).where(
+            TodoList.tenant_id == actor.tenant_id, TodoList.deleted_at.is_not(None)
+        )
+    )
+    total = len(note_ids) + len(mem_ids) + len(group_ids) + len(todo_ids) + len(todo_list_ids)
     await record_audit(db, actor, "empty_trash", "trash", None, f"清空回收站（共 {total} 项）")
     await db.commit()
     return total

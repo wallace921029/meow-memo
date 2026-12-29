@@ -53,3 +53,29 @@ class MemorySpec:
     accesses: int = 0
     archived: bool = False
     trashed: bool = False
+
+
+@dataclass
+class TodoListSpec:
+    key: str
+    name: str
+    color: str = "violet"
+    sort_order: int = 0
+
+
+@dataclass
+class TodoSpec:
+    key: str
+    title: str
+    description: str = ""
+    priority: str = "medium"  # "low" | "medium" | "high"
+    due_offset_days: int | None = None  # relative to today: -2=overdue, 0=today, +3=upcoming
+    list_key: str | None = None  # None -> Inbox
+    tags: list[str] = field(default_factory=list)
+    subtasks: list[tuple[str, bool]] = field(default_factory=list)
+    linked_title_contains: str | None = None  # match existing note by title substring
+    source: str | None = None  # MCP key label -> marked as AI-created
+    created: timedelta = timedelta(0)
+    completed: bool = False
+    completed_age: timedelta | None = None
+    trashed: bool = False

@@ -7,7 +7,7 @@ from pydantic import BaseModel
 
 
 class TrashItemOut(BaseModel):
-    resource_type: Literal["note", "memory", "note_group"]
+    resource_type: Literal["note", "memory", "note_group", "todo", "todo_list"]
     id: str
     title: str
     preview: str

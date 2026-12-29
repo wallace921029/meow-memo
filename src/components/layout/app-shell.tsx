@@ -17,6 +17,7 @@ import {
   ArchiveRestore,
   Brain,
   Check,
+  CheckSquare,
   ChevronsUpDown,
   CircleUserRound,
   FileText,
@@ -64,6 +65,7 @@ import {
 
 const MOBILE_NAV_ITEMS = [
   { to: "/notes", labelKey: "nav.notes", icon: FileText },
+  { to: "/todos", labelKey: "nav.todos", icon: CheckSquare },
   { to: "/memories", labelKey: "nav.memories", icon: Brain },
   { to: "/me", labelKey: "nav.me", icon: CircleUserRound },
 ] as const;
@@ -236,7 +238,7 @@ export function AppShell() {
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [scope, setScope] = useState<"all" | "notes" | "memories">("all");
+  const [scope, setScope] = useState<"all" | "notes" | "todos" | "memories">("all");
   const [searching, setSearching] = useState(false);
   const [searchResult, setSearchResult] = useState<SearchResponse | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -256,7 +258,7 @@ export function AppShell() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const runSearch = useCallback(async (q: string, sc: "all" | "notes" | "memories") => {
+  const runSearch = useCallback(async (q: string, sc: "all" | "notes" | "todos" | "memories") => {
     const trimmed = q.trim();
     if (!trimmed) {
       setSearchResult(null);
@@ -291,6 +293,8 @@ export function AppShell() {
     setSearchOpen(false);
     if (hit.resource_type === "note") {
       navigate(`/notes?id=${hit.id}`);
+    } else if (hit.resource_type === "todo") {
+      navigate(`/todos?id=${hit.id}`);
     } else {
       const tierParam = hit.tier ? `&tier=${hit.tier}` : "";
       navigate(`/memories?highlight=${hit.id}${tierParam}`);
@@ -465,11 +469,12 @@ export function AppShell() {
             </div>
           </div>
 
-          {/* Primary Module Segmented Switcher (Notes / Memories) */}
-          <nav className="glass-pill grid grid-cols-2 gap-1 rounded-[14px] p-1">
+          {/* Primary Module Segmented Switcher (Notes / Todos / Memories) */}
+          <nav className="glass-pill grid grid-cols-3 gap-1 rounded-[14px] p-1">
             {(
               [
                 { to: "/notes", label: t("nav.notes"), icon: FileText },
+                { to: "/todos", label: t("nav.todos"), icon: CheckSquare },
                 { to: "/memories", label: t("nav.memories"), icon: Brain },
               ] as const
             ).map(({ to, label, icon: Icon }) => (
@@ -592,8 +597,14 @@ export function AppShell() {
         {/* Main Floating Liquid Glass Workspace Sheet */}
         <main className="glass-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[22px]">
           <motion.div
-            // Keep the list filters mounted while navigating to a memory editor.
-            key={matchPath("/memories/*", location.pathname) ? "/memories" : location.pathname}
+            // Keep list filters mounted while navigating to memory/todo sub-editors.
+            key={
+              matchPath("/memories/*", location.pathname)
+                ? "/memories"
+                : matchPath("/todos/*", location.pathname)
+                  ? "/todos"
+                  : location.pathname
+            }
             initial={{ opacity: 0, y: 16, scale: 0.988 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             transition={SPRING_GENTLE}
@@ -616,7 +627,7 @@ export function AppShell() {
             >
               <nav
                 aria-label={t("nav.bottomNavLabel")}
-                className="glass-dock pointer-events-auto relative grid w-full max-w-[356px] grid-cols-3 items-center gap-1 rounded-[28px] p-1.5"
+                className="glass-dock pointer-events-auto relative grid w-full max-w-[372px] grid-cols-4 items-center gap-1 rounded-[28px] p-1.5"
               >
                 {/* Subtle top liquid specular sheen */}
                 <span
@@ -707,6 +718,7 @@ export function AppShell() {
                     [
                       { id: "all", label: t("common.all") },
                       { id: "notes", label: t("nav.notes") },
+                      { id: "todos", label: t("nav.todos") },
                       { id: "memories", label: t("nav.memories") },
                     ] as const
                   ).map((item) => (
@@ -767,20 +779,24 @@ export function AppShell() {
                           className={`rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
                             hit.resource_type === "note"
                               ? "bg-accent text-accent-foreground"
-                              : hit.tier === "long"
-                                ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                                : hit.tier === "mid"
-                                  ? "bg-sky-500/12 text-sky-700 dark:text-sky-300"
-                                  : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                              : hit.resource_type === "todo"
+                                ? "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
+                                : hit.tier === "long"
+                                  ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                                  : hit.tier === "mid"
+                                    ? "bg-sky-500/12 text-sky-700 dark:text-sky-300"
+                                    : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
                           }`}
                         >
                           {hit.resource_type === "note"
                             ? t("shell.hitNote")
-                            : hit.tier === "long"
-                              ? t("shell.hitMemoryLong")
-                              : hit.tier === "mid"
-                                ? t("shell.hitMemoryMid")
-                                : t("shell.hitMemoryShort")}
+                            : hit.resource_type === "todo"
+                              ? t("shell.hitTodo")
+                              : hit.tier === "long"
+                                ? t("shell.hitMemoryLong")
+                                : hit.tier === "mid"
+                                  ? t("shell.hitMemoryMid")
+                                  : t("shell.hitMemoryShort")}
                         </span>
                         <span className="truncate text-sm font-medium">{hit.title}</span>
                         <span className="ml-auto shrink-0 font-mono text-[11px] text-muted-foreground">

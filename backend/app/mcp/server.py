@@ -4,6 +4,7 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from datetime import date
 from typing import Any, Literal
 
 from fastapi import HTTPException
@@ -19,10 +20,19 @@ from app.core import database
 from app.schemas.memories import MemoryCreate, MemoryPromoteRequest, MemoryUpdate
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteGroupUpdate, NoteUpdate
 from app.schemas.search import SearchRequest
+from app.schemas.todos import (
+    TodoCreate,
+    TodoListCreate,
+    TodoListUpdate,
+    TodoSubtaskCreate,
+    TodoSubtaskUpdate,
+    TodoUpdate,
+)
 from app.services import mcp_keys as mcp_keys_service
 from app.services import memories as memories_service
 from app.services import notes as notes_service
 from app.services import search as search_service
+from app.services import todos as todos_service
 from app.services.audit import ActorContext
 
 current_mcp_actor: ContextVar[ActorContext | None] = ContextVar("current_mcp_actor", default=None)
@@ -76,12 +86,11 @@ async def _mcp_session() -> AsyncIterator[AsyncSession]:
 mcp_server = MCPServer(
     name="Meow Memo",
     instructions=(
-        "Meow Memo 是一个多租户 Markdown 笔记与分层记忆（短期/中期/长期）系统。"
-        "对话开始时可优先调用 get_memory_context 获取用户的长期偏好与近期记忆；"
-        "需要按 ID 查看完整记忆详情时调用 get_memory；列表工具（list_notes / list_memories）均返回含 total 与 has_more 的分页结构并支持 limit/offset 翻页；"
-        "遇到重要结论或阶段总结可使用 add_memory 或 promote_memory 进行沉淀；"
-        "长文档与结构化资料请使用笔记与分组工具（create_note / update_note / search_notes / update_note_group）；"
-        "在 update_note / update_note_group / update_memory 中传入空字符串 \"\" 可清空分组（移回根目录）或解除关联笔记。"
+        "Meow Memo 是一个多租户 Markdown 笔记、待办清单（TODO）与分层记忆（短期/中期/长期）系统。"
+        "对话开始时可优先调用 get_memory_context 获取用户的长期偏好与近期记忆，或调用 list_todos(view='today') 查看今日与逾期待办；"
+        "需要按 ID 查看完整详情时调用 get_note / get_todo / get_memory；列表工具（list_notes / list_todos / list_memories）均返回含 total 与 has_more 的分页结构并支持 limit/offset 翻页；"
+        "遇到可执行任务请使用待办工具（create_todo / update_todo / manage_todo_subtask），重要结论或阶段总结使用记忆工具（add_memory / promote_memory），长文档使用笔记工具（create_note / update_note）；"
+        "在 update_note / update_note_group / update_todo / update_memory 中传入空字符串 \"\" 可清空分组、清单、截止日期或解除关联笔记。"
     ),
 )
 
@@ -285,6 +294,224 @@ async def search_notes(
             ),
         )
         return res.model_dump(mode="json")
+
+
+# ---------------------------------------------------------------------------
+# Todos & Lists Tools
+# ---------------------------------------------------------------------------
+
+
+def _parse_optional_date(raw: str | None) -> date | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return date.fromisoformat(raw.strip())
+    except ValueError as exc:
+        raise ToolError(f"无效的日期格式「{raw}」，请使用 YYYY-MM-DD 格式") from exc
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def list_todo_lists() -> dict[str, Any]:
+    """获取当前账户的全部自定义待办清单及其待办计数。"""
+    actor = _require_actor("todos:read")
+    async with _mcp_session() as db:
+        lists = await todos_service.list_todo_lists(db, actor.tenant_id)
+        return {"lists": [lst.model_dump(mode="json") for lst in lists]}
+
+
+@mcp_server.tool(annotations=CREATE_ANNOTATIONS)
+async def create_todo_list(
+    name: str,
+    color: str | None = None,
+    sort_order: int = 0,
+) -> dict[str, Any]:
+    """创建一个新的自定义待办清单（color 可选 violet/sky/emerald/amber/rose/slate）。"""
+    actor = _require_actor("todos:write")
+    async with _mcp_session() as db:
+        lst = await todos_service.create_todo_list(
+            db, actor, TodoListCreate(name=name, color=color, sort_order=sort_order)
+        )
+        return lst.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=UPDATE_ANNOTATIONS)
+async def update_todo_list(
+    list_id: str,
+    name: str | None = None,
+    color: str | None = None,
+    sort_order: int | None = None,
+) -> dict[str, Any]:
+    """更新待办清单名称、颜色或排序。"""
+    actor = _require_actor("todos:write")
+    fields: dict[str, Any] = {}
+    if name is not None:
+        fields["name"] = name
+    if color is not None:
+        fields["color"] = color.strip() or None
+    if sort_order is not None:
+        fields["sort_order"] = sort_order
+    async with _mcp_session() as db:
+        lst = await todos_service.update_todo_list(db, actor, list_id, TodoListUpdate(**fields))
+        return lst.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=DELETE_ANNOTATIONS)
+async def delete_todo_list(list_id: str, delete_todos: bool = False) -> dict[str, Any]:
+    """软删除待办清单（移入回收站）；delete_todos=False 时清单内待办会保留并移回收集箱。"""
+    actor = _require_actor("todos:write")
+    async with _mcp_session() as db:
+        await todos_service.delete_todo_list(db, actor, list_id, delete_todos=delete_todos)
+        return {"status": "soft_deleted", "list_id": list_id, "delete_todos": delete_todos}
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def list_todos(
+    view: Literal["inbox", "today", "upcoming", "all", "completed"] = "all",
+    list_id: str | None = None,
+    priority: Literal["low", "medium", "high"] | None = None,
+    tag: str | None = None,
+    q: str | None = None,
+    include_completed: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """分页列出待办事项（含子任务与各智能视图计数 counts），返回 items / total / limit / offset / has_more / counts。"""
+    actor = _require_actor("todos:read")
+    async with _mcp_session() as db:
+        page = await todos_service.list_todos_page(
+            db,
+            tenant_id=actor.tenant_id,
+            view=view,
+            list_id=list_id,
+            priority=priority,
+            tag=tag,
+            q=q,
+            include_completed=include_completed,
+            limit=max(1, min(limit, 200)),
+            offset=max(0, offset),
+        )
+        return page.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_todo(todo_id: str) -> dict[str, Any]:
+    """按 ID 获取单条待办的完整详情与全部子任务。"""
+    actor = _require_actor("todos:read")
+    async with _mcp_session() as db:
+        item = await todos_service.get_todo(db, actor.tenant_id, todo_id)
+        return item.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=CREATE_ANNOTATIONS)
+async def create_todo(
+    title: str,
+    description: str = "",
+    priority: Literal["low", "medium", "high"] = "medium",
+    due_date: str | None = None,
+    list_id: str | None = None,
+    tags: list[str] | None = None,
+    subtasks: list[str] | None = None,
+    linked_note_id: str | None = None,
+) -> dict[str, Any]:
+    """创建一条新的待办事项（due_date 格式 YYYY-MM-DD，可一次传入 subtasks 列表与 linked_note_id）。"""
+    actor = _require_actor("todos:write")
+    parsed_due = _parse_optional_date(due_date)
+    async with _mcp_session() as db:
+        item = await todos_service.create_todo(
+            db,
+            actor,
+            TodoCreate(
+                title=title,
+                description=description,
+                priority=priority,
+                due_date=parsed_due,
+                list_id=list_id.strip() or None if list_id is not None else None,
+                tags=tags or [],
+                subtasks=subtasks or [],
+                linked_note_id=linked_note_id.strip() or None if linked_note_id is not None else None,
+            ),
+        )
+        return item.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=UPDATE_ANNOTATIONS)
+async def update_todo(
+    todo_id: str,
+    title: str | None = None,
+    description: str | None = None,
+    is_completed: bool | None = None,
+    priority: Literal["low", "medium", "high"] | None = None,
+    due_date: str | None = None,
+    list_id: str | None = None,
+    tags: list[str] | None = None,
+    linked_note_id: str | None = None,
+) -> dict[str, Any]:
+    """更新待办标题、备注、完成状态、优先级、截止日期（YYYY-MM-DD）、清单、标签或关联笔记；传入 \"\" 可清空 due_date / list_id / linked_note_id。"""
+    actor = _require_actor("todos:write")
+    fields: dict[str, Any] = {}
+    if title is not None:
+        fields["title"] = title
+    if description is not None:
+        fields["description"] = description
+    if is_completed is not None:
+        fields["is_completed"] = is_completed
+    if priority is not None:
+        fields["priority"] = priority
+    if due_date is not None:
+        fields["due_date"] = _parse_optional_date(due_date)
+    if list_id is not None:
+        fields["list_id"] = list_id.strip() or None
+    if tags is not None:
+        fields["tags"] = tags
+    if linked_note_id is not None:
+        fields["linked_note_id"] = linked_note_id.strip() or None
+
+    async with _mcp_session() as db:
+        item = await todos_service.update_todo(db, actor, todo_id, TodoUpdate(**fields))
+        return item.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=DELETE_ANNOTATIONS)
+async def delete_todo(todo_id: str) -> dict[str, str]:
+    """软删除指定待办（移入回收站，可由用户恢复）。"""
+    actor = _require_actor("todos:write")
+    async with _mcp_session() as db:
+        await todos_service.soft_delete_todo(db, actor, todo_id)
+        return {"status": "soft_deleted", "todo_id": todo_id}
+
+
+@mcp_server.tool(annotations=UPDATE_ANNOTATIONS)
+async def manage_todo_subtask(
+    todo_id: str,
+    action: Literal["add", "update", "delete"],
+    subtask_id: str | None = None,
+    title: str | None = None,
+    is_completed: bool | None = None,
+) -> dict[str, Any]:
+    """管理指定待办的子任务：action='add' 新增（需 title），'update' 更新名称或勾选状态（需 subtask_id），'delete' 删除（需 subtask_id）。"""
+    actor = _require_actor("todos:write")
+    async with _mcp_session() as db:
+        if action == "add":
+            if not title or not title.strip():
+                raise ToolError("新增子任务必须提供 title")
+            sub = await todos_service.create_subtask(
+                db, actor, todo_id, TodoSubtaskCreate(title=title.strip())
+            )
+            return sub.model_dump(mode="json")
+        if not subtask_id:
+            raise ToolError(f"action='{action}' 必须提供 subtask_id")
+        if action == "update":
+            fields: dict[str, Any] = {}
+            if title is not None:
+                fields["title"] = title
+            if is_completed is not None:
+                fields["is_completed"] = is_completed
+            sub = await todos_service.update_subtask(
+                db, actor, todo_id, subtask_id, TodoSubtaskUpdate(**fields)
+            )
+            return sub.model_dump(mode="json")
+        await todos_service.delete_subtask(db, actor, todo_id, subtask_id)
+        return {"status": "deleted", "todo_id": todo_id, "subtask_id": subtask_id}
 
 
 # ---------------------------------------------------------------------------
@@ -531,23 +758,38 @@ async def get_memory_context(
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def unified_search(
     query: str,
-    scope: Literal["all", "notes", "memories"] = "all",
+    scope: Literal["all", "notes", "todos", "memories"] = "all",
     tag: str | None = None,
     limit: int = 20,
 ) -> dict[str, Any]:
-    """跨笔记与记忆统一搜索（根据租户配置自动启用混合语义检索或降级关键词检索）。"""
-    required: list[str] = []
-    if scope in ("all", "notes"):
-        required.append("notes:read")
-    if scope in ("all", "memories"):
-        required.append("memories:read")
-    actor = _require_actor(*required)
+    """跨笔记、待办与记忆统一搜索（根据租户配置自动启用混合语义检索或降级关键词检索）。"""
+    allowed_scopes: set[str] | None = None
+    if scope == "notes":
+        actor = _require_actor("notes:read")
+    elif scope == "todos":
+        actor = _require_actor("todos:read")
+    elif scope == "memories":
+        actor = _require_actor("memories:read")
+    else:
+        actor = _require_actor()
+        allowed_scopes = {
+            name
+            for name, req_scope in (
+                ("notes", "notes:read"),
+                ("todos", "todos:read"),
+                ("memories", "memories:read"),
+            )
+            if actor.has_scope(req_scope)
+        }
+        if not allowed_scopes:
+            raise ToolError("当前 API Key 缺少读取权限（至少需要 notes:read / todos:read / memories:read 之一）")
 
     async with _mcp_session() as db:
         res = await search_service.unified_search(
             db,
             actor.tenant_id,
             SearchRequest(query=query, scope=scope, tag=tag, limit=max(1, min(limit, 50))),
+            allowed_scopes=allowed_scopes,
         )
         return res.model_dump(mode="json")
 
@@ -564,6 +806,17 @@ async def resource_notes_tree() -> str:
     async with _mcp_session() as db:
         tree = await notes_service.get_note_tree(db, actor.tenant_id)
         return json.dumps(tree.model_dump(mode="json"), ensure_ascii=False, indent=2)
+
+
+@mcp_server.resource("meow://todos/today")
+async def resource_today_todos() -> str:
+    """当前账户今日到期与逾期未完成待办概览。"""
+    actor = _require_actor("todos:read")
+    async with _mcp_session() as db:
+        page = await todos_service.list_todos_page(
+            db, actor.tenant_id, view="today", limit=100, offset=0
+        )
+        return json.dumps(page.model_dump(mode="json"), ensure_ascii=False, indent=2)
 
 
 @mcp_server.resource("meow://memories/long")

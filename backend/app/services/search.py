@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import utcnow
-from app.models.models import EmbeddingRecord, Memory, Note
+from app.models.models import EmbeddingRecord, Memory, Note, TodoItem, TodoSubtask
 from app.schemas.search import SearchHit, SearchRequest, SearchResponse
 from app.services.embedding import (
     build_model_signature,
@@ -78,14 +78,24 @@ def _extract_snippet(content: str, query: str, max_len: int = 180) -> str:
 
 
 async def unified_search(
-    db: AsyncSession, tenant_id: str, req: SearchRequest
+    db: AsyncSession,
+    tenant_id: str,
+    req: SearchRequest,
+    allowed_scopes: set[str] | None = None,
 ) -> SearchResponse:
     now = utcnow()
     query = req.query.strip()
 
-    # Load candidate notes and memories for this tenant
+    def _scope_enabled(name: str) -> bool:
+        if req.scope not in ("all", name):
+            return False
+        if allowed_scopes is not None and name not in allowed_scopes:
+            return False
+        return True
+
+    # Load candidate notes, todos, and memories for this tenant
     notes: list[Note] = []
-    if req.scope in ("all", "notes"):
+    if _scope_enabled("notes"):
         stmt = select(Note).where(Note.tenant_id == tenant_id, Note.deleted_at.is_(None))
         if req.note_group_id:
             stmt = stmt.where(Note.group_id == req.note_group_id)
@@ -94,8 +104,28 @@ async def unified_search(
             tl = req.tag.strip().lower()
             notes = [n for n in notes if any(t.lower() == tl for t in (n.tags or []))]
 
+    todos: list[TodoItem] = []
+    todo_subtasks_text: dict[str, str] = {}
+    if _scope_enabled("todos"):
+        stmt = select(TodoItem).where(TodoItem.tenant_id == tenant_id, TodoItem.deleted_at.is_(None))
+        todos = list((await db.execute(stmt)).scalars().all())
+        if req.tag:
+            tl = req.tag.strip().lower()
+            todos = [t for t in todos if any(tg.lower() == tl for tg in (t.tags or []))]
+        if todos:
+            sub_res = await db.execute(
+                select(TodoSubtask.todo_id, TodoSubtask.title).where(
+                    TodoSubtask.tenant_id == tenant_id,
+                    TodoSubtask.todo_id.in_([t.id for t in todos]),
+                )
+            )
+            grouped_subs: dict[str, list[str]] = {}
+            for tid, stitle in sub_res.all():
+                grouped_subs.setdefault(tid, []).append(stitle)
+            todo_subtasks_text = {tid: " · ".join(titles) for tid, titles in grouped_subs.items()}
+
     memories: list[Memory] = []
-    if req.scope in ("all", "memories"):
+    if _scope_enabled("memories"):
         stmt = select(Memory).where(
             Memory.tenant_id == tenant_id,
             Memory.deleted_at.is_(None),
@@ -181,6 +211,29 @@ async def unified_search(
                 note_type=note.note_type,
                 group_id=note.group_id,
                 updated_at=note.updated_at,
+            )
+        )
+
+    for todo in todos:
+        combined_body = "\n".join(
+            part for part in (todo.description or "", todo_subtasks_text.get(todo.id, "")) if part
+        )
+        kw = _keyword_score(query, todo.title, combined_body, list(todo.tags or []))
+        if kw <= 0.0:
+            continue
+        final_score = kw if not todo.is_completed else kw * 0.85
+        hits.append(
+            SearchHit(
+                resource_type="todo",
+                id=todo.id,
+                title=todo.title,
+                snippet=_extract_snippet(combined_body, query),
+                score=round(final_score, 4),
+                tags=list(todo.tags or []),
+                priority=todo.priority,
+                is_completed=todo.is_completed,
+                due_date=todo.due_date.isoformat() if todo.due_date else None,
+                updated_at=todo.updated_at,
             )
         )
 

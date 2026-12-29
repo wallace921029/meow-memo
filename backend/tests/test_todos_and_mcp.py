@@ -1,0 +1,349 @@
+from __future__ import annotations
+
+import json
+from datetime import date, timedelta
+
+import pytest
+
+from tests.conftest import register_and_headers
+
+
+async def _mcp_rpc(client, api_key: str, method: str, params: dict | None = None, req_id: int = 1):
+    payload: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
+    if params is not None:
+        payload["params"] = params
+    return await client.post(
+        "/mcp",
+        json=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json, text/event-stream",
+        },
+    )
+
+
+def _tool_json(resp) -> dict:
+    assert resp.status_code == 200, resp.text
+    result = resp.json()["result"]
+    assert not result.get("isError", False), result
+    return json.loads(result["content"][0]["text"])
+
+
+@pytest.mark.asyncio
+async def test_todos_lists_subtasks_views_trash_search_and_isolation(client):
+    headers_a, _ = await register_and_headers(client, "todoa", "todoa@example.com")
+    invite_code = (await client.get("/api/v1/admin/invite-code", headers=headers_a)).json()[
+        "invite_code"
+    ]
+    headers_b, _ = await register_and_headers(
+        client, "todob", "todob@example.com", invite_code=invite_code
+    )
+
+    today = date.today()
+    yesterday = (today - timedelta(days=1)).isoformat()
+    today_str = today.isoformat()
+    next_week = (today + timedelta(days=7)).isoformat()
+
+    # 1. Create a custom todo list + a note to link
+    lst = (
+        await client.post(
+            "/api/v1/todo-lists",
+            json={"name": "Sprint Q4", "color": "violet"},
+            headers=headers_a,
+        )
+    ).json()
+    note = (
+        await client.post(
+            "/api/v1/notes",
+            json={"title": "Release Checklist", "content": "# Checklist"},
+            headers=headers_a,
+        )
+    ).json()
+
+    # 2. Create todos across views (overdue, today, upcoming, inbox)
+    overdue_todo = (
+        await client.post(
+            "/api/v1/todos",
+            json={
+                "title": "Fix migration script",
+                "description": "Ensure SQLite and Postgres parity",
+                "priority": "high",
+                "due_date": yesterday,
+                "list_id": lst["id"],
+                "tags": ["backend", "urgent"],
+                "linked_note_id": note["id"],
+                "subtasks": ["Check alembic head", "Run pytest"],
+            },
+            headers=headers_a,
+        )
+    ).json()
+    assert overdue_todo["is_overdue"] is True
+    assert len(overdue_todo["subtasks"]) == 2
+    assert overdue_todo["linked_note_id"] == note["id"]
+
+    upcoming_todo = (
+        await client.post(
+            "/api/v1/todos",
+            json={
+                "title": "Plan roadmap",
+                "priority": "low",
+                "due_date": next_week,
+                "list_id": lst["id"],
+            },
+            headers=headers_a,
+        )
+    ).json()
+    inbox_todo = (
+        await client.post(
+            "/api/v1/todos",
+            json={"title": "Buy cat treats", "priority": "medium"},
+            headers=headers_a,
+        )
+    ).json()
+
+    # 3. Verify smart views & live counts
+    all_page = (
+        await client.get("/api/v1/todos", params={"view": "all", "today": today_str}, headers=headers_a)
+    ).json()
+    assert all_page["total"] == 3
+    assert all_page["counts"] == {
+        "inbox": 1,
+        "today": 1,
+        "upcoming": 1,
+        "all": 3,
+        "completed": 0,
+    }
+
+    today_page = (
+        await client.get(
+            "/api/v1/todos", params={"view": "today", "today": today_str}, headers=headers_a
+        )
+    ).json()
+    assert [t["id"] for t in today_page["items"]] == [overdue_todo["id"]]
+
+    upcoming_page = (
+        await client.get(
+            "/api/v1/todos", params={"view": "upcoming", "today": today_str}, headers=headers_a
+        )
+    ).json()
+    assert [t["id"] for t in upcoming_page["items"]] == [upcoming_todo["id"]]
+
+    inbox_page = (
+        await client.get("/api/v1/todos", params={"view": "inbox"}, headers=headers_a)
+    ).json()
+    assert [t["id"] for t in inbox_page["items"]] == [inbox_todo["id"]]
+
+    # 4. Subtasks CRUD
+    first_sub = overdue_todo["subtasks"][0]
+    toggled_sub = (
+        await client.patch(
+            f"/api/v1/todos/{overdue_todo['id']}/subtasks/{first_sub['id']}",
+            json={"is_completed": True},
+            headers=headers_a,
+        )
+    ).json()
+    assert toggled_sub["is_completed"] is True
+
+    added_sub = (
+        await client.post(
+            f"/api/v1/todos/{overdue_todo['id']}/subtasks",
+            json={"title": "Verify docker build"},
+            headers=headers_a,
+        )
+    ).json()
+    assert added_sub["title"] == "Verify docker build"
+
+    # Global search finds todo by subtask title too
+    search_res = (
+        await client.post(
+            "/api/v1/search",
+            json={"query": "docker build", "scope": "todos"},
+            headers=headers_a,
+        )
+    ).json()
+    assert len(search_res["hits"]) == 1
+    assert search_res["hits"][0]["resource_type"] == "todo"
+    assert search_res["hits"][0]["id"] == overdue_todo["id"]
+
+    # Delete added subtask
+    del_sub = await client.delete(
+        f"/api/v1/todos/{overdue_todo['id']}/subtasks/{added_sub['id']}", headers=headers_a
+    )
+    assert del_sub.status_code == 204
+
+    # 5. Complete a todo -> moves to completed view
+    done = (
+        await client.patch(
+            f"/api/v1/todos/{inbox_todo['id']}",
+            json={"is_completed": True},
+            headers=headers_a,
+        )
+    ).json()
+    assert done["is_completed"] is True
+    assert done["completed_at"] is not None
+
+    completed_page = (
+        await client.get("/api/v1/todos", params={"view": "completed"}, headers=headers_a)
+    ).json()
+    assert [t["id"] for t in completed_page["items"]] == [inbox_todo["id"]]
+
+    # 6. Multi-tenant isolation
+    assert (await client.get(f"/api/v1/todos/{overdue_todo['id']}", headers=headers_b)).status_code == 404
+    assert (await client.get("/api/v1/todos", headers=headers_b)).json()["total"] == 0
+
+    # 7. Soft-delete list keeps its todos in Inbox; both list & soft-deleted todo appear in Trash and restore
+    assert (await client.delete(f"/api/v1/todo-lists/{lst['id']}", headers=headers_a)).status_code == 204
+    refetched = (await client.get(f"/api/v1/todos/{overdue_todo['id']}", headers=headers_a)).json()
+    assert refetched["list_id"] is None
+
+    assert (await client.delete(f"/api/v1/todos/{overdue_todo['id']}", headers=headers_a)).status_code == 204
+    trash = (await client.get("/api/v1/trash", headers=headers_a)).json()
+    trash_types = {(item["resource_type"], item["id"]) for item in trash}
+    assert ("todo", overdue_todo["id"]) in trash_types
+    assert ("todo_list", lst["id"]) in trash_types
+
+    assert (
+        await client.post(f"/api/v1/trash/todo/{overdue_todo['id']}/restore", headers=headers_a)
+    ).status_code == 204
+    assert (await client.get(f"/api/v1/todos/{overdue_todo['id']}", headers=headers_a)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_mcp_todo_tools_scopes_and_today_resource(client):
+    headers, _ = await register_and_headers(client, "mcptodo", "mcptodo@example.com")
+
+    # Read-only todo key
+    ro_key = (
+        await client.post(
+            "/api/v1/mcp-keys",
+            json={"name": "Todo Reader", "scopes": ["todos:read"]},
+            headers=headers,
+        )
+    ).json()["raw_key"]
+
+    # Full todo key
+    rw_key = (
+        await client.post(
+            "/api/v1/mcp-keys",
+            json={"name": "Todo Agent", "scopes": ["todos:read", "todos:write"]},
+            headers=headers,
+        )
+    ).json()["raw_key"]
+
+    # Verify tool annotations
+    tools_resp = await _mcp_rpc(client, ro_key, "tools/list", {})
+    tools = {t["name"]: t for t in tools_resp.json()["result"]["tools"]}
+    assert {"list_todos", "create_todo", "update_todo", "manage_todo_subtask", "delete_todo"} <= set(tools)
+    assert tools["list_todos"]["annotations"]["readOnlyHint"] is True
+    assert tools["delete_todo"]["annotations"]["destructiveHint"] is True
+
+    # Read-only key cannot create todo
+    denied = await _mcp_rpc(
+        client,
+        ro_key,
+        "tools/call",
+        {"name": "create_todo", "arguments": {"title": "Blocked"}},
+    )
+    assert denied.json()["result"]["isError"] is True
+    assert "todos:write" in denied.json()["result"]["content"][0]["text"]
+
+    # Create list + todo with today due date + subtasks via MCP
+    lst = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {"name": "create_todo_list", "arguments": {"name": "AI Tasks", "color": "sky"}},
+        )
+    )
+    today_str = date.today().isoformat()
+    todo = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "create_todo",
+                "arguments": {
+                    "title": "Review PR #42",
+                    "priority": "high",
+                    "due_date": today_str,
+                    "list_id": lst["id"],
+                    "subtasks": ["Check tests"],
+                },
+            },
+        )
+    )
+    assert todo["source_type"] == "mcp"
+    assert todo["source_label"] == "Todo Agent"
+    assert len(todo["subtasks"]) == 1
+
+    # Manage subtask via MCP
+    sub2 = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "manage_todo_subtask",
+                "arguments": {"todo_id": todo["id"], "action": "add", "title": "Merge to main"},
+            },
+        )
+    )
+    toggled = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "manage_todo_subtask",
+                "arguments": {
+                    "todo_id": todo["id"],
+                    "action": "update",
+                    "subtask_id": sub2["id"],
+                    "is_completed": True,
+                },
+            },
+        )
+    )
+    assert toggled["is_completed"] is True
+
+    # Read meow://todos/today resource
+    today_res = await _mcp_rpc(client, ro_key, "resources/read", {"uri": "meow://todos/today"})
+    assert today_res.status_code == 200
+    today_data = json.loads(today_res.json()["result"]["contents"][0]["text"])
+    assert today_data["total"] == 1
+    assert today_data["items"][0]["id"] == todo["id"]
+
+    # Unified search with todos:read only key works on scope="all" without failing on missing notes/memories scopes
+    uni = _tool_json(
+        await _mcp_rpc(
+            client,
+            ro_key,
+            "tools/call",
+            {"name": "unified_search", "arguments": {"query": "PR #42", "scope": "all"}},
+        )
+    )
+    assert len(uni["hits"]) == 1
+    assert uni["hits"][0]["resource_type"] == "todo"
+
+    # Update todo: clear list_id & due_date with "" and complete it
+    updated = _tool_json(
+        await _mcp_rpc(
+            client,
+            rw_key,
+            "tools/call",
+            {
+                "name": "update_todo",
+                "arguments": {
+                    "todo_id": todo["id"],
+                    "list_id": "",
+                    "due_date": "",
+                    "is_completed": True,
+                },
+            },
+        )
+    )
+    assert updated["list_id"] is None
+    assert updated["due_date"] is None
+    assert updated["is_completed"] is True

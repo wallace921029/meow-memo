@@ -32,6 +32,8 @@ export default function McpPage() {
   const allScopes: Array<{ value: McpScope; label: string; desc: string }> = [
     { value: "notes:read", label: "notes:read", desc: t("settings.scopeNotesRead") },
     { value: "notes:write", label: "notes:write", desc: t("settings.scopeNotesWrite") },
+    { value: "todos:read", label: "todos:read", desc: t("settings.scopeTodosRead") },
+    { value: "todos:write", label: "todos:write", desc: t("settings.scopeTodosWrite") },
     { value: "memories:read", label: "memories:read", desc: t("settings.scopeMemoriesRead") },
     { value: "memories:write", label: "memories:write", desc: t("settings.scopeMemoriesWrite") },
   ];
@@ -42,6 +44,8 @@ export default function McpPage() {
   const [newKeyScopes, setNewKeyScopes] = useState<McpScope[]>([
     "notes:read",
     "notes:write",
+    "todos:read",
+    "todos:write",
     "memories:read",
     "memories:write",
   ]);

@@ -4,9 +4,11 @@ import dayjs from "dayjs";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Brain,
+  CheckSquare,
   FileText,
   Folder,
   Layers,
+  ListTodo,
   RotateCcw,
   Trash2,
 } from "lucide-react";
@@ -25,7 +27,9 @@ export default function TrashPage() {
   const { t } = useTranslation();
   const [items, setItems] = useState<TrashItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState<"all" | "note" | "memory" | "note_group">("all");
+  const [filter, setFilter] = useState<
+    "all" | "note" | "todo" | "todo_list" | "memory" | "note_group"
+  >("all");
   const [purgeTarget, setPurgeTarget] = useState<TrashItem | null>(null);
   const [emptyConfirmOpen, setEmptyConfirmOpen] = useState(false);
 
@@ -81,6 +85,8 @@ export default function TrashPage() {
   const counts = {
     all: items.length,
     note: items.filter((i) => i.resource_type === "note").length,
+    todo: items.filter((i) => i.resource_type === "todo").length,
+    todo_list: items.filter((i) => i.resource_type === "todo_list").length,
     memory: items.filter((i) => i.resource_type === "memory").length,
     note_group: items.filter((i) => i.resource_type === "note_group").length,
   };
@@ -90,6 +96,8 @@ export default function TrashPage() {
   const filterTabs = [
     { id: "all", label: t("trash.filterAll"), count: counts.all, icon: Layers },
     { id: "note", label: t("trash.filterNotes"), count: counts.note, icon: FileText },
+    { id: "todo", label: t("trash.filterTodos"), count: counts.todo, icon: CheckSquare },
+    { id: "todo_list", label: t("trash.filterTodoLists"), count: counts.todo_list, icon: ListTodo },
     { id: "memory", label: t("trash.filterMemories"), count: counts.memory, icon: Brain },
     { id: "note_group", label: t("trash.filterGroups"), count: counts.note_group, icon: Folder },
   ] as const;
@@ -208,6 +216,8 @@ export default function TrashPage() {
                   <div className="flex items-center gap-2">
                     <span className="flex size-7 shrink-0 items-center justify-center rounded-xl bg-accent text-accent-foreground">
                       {item.resource_type === "note" && <FileText className="size-3.5" />}
+                      {item.resource_type === "todo" && <CheckSquare className="size-3.5" />}
+                      {item.resource_type === "todo_list" && <ListTodo className="size-3.5" />}
                       {item.resource_type === "memory" && <Brain className="size-3.5" />}
                       {item.resource_type === "note_group" && <Folder className="size-3.5" />}
                     </span>
@@ -215,9 +225,13 @@ export default function TrashPage() {
                     <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
                       {item.resource_type === "note"
                         ? t("trash.typeNote")
-                        : item.resource_type === "memory"
-                          ? t("trash.typeMemory", { tier: String(item.extra.tier || "") })
-                          : t("trash.typeGroup")}
+                        : item.resource_type === "todo"
+                          ? t("trash.typeTodo")
+                          : item.resource_type === "todo_list"
+                            ? t("trash.typeTodoList")
+                            : item.resource_type === "memory"
+                              ? t("trash.typeMemory", { tier: String(item.extra.tier || "") })
+                              : t("trash.typeGroup")}
                     </span>
                   </div>
                   {item.preview && (

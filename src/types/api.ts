@@ -106,8 +106,69 @@ export interface MemoryPage {
   has_more: boolean;
 }
 
+export type TodoPriority = "low" | "medium" | "high";
+export type TodoSmartView = "inbox" | "today" | "upcoming" | "all" | "completed";
+
+export interface TodoList {
+  id: string;
+  name: string;
+  color: string | null;
+  sort_order: number;
+  pending_count: number;
+  total_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TodoSubtask {
+  id: string;
+  todo_id: string;
+  title: string;
+  is_completed: boolean;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TodoItem {
+  id: string;
+  list_id: string | null;
+  title: string;
+  description: string;
+  is_completed: boolean;
+  completed_at: string | null;
+  priority: TodoPriority;
+  due_date: string | null;
+  is_overdue: boolean;
+  tags: string[];
+  linked_note_id: string | null;
+  source_type: string;
+  source_label: string | null;
+  sort_order: number;
+  subtasks: TodoSubtask[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TodoViewCounts {
+  inbox: number;
+  today: number;
+  upcoming: number;
+  all: number;
+  completed: number;
+}
+
+export interface TodoPage {
+  items: TodoItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  counts: TodoViewCounts;
+}
+
 export interface SearchHit {
-  resource_type: "note" | "memory";
+  resource_type: "note" | "todo" | "memory";
   id: string;
   title: string;
   snippet: string;
@@ -116,6 +177,9 @@ export interface SearchHit {
   tier: MemoryTier | null;
   note_type: NoteType | null;
   group_id: string | null;
+  priority?: TodoPriority | null;
+  is_completed?: boolean | null;
+  due_date?: string | null;
   updated_at: string;
 }
 
@@ -128,7 +192,7 @@ export interface SearchResponse {
 }
 
 export interface TrashItem {
-  resource_type: "note" | "memory" | "note_group";
+  resource_type: "note" | "memory" | "note_group" | "todo" | "todo_list";
   id: string;
   title: string;
   preview: string;
@@ -163,7 +227,13 @@ export interface ReindexResponse {
   message: string;
 }
 
-export type McpScope = "notes:read" | "notes:write" | "memories:read" | "memories:write";
+export type McpScope =
+  | "notes:read"
+  | "notes:write"
+  | "todos:read"
+  | "todos:write"
+  | "memories:read"
+  | "memories:write";
 
 export interface McpApiKey {
   id: string;

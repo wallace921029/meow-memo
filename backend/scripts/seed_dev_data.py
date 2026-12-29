@@ -38,15 +38,27 @@ from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 
 from app.core.config import get_settings  # noqa: E402
 from app.core.database import AsyncSessionLocal, engine, init_db, utcnow  # noqa: E402
-from app.models.models import AuditLog, Memory, Note, NoteGroup, User  # noqa: E402
+from app.models.models import (  # noqa: E402
+    AuditLog,
+    Memory,
+    Note,
+    NoteGroup,
+    TodoItem,
+    TodoList,
+    TodoSubtask,
+    User,
+)
 from app.schemas.memories import MemoryCreate, MemoryPromoteRequest  # noqa: E402
 from app.schemas.notes import NoteCreate, NoteGroupCreate  # noqa: E402
+from app.schemas.todos import TodoCreate, TodoListCreate, TodoSubtaskUpdate, TodoUpdate  # noqa: E402
 from app.services import memories as memories_service  # noqa: E402
 from app.services import notes as notes_service  # noqa: E402
+from app.services import todos as todos_service  # noqa: E402
 from app.services.audit import ActorContext, record_audit  # noqa: E402
 from app.services.embedding import delete_item_embedding  # noqa: E402
 from seed_data import memories as memory_data  # noqa: E402
 from seed_data import notes_personal, notes_work  # noqa: E402
+from seed_data import todos as todo_data  # noqa: E402
 from seed_data.memories import Promotion  # noqa: E402
 from seed_data.specs import SEED_TAG, MemorySpec, NoteSpec  # noqa: E402
 
@@ -210,6 +222,98 @@ async def create_memories(
     return memories
 
 
+async def create_todos_and_lists(
+    db: AsyncSession, user: User, now: datetime
+) -> tuple[dict[str, TodoList], dict[str, TodoItem]]:
+    actor = actor_for(user, None)
+    stamp = now - timedelta(days=14)
+
+    # Load user's existing active notes so todos can link to matching notes
+    note_rows = (
+        await db.execute(
+            select(Note).where(Note.tenant_id == user.id, Note.deleted_at.is_(None))
+        )
+    ).scalars().all()
+
+    todo_lists: dict[str, TodoList] = {}
+    for lspec in todo_data.TODO_LISTS:
+        out = await todos_service.create_todo_list(
+            db,
+            actor,
+            TodoListCreate(name=lspec.name, color=lspec.color, sort_order=lspec.sort_order),
+        )
+        lst = await db.get(TodoList, out.id)
+        await finalize(db, lst, created=stamp)
+        await record_audit(db, actor, SEED_ACTION, "todo_list", lst.id, f"测试数据清单「{lst.name}」")
+        await db.commit()
+        todo_lists[lspec.key] = lst
+
+    today = now.date()
+    todo_items: dict[str, TodoItem] = {}
+    for spec in todo_data.TODO_SPECS:
+        due_date = (
+            today + timedelta(days=spec.due_offset_days)
+            if spec.due_offset_days is not None
+            else None
+        )
+        linked_note_id = None
+        if spec.linked_title_contains:
+            matched_note = next(
+                (n for n in note_rows if spec.linked_title_contains in n.title), None
+            )
+            if matched_note:
+                linked_note_id = matched_note.id
+
+        out = await todos_service.create_todo(
+            db,
+            actor_for(user, spec.source),
+            TodoCreate(
+                title=spec.title,
+                description=spec.description,
+                priority=spec.priority,  # type: ignore[arg-type]
+                due_date=due_date,
+                list_id=todo_lists[spec.list_key].id if spec.list_key else None,
+                tags=[*spec.tags, SEED_TAG],
+                linked_note_id=linked_note_id,
+                subtasks=[st_title for st_title, _ in spec.subtasks],
+            ),
+        )
+        # Mark pre-completed subtasks
+        for sub_out, (_, sub_done) in zip(out.subtasks, spec.subtasks):
+            if sub_done:
+                await todos_service.update_subtask(
+                    db,
+                    actor_for(user, spec.source),
+                    out.id,
+                    sub_out.id,
+                    TodoSubtaskUpdate(is_completed=True),
+                )
+
+        if spec.completed:
+            await todos_service.update_todo(
+                db, actor_for(user, spec.source), out.id, TodoUpdate(is_completed=True)
+            )
+        elif spec.trashed:
+            await todos_service.soft_delete_todo(db, actor, out.id)
+
+        todo_obj = await db.get(TodoItem, out.id)
+        created = now - spec.created
+        extra: dict = {}
+        if spec.completed:
+            done_at = now - (spec.completed_age or timedelta(hours=2))
+            extra["completed_at"] = done_at
+            updated = done_at
+        elif spec.trashed:
+            extra["deleted_at"] = created + timedelta(days=2)
+            updated = extra["deleted_at"]
+        else:
+            updated = created
+        await finalize(db, todo_obj, created=created, updated=updated, **extra)
+        todo_items[spec.key] = todo_obj
+
+    return todo_lists, todo_items
+
+
 async def backdate_audit_logs(db: AsyncSession, tenant_id: str, objs: list) -> None:
     """Align the audit trail written by the services with the backdated items."""
     ids = [obj.id for obj in objs]
@@ -234,27 +338,64 @@ def _is_seeded(item) -> bool:
     return SEED_TAG in (item.tags or [])
 
 
-async def load_seeded(db: AsyncSession, tenant_id: str) -> tuple[list[Note], list[Memory]]:
+async def load_seeded(
+    db: AsyncSession, tenant_id: str
+) -> tuple[list[Note], list[Memory], list[TodoItem]]:
     notes = (await db.execute(select(Note).where(Note.tenant_id == tenant_id))).scalars().all()
     memories = (await db.execute(select(Memory).where(Memory.tenant_id == tenant_id))).scalars().all()
-    return [n for n in notes if _is_seeded(n)], [m for m in memories if _is_seeded(m)]
+    todos = (await db.execute(select(TodoItem).where(TodoItem.tenant_id == tenant_id))).scalars().all()
+    return (
+        [n for n in notes if _is_seeded(n)],
+        [m for m in memories if _is_seeded(m)],
+        [t for t in todos if _is_seeded(t)],
+    )
 
 
-async def load_seed_group_logs(db: AsyncSession, tenant_id: str) -> list[AuditLog]:
+async def load_seed_logs(db: AsyncSession, tenant_id: str, resource_type: str) -> list[AuditLog]:
     res = await db.execute(
         select(AuditLog).where(
             AuditLog.tenant_id == tenant_id,
             AuditLog.action == SEED_ACTION,
-            AuditLog.resource_type == "note_group",
+            AuditLog.resource_type == resource_type,
         )
     )
     return list(res.scalars().all())
 
 
-async def purge_seeded(db: AsyncSession, user: User) -> tuple[int, int, int]:
-    """Hard-delete everything this script created. Returns (notes, memories, groups)."""
+async def purge_seeded_todos(db: AsyncSession, user: User) -> tuple[int, int]:
+    """Hard-delete seeded todos and todo lists. Returns (todos, todo_lists)."""
     tenant_id = user.id
-    notes, memories = await load_seeded(db, tenant_id)
+    _, _, seeded_todos = await load_seeded(db, tenant_id)
+    todo_ids = [t.id for t in seeded_todos]
+    if todo_ids:
+        await db.execute(delete(TodoSubtask).where(TodoSubtask.todo_id.in_(todo_ids)))
+        await db.execute(delete(TodoItem).where(TodoItem.id.in_(todo_ids)))
+
+    list_logs = await load_seed_logs(db, tenant_id, "todo_list")
+    list_ids = [log.resource_id for log in list_logs if log.resource_id]
+    if list_ids:
+        await db.execute(
+            update(TodoItem)
+            .where(TodoItem.tenant_id == tenant_id, TodoItem.list_id.in_(list_ids))
+            .values(list_id=None)
+        )
+        await db.execute(delete(TodoList).where(TodoList.id.in_(list_ids)))
+
+    res_ids = [*todo_ids, *list_ids]
+    if res_ids:
+        await db.execute(
+            delete(AuditLog).where(
+                AuditLog.tenant_id == tenant_id, AuditLog.resource_id.in_(res_ids)
+            )
+        )
+    await db.commit()
+    return len(todo_ids), len(list_ids)
+
+
+async def purge_seeded(db: AsyncSession, user: User) -> tuple[int, int, int, int, int]:
+    """Hard-delete everything this script created. Returns (notes, memories, groups, todos, todo_lists)."""
+    tenant_id = user.id
+    notes, memories, _ = await load_seeded(db, tenant_id)
     note_ids = [n.id for n in notes]
     memory_ids = [m.id for m in memories]
 
@@ -267,7 +408,7 @@ async def purge_seeded(db: AsyncSession, user: User) -> tuple[int, int, int]:
     if note_ids:
         await db.execute(delete(Note).where(Note.id.in_(note_ids)))
 
-    group_logs = await load_seed_group_logs(db, tenant_id)
+    group_logs = await load_seed_logs(db, tenant_id, "note_group")
     group_ids = [log.resource_id for log in group_logs if log.resource_id]
     if group_ids:
         # Same semantics as the app's "delete group": remaining notes move to the root.
@@ -287,7 +428,8 @@ async def purge_seeded(db: AsyncSession, user: User) -> tuple[int, int, int]:
             )
         )
     await db.commit()
-    return len(notes), len(memories), len(group_ids)
+    todo_cnt, todo_list_cnt = await purge_seeded_todos(db, user)
+    return len(notes), len(memories), len(group_ids), todo_cnt, todo_list_cnt
 
 
 def describe(notes: dict[str, Note], memories: dict[str, Memory], now: datetime) -> list[str]:
@@ -334,14 +476,38 @@ async def run(args: argparse.Namespace) -> int:
             return 1
         print(f"[seed] 目标账户：{user.username}（{user.email}）")
 
-        existing_notes, existing_memories = await load_seeded(db, user.id)
+        existing_notes, existing_memories, existing_todos = await load_seeded(db, user.id)
+        if args.only_todos:
+            if args.reset or args.clean:
+                t_cnt, tl_cnt = await purge_seeded_todos(db, user)
+                print(f"[seed] 已清除待办测试数据：{t_cnt} 项待办、{tl_cnt} 个清单")
+                if args.clean:
+                    return 0
+            elif existing_todos:
+                print(f"[seed] 该账户已有待办测试数据（{len(existing_todos)} 项），已跳过。加 --reset 可重建。")
+                return 0
+            now = utcnow()
+            todo_lists, todos = await create_todos_and_lists(db, user, now)
+            await backdate_audit_logs(db, user.id, [*todo_lists.values(), *todos.values()])
+            live_todos = [t for t in todos.values() if t.deleted_at is None]
+            done_cnt = sum(1 for t in live_todos if t.is_completed)
+            print(
+                f"[seed] 写入 {len(todo_lists)} 个清单、{len(todos)} 项待办"
+                f"（未完成 {len(live_todos) - done_cnt} / 已完成 {done_cnt} / 回收站 {len(todos) - len(live_todos)}）"
+            )
+            await engine.dispose()
+            return 0
+
         if args.reset or args.clean:
             counts = await purge_seeded(db, user)
-            print(f"[seed] 已清除测试数据：{counts[0]} 篇笔记、{counts[1]} 条记忆、{counts[2]} 个分组")
-        elif existing_notes or existing_memories:
             print(
-                f"[seed] 该账户已有测试数据（{len(existing_notes)} 篇笔记、{len(existing_memories)} 条记忆），"
-                "已跳过。加 --reset 可清除后重新生成，加 --clean 仅清除。"
+                f"[seed] 已清除测试数据：{counts[0]} 篇笔记、{counts[1]} 条记忆、"
+                f"{counts[2]} 个分组、{counts[3]} 项待办、{counts[4]} 个清单"
+            )
+        elif existing_notes or existing_memories or existing_todos:
+            print(
+                f"[seed] 该账户已有测试数据（{len(existing_notes)} 篇笔记、{len(existing_memories)} 条记忆、{len(existing_todos)} 项待办），"
+                "已跳过。加 --reset 可清除后重新生成，加 --only-todos 仅补齐待办数据。"
             )
             return 0
         if args.clean:
@@ -351,13 +517,24 @@ async def run(args: argparse.Namespace) -> int:
         groups = await create_group_tree(db, user, now)
         notes = await create_notes(db, user, groups, now)
         memories = await create_memories(db, user, notes, now)
-        await backdate_audit_logs(db, user.id, [*groups.values(), *notes.values(), *memories.values()])
+        todo_lists, todos = await create_todos_and_lists(db, user, now)
+        await backdate_audit_logs(
+            db,
+            user.id,
+            [*groups.values(), *notes.values(), *memories.values(), *todo_lists.values(), *todos.values()],
+        )
 
-        print(f"[seed] 写入 {len(groups)} 个分组")
+        print(f"[seed] 写入 {len(groups)} 个分组、{len(todo_lists)} 个待办清单")
         for line in describe(notes, memories, now):
             print(line)
+        live_todos = [t for t in todos.values() if t.deleted_at is None]
+        done_cnt = sum(1 for t in live_todos if t.is_completed)
         print(
-            f"[seed] 所有测试数据均带「{SEED_TAG}」标签；登录该账户后即可在「笔记」「记忆」"
+            f"[seed] 写入 {len(todos)} 项待办：未完成 {len(live_todos) - done_cnt} / "
+            f"已完成 {done_cnt} / 回收站 {len(todos) - len(live_todos)}"
+        )
+        print(
+            f"[seed] 所有测试数据均带「{SEED_TAG}」标签；登录该账户后即可在「笔记」「待办」「记忆」"
             "「回收站」及「设置 → 操作审计日志」中查看。"
         )
     await engine.dispose()
@@ -365,8 +542,9 @@ async def run(args: argparse.Namespace) -> int:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="为本地开发环境写入笔记 / 记忆测试数据")
+    parser = argparse.ArgumentParser(description="为本地开发环境写入笔记 / 待办 / 记忆测试数据")
     parser.add_argument("--email", help="目标账户邮箱（默认：第一个注册的账户，即超级管理员）")
+    parser.add_argument("--only-todos", action="store_true", help="仅写入/清除待办测试数据，不动笔记与记忆")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reset", action="store_true", help="先清除已有测试数据，再重新写入")
     mode.add_argument("--clean", action="store_true", help="仅清除已有测试数据，不再写入")

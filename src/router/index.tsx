@@ -5,6 +5,8 @@ import { AppShell } from "@/components/layout/app-shell";
 import { MeowLogo } from "@/components/ui/meow-logo";
 import AuthPage from "@/pages/auth";
 import NotesPage from "@/pages/notes";
+import TodosPage from "@/pages/todos";
+import TodoEditorPage from "@/pages/todo-editor";
 import MemoriesPage from "@/pages/memories";
 import MemoryEditorPage from "@/pages/memory-editor";
 import MePage from "@/pages/me";
@@ -47,6 +49,14 @@ export const router = createBrowserRouter([
     children: [
       { index: true, element: <Navigate to="/notes" replace /> },
       { path: "notes", element: <NotesPage /> },
+      {
+        path: "todos",
+        element: <TodosPage />,
+        children: [
+          { path: "new", element: <TodoEditorPage /> },
+          { path: ":todoId/edit", element: <TodoEditorPage /> },
+        ],
+      },
       {
         path: "memories",
         element: <MemoriesPage />,
