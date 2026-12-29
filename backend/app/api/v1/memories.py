@@ -8,6 +8,7 @@ from app.core.database import get_db
 from app.schemas.memories import (
     MemoryCreate,
     MemoryOut,
+    MemoryPageOut,
     MemoryPromoteRequest,
     MemoryPromoteResponse,
     MemoryUpdate,
@@ -33,6 +34,35 @@ async def list_memories(
     db: AsyncSession = Depends(get_db),
 ) -> list[MemoryOut]:
     return await memories_service.list_memories(
+        db,
+        tenant_id=actor.tenant_id,
+        tier=tier,
+        status_filter=status_filter,
+        tag=tag,
+        min_importance=min_importance,
+        include_expired=include_expired,
+        expired_only=expired_only,
+        q=q,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/page", response_model=MemoryPageOut)
+async def list_memories_page(
+    tier: str | None = Query(default=None),
+    status_filter: str | None = Query(default="active", alias="status"),
+    tag: str | None = Query(default=None),
+    min_importance: int | None = Query(default=None, ge=1, le=5),
+    include_expired: bool = Query(default=False),
+    expired_only: bool = Query(default=False),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=18, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> MemoryPageOut:
+    return await memories_service.list_memories_page(
         db,
         tenant_id=actor.tenant_id,
         tier=tier,

@@ -18,6 +18,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base, utcnow
+from app.core.public_ids import new_public_id
 
 
 def new_uuid() -> str:
@@ -30,7 +31,11 @@ class User(Base):
     __tablename__ = "users"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    uuid: Mapped[str] = mapped_column(String(36), unique=True, index=True, default=new_uuid)
+    public_id: Mapped[str] = mapped_column(String(8), unique=True, index=True, default=new_public_id)
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    nickname: Mapped[str | None] = mapped_column(String(32))
+    avatar: Mapped[str] = mapped_column(String(16), server_default="lilac")
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     is_superadmin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

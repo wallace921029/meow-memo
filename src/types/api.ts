@@ -1,5 +1,20 @@
-export interface User {
+export const AVATAR_PRESETS = [
+  "lilac", "ginger", "snow", "midnight", "calico", "mint", "peach", "mocha",
+  "tux", "berry", "latte", "sunny", "sailor", "panda", "cherry", "honey",
+  "pumpkin", "cloud", "lucky", "melon", "cookie", "pearl", "frog", "royal",
+] as const;
+
+export type AvatarPreset = (typeof AVATAR_PRESETS)[number];
+
+export interface UserProfile {
+  nickname: string | null;
+  avatar: AvatarPreset;
+}
+
+export interface User extends UserProfile {
   id: string;
+  readonly uuid: string;
+  readonly public_id: string;
   username: string;
   email: string;
   is_superadmin: boolean;
@@ -81,6 +96,14 @@ export interface Memory {
 export interface MemoryPromoteResponse {
   promoted_memory: Memory;
   source_memories: Memory[];
+}
+
+export interface MemoryPage {
+  items: Memory[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
 }
 
 export interface SearchHit {

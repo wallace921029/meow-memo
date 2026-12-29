@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { api, clearAuthTokens, getAccessToken, setAuthTokens } from "@/lib/api";
-import type { AuthTokenResponse, User } from "@/types/api";
+import type { AuthTokenResponse, User, UserProfile } from "@/types/api";
 
 interface AuthContextValue {
   user: User | null;
@@ -17,6 +17,7 @@ interface AuthContextValue {
   register: (email: string, password: string, inviteCode?: string) => Promise<void>;
   logout: () => void;
   refreshMe: () => Promise<void>;
+  updateProfile: (profile: UserProfile) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -65,14 +66,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(res.data.user);
   }, []);
 
+  const updateProfile = useCallback(async (profile: UserProfile) => {
+    const { data } = await api.put<User>("/auth/me", profile);
+    setUser((current) => current?.id === data.id ? data : current);
+  }, []);
+
   const logout = useCallback(() => {
     clearAuthTokens();
     setUser(null);
   }, []);
 
   const value = useMemo(
-    () => ({ user, loading, login, register, logout, refreshMe }),
-    [user, loading, login, register, logout, refreshMe],
+    () => ({ user, loading, login, register, logout, refreshMe, updateProfile }),
+    [user, loading, login, register, logout, refreshMe, updateProfile],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

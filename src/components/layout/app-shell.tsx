@@ -10,14 +10,15 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
+import { matchPath, NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArchiveRestore,
   Brain,
   Check,
-  Crown,
+  ChevronsUpDown,
+  CircleUserRound,
   FileText,
   Globe,
   LogOut,
@@ -37,6 +38,8 @@ import type { LanguagePreference } from "@/i18n";
 import { api, getApiError } from "@/lib/api";
 import type { SearchHit, SearchResponse } from "@/types/api";
 import { LiquidAurora } from "@/components/ui/liquid-aurora";
+import { AccountSummary } from "@/components/settings/account-summary";
+import { CatAvatar } from "@/components/ui/cat-avatar";
 import { MeowEmptyCat, MeowLogo } from "@/components/ui/meow-logo";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
 import { TruncatedText } from "@/components/ui/truncated-tooltip";
@@ -62,8 +65,7 @@ import {
 const MOBILE_NAV_ITEMS = [
   { to: "/notes", labelKey: "nav.notes", icon: FileText },
   { to: "/memories", labelKey: "nav.memories", icon: Brain },
-  { to: "/trash", labelKey: "nav.trash", icon: ArchiveRestore },
-  { to: "/settings", labelKey: "nav.settings", icon: Settings },
+  { to: "/me", labelKey: "nav.me", icon: CircleUserRound },
 ] as const;
 
 interface ShellSidebarContextValue {
@@ -160,6 +162,7 @@ function readInitialSidebarWidth(): number {
 export function AppShell() {
   const { t } = useTranslation();
   const { user, logout } = useAuth();
+  const displayName = user?.nickname || user?.username || "";
   const { theme, setTheme } = useTheme();
   const { language, setLanguage } = useLanguage();
   const navigate = useNavigate();
@@ -294,6 +297,7 @@ export function AppShell() {
     }
   };
 
+  const isMobileRoot = MOBILE_NAV_ITEMS.some(({ to }) => matchPath(to, location.pathname));
   const isTrashActive = location.pathname.startsWith("/trash");
   const ThemeTriggerIcon = theme === "system" ? Monitor : theme === "dark" ? Moon : Sun;
 
@@ -310,7 +314,7 @@ export function AppShell() {
       <LiquidAurora />
       <div className="relative z-10 flex h-[100dvh] w-full flex-col overflow-hidden bg-transparent text-foreground md:flex-row md:p-2.5">
         {/* Mobile Compact Top Header (hidden on Desktop where Unified Left Sidebar takes over) */}
-        <header className="flex h-12 shrink-0 items-center justify-between border-b border-border/70 bg-card/75 px-3.5 backdrop-blur-xl md:hidden">
+        <header className={`${isMobileRoot ? "flex" : "hidden"} h-12 shrink-0 items-center justify-between border-b border-border/70 bg-card/75 px-3.5 backdrop-blur-xl md:hidden`}>
           <button
             type="button"
             onClick={() => navigate("/notes")}
@@ -360,36 +364,6 @@ export function AppShell() {
                     {theme === value && <Check className="size-3.5 text-primary" />}
                   </DropdownMenuItem>
                 ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
-            <DropdownMenu>
-              <DropdownMenuTrigger className="ml-0.5 flex size-7 items-center justify-center rounded-lg bg-accent text-[11px] font-bold text-accent-foreground uppercase outline-none">
-                {user?.username?.slice(0, 2) || "ME"}
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-48">
-                <div className="px-2.5 py-1.5">
-                  <div className="truncate text-xs font-semibold">{user?.email}</div>
-                  {user?.is_superadmin && (
-                    <div className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-medium text-primary">
-                      <Crown className="size-2.5" /> {t("common.superadmin")}
-                    </div>
-                  )}
-                </div>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={() => navigate("/settings")}>
-                  <Settings className="size-3.5" />
-                  {t("nav.settings")}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  variant="destructive"
-                  onClick={() => {
-                    logout();
-                    navigate("/auth");
-                  }}
-                >
-                  <LogOut className="size-3.5" />
-                  {t("shell.logout")}
-                </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
@@ -534,39 +508,40 @@ export function AppShell() {
           <div className="flex items-center justify-between gap-1 border-t border-border/60 px-1 pt-2 pb-0.5">
             <DropdownMenu>
               <DropdownMenuTrigger className="flex min-w-0 flex-1 items-center gap-2 rounded-xl px-1.5 py-1 text-left transition-colors outline-none hover:bg-foreground/[0.05]">
-                <span className="flex size-6.5 shrink-0 items-center justify-center rounded-[9px] bg-accent text-[11px] font-bold text-accent-foreground uppercase">
-                  {user?.username?.slice(0, 2) || "ME"}
-                </span>
+                <CatAvatar preset={user?.avatar} className="size-7" />
                 <TruncatedText
-                  text={user?.email || ""}
+                  text={displayName}
                   side="top"
-                  className="min-w-0 flex-1 text-xs font-medium text-muted-foreground"
+                  className="min-w-0 flex-1 text-[13px] font-medium text-foreground"
                 />
-                {user?.is_superadmin && (
-                  <Crown className="size-3 shrink-0 text-primary" aria-label={t("common.superadmin")} />
-                )}
+                <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground/75" />
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" side="top" className="w-52">
-                <div className="px-2.5 py-1.5">
-                  <div className="truncate text-xs font-semibold">{user?.email}</div>
-                  <div className="mt-0.5 text-[10.5px] text-muted-foreground">
-                    {user?.is_superadmin ? t("common.superadmin") : t("common.personalSpace")}
-                  </div>
+              <DropdownMenuContent
+                align="start"
+                side="top"
+                sideOffset={8}
+                className="w-70 rounded-2xl bg-popover! p-1.5"
+              >
+                <div className="rounded-xl bg-linear-to-br from-primary/10 to-accent/40 p-3">
+                  {user && <AccountSummary user={user} menu />}
                 </div>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={() => navigate("/settings")}>
-                  <Settings className="size-3.5" />
+                <DropdownMenuSeparator className="mx-2 my-1.5" />
+                <DropdownMenuItem
+                  className="h-9 cursor-pointer gap-2.5 rounded-lg px-3 text-[13px]"
+                  onClick={() => navigate("/settings")}
+                >
+                  <Settings className="size-4 text-muted-foreground" />
                   {t("nav.settings")}
                 </DropdownMenuItem>
-                <DropdownMenuSeparator />
                 <DropdownMenuItem
                   variant="destructive"
+                  className="h-9 cursor-pointer gap-2.5 rounded-lg px-3 text-[13px]"
                   onClick={() => {
                     logout();
                     navigate("/auth");
                   }}
                 >
-                  <LogOut className="size-3.5" />
+                  <LogOut className="size-4" />
                   {t("shell.logout")}
                 </DropdownMenuItem>
               </DropdownMenuContent>
@@ -617,7 +592,8 @@ export function AppShell() {
         {/* Main Floating Liquid Glass Workspace Sheet */}
         <main className="glass-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[22px]">
           <motion.div
-            key={location.pathname}
+            // Keep the list filters mounted while navigating to a memory editor.
+            key={matchPath("/memories/*", location.pathname) ? "/memories" : location.pathname}
             initial={{ opacity: 0, y: 16, scale: 0.988 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             transition={SPRING_GENTLE}
@@ -629,7 +605,7 @@ export function AppShell() {
 
         {/* Mobile Floating Liquid Glass Bottom Dock (shown only on top-level views) */}
         <AnimatePresence>
-          {!mobileDockHidden && (
+          {isMobileRoot && !mobileDockHidden && (
             <motion.div
               key="mobile-floating-dock"
               initial={{ y: 28, opacity: 0, scale: 0.94 }}
@@ -640,7 +616,7 @@ export function AppShell() {
             >
               <nav
                 aria-label={t("nav.bottomNavLabel")}
-                className="glass-dock pointer-events-auto relative grid w-full max-w-[356px] grid-cols-4 items-center gap-1 rounded-[28px] p-1.5"
+                className="glass-dock pointer-events-auto relative grid w-full max-w-[356px] grid-cols-3 items-center gap-1 rounded-[28px] p-1.5"
               >
                 {/* Subtle top liquid specular sheen */}
                 <span
@@ -674,7 +650,13 @@ export function AppShell() {
                           transition={SPRING_SNAPPY}
                           className="relative z-10 flex flex-col items-center justify-center gap-0.5"
                         >
-                          <Icon className="size-[18px]" strokeWidth={isActive ? 2.2 : 1.9} />
+                          <span className="grid size-6 place-items-center">
+                            {to === "/me" && user?.avatar ? (
+                              <CatAvatar preset={user.avatar} className="size-6" />
+                            ) : (
+                              <Icon className="size-5" strokeWidth={isActive ? 2.2 : 1.9} />
+                            )}
+                          </span>
                           <span className="leading-none">{t(labelKey)}</span>
                         </motion.span>
                       </>

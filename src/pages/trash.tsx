@@ -14,6 +14,7 @@ import { api, getApiError } from "@/lib/api";
 import { SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import type { TrashItem } from "@/types/api";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
+import { MobileBackButton } from "@/components/layout/mobile-back-button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { MeowEmptyCat } from "@/components/ui/meow-logo";
 import { toast } from "@/components/ui/toast";
@@ -135,11 +136,12 @@ export default function TrashPage() {
       </SidebarPortal>
 
       {/* Main Sheet Header */}
-      <div className="flex h-12.5 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-4 sm:px-5">
+      <div className="relative flex h-12.5 shrink-0 items-center justify-center gap-2 border-b border-border/60 px-4 md:justify-between md:px-5">
+        <MobileBackButton />
         <div className="flex items-center gap-2">
           <SidebarExpandLogoButton />
-          <h1 className="text-sm font-bold tracking-tight">{t("trash.title")}</h1>
-          <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
+          <h1 className="text-base font-semibold tracking-tight md:text-sm md:font-bold">{t("trash.title")}</h1>
+          <span className="hidden rounded-full md:inline-block bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
             {t("trash.countBadge", { count: items.length })}
           </span>
         </div>
@@ -147,12 +149,13 @@ export default function TrashPage() {
         <Button
           variant="destructive"
           size="sm"
-          className="h-8 rounded-[10px] px-3 text-xs"
+          aria-label={t("trash.emptyButton")}
+          className="absolute right-2 size-10 rounded-[10px] text-xs md:static md:h-8 md:w-auto md:px-3"
           disabled={items.length === 0}
           onClick={() => setEmptyConfirmOpen(true)}
         >
           <Trash2 className="size-3.5" />
-          {t("trash.emptyButton")}
+          <span className="hidden md:inline">{t("trash.emptyButton")}</span>
         </Button>
       </div>
 
@@ -174,7 +177,7 @@ export default function TrashPage() {
         ))}
       </div>
 
-      <div className="flex-1 overflow-y-auto px-4 py-5 pb-24 sm:px-7 sm:py-6 md:pb-6">
+      <div className="flex-1 overflow-y-auto px-4 pt-5 pb-[calc(1.5rem+env(safe-area-inset-bottom))] sm:px-7 sm:pt-6 md:pb-6">
         {loading ? (
           <div className="py-16 text-center text-xs text-muted-foreground">
             {t("common.loading")}

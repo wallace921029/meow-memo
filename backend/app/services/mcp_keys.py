@@ -114,8 +114,10 @@ async def authenticate_mcp_key(db: AsyncSession, raw_key: str) -> ActorContext |
     if exp is not None and exp <= now:
         return None
 
-    record.last_used_at = now
-    await db.commit()
+    last_used = ensure_utc(record.last_used_at)
+    if last_used is None or (now - last_used) >= timedelta(seconds=60):
+        record.last_used_at = now
+        await db.commit()
     return ActorContext(
         tenant_id=record.tenant_id,
         actor_type="mcp",

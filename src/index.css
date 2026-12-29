@@ -242,6 +242,12 @@
 }
 
 /* Floating Liquid Glass Mobile Dock (iOS 26 / VisionOS Style) */
+@media (width < 48rem) {
+  body:has(.glass-dock) [data-slot="toast-viewport"] {
+    bottom: calc(5.5rem + env(safe-area-inset-bottom));
+  }
+}
+
 .glass-dock {
   background: linear-gradient(
     180deg,

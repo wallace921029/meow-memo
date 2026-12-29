@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from pydantic import BaseModel, EmailStr, Field
+from typing import Literal
+
+from pydantic import UUID4, BaseModel, EmailStr, Field
 
 
 class RegisterRequest(BaseModel):
@@ -24,9 +26,27 @@ class PasswordChangeRequest(BaseModel):
     new_password: str = Field(min_length=6, max_length=128)
 
 
+AvatarPreset = Literal[
+    "lilac", "ginger", "snow", "midnight", "calico", "mint", "peach", "mocha",
+    "tux", "berry", "latte", "sunny", "sailor", "panda", "cherry", "honey",
+    "pumpkin", "cloud", "lucky", "melon", "cookie", "pearl", "frog", "royal",
+]
+
+
+class ProfileUpdateRequest(BaseModel):
+    model_config = {"extra": "forbid", "str_strip_whitespace": True}
+
+    nickname: str | None = Field(min_length=1, max_length=32)
+    avatar: AvatarPreset
+
+
 class UserOut(BaseModel):
     id: str
+    uuid: UUID4
+    public_id: str = Field(pattern=r"^[1-9][0-9]{7}$")
     username: str
+    nickname: str | None
+    avatar: AvatarPreset
     email: str
     is_superadmin: bool
     created_at: datetime

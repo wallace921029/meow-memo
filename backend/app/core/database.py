@@ -14,6 +14,7 @@ from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.pool import StaticPool
 
 from app.core.config import get_settings
+from app.core.public_ids import backfill_public_ids
 
 
 class Base(DeclarativeBase):
@@ -83,7 +84,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 
 async def init_db(target_engine: AsyncEngine | None = None) -> None:
-    import app.models.models  # noqa: F401
+    from app.models.models import new_uuid
     from sqlalchemy import inspect, text
 
     eng = target_engine or engine
@@ -99,6 +100,35 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
                 if "is_superadmin" not in cols:
                     sync_conn.execute(
                         text("ALTER TABLE users ADD COLUMN is_superadmin BOOLEAN NOT NULL DEFAULT 0")
+                    )
+                if sync_conn.dialect.name == "sqlite":
+                    if "nickname" not in cols:
+                        sync_conn.execute(text("ALTER TABLE users ADD COLUMN nickname VARCHAR(32)"))
+                    if "avatar" not in cols:
+                        sync_conn.execute(
+                            text("ALTER TABLE users ADD COLUMN avatar VARCHAR(16) NOT NULL DEFAULT 'lilac'")
+                        )
+                    # Avoid rebuilding users here: SQLite foreign key cascades are enabled.
+                    if "uuid" not in cols:
+                        sync_conn.execute(
+                            text("ALTER TABLE users ADD COLUMN uuid VARCHAR(36) NOT NULL DEFAULT ''")
+                        )
+                    missing = sync_conn.execute(text("SELECT id FROM users WHERE uuid = ''")).scalars()
+                    for ids in missing.partitions(500):
+                        sync_conn.execute(
+                            text("UPDATE users SET uuid = :uuid WHERE id = :id AND uuid = ''"),
+                            [{"id": user_id, "uuid": new_uuid()} for user_id in ids],
+                        )
+                    sync_conn.execute(
+                        text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_uuid ON users (uuid)")
+                    )
+                    if "public_id" not in cols:
+                        sync_conn.execute(
+                            text("ALTER TABLE users ADD COLUMN public_id VARCHAR(8) NOT NULL DEFAULT ''")
+                        )
+                    backfill_public_ids(sync_conn)
+                    sync_conn.execute(
+                        text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_public_id ON users (public_id)")
                     )
             if "mcp_api_keys" in tables:
                 cols = {c["name"] for c in inspector.get_columns("mcp_api_keys")}

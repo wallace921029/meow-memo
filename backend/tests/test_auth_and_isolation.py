@@ -1,7 +1,13 @@
 from __future__ import annotations
 
-import pytest
+from unittest.mock import patch
+from uuid import UUID
 
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from app.core import database
 from app.core.config import Settings
 from tests.conftest import register_and_headers
 
@@ -139,3 +145,102 @@ async def test_auth_superadmin_reusable_invite_code_and_multi_tenant_isolation(c
         await client.post("/api/v1/search", json={"query": "secret"}, headers=headers_b)
     ).json()
     assert search_b["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_profile_presets_and_nickname_are_private_and_persistent(client):
+    headers, initial = await register_and_headers(client, "alice", "alice@example.com")
+    assert initial["user"]["nickname"] is None
+    assert initial["user"]["avatar"] == "lilac"
+    invite = (await client.get("/api/v1/admin/invite-code", headers=headers)).json()
+    other, bob = await register_and_headers(
+        client, "bob", "bob@example.com", invite_code=invite["invite_code"]
+    )
+
+    user_uuid = initial["user"]["uuid"]
+    assert UUID(user_uuid).version == 4
+    assert user_uuid != initial["user"]["id"]
+    assert user_uuid != bob["user"]["uuid"]
+    refreshed = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": initial["refresh_token"]}
+    )
+    assert refreshed.json()["user"]["uuid"] == user_uuid
+    assert refreshed.json()["user"]["public_id"] == initial["user"]["public_id"]
+
+    url = "/api/v1/auth/me"
+    profile = {"nickname": "  小团子 🐾  ", "avatar": "ginger"}
+    assert (await client.put(url, json=profile)).status_code == 401
+    saved = await client.put(url, headers=headers, json=profile)
+    assert saved.status_code == 200
+    expected = {**initial["user"], "nickname": "小团子 🐾", "avatar": "ginger"}
+    assert saved.json() == expected
+
+    for invalid in (
+        {"avatar": "https://example.com/cat.jpg"},
+        {"avatar": "data:image/png;base64,AAAA"},
+        {"avatar": "unknown"},
+        {"nickname": "   "},
+        {"nickname": "猫" * 33},
+        {"id": bob["user"]["id"]},
+        {"uuid": bob["user"]["uuid"]},
+        {"public_id": bob["user"]["public_id"]},
+        {"avatar_url": "cat.jpg"},
+    ):
+        response = await client.put(url, headers=headers, json={**profile, **invalid})
+        assert response.status_code == 422
+
+    assert (await client.get(url, headers=headers)).json() == expected
+    assert (await client.get(url, headers=other)).json() == bob["user"]
+    login = await client.post(
+        "/api/v1/auth/login", json={"identifier": "alice", "password": "secret123"}
+    )
+    assert login.json()["user"] == expected
+    cleared = await client.put(url, headers=headers, json={"nickname": None, "avatar": "royal"})
+    assert cleared.json()["nickname"] is None
+    assert cleared.json()["avatar"] == "royal"
+
+
+@pytest.mark.asyncio
+async def test_signup_retries_colliding_public_id(client):
+    with patch("app.core.public_ids.secrets.randbelow", side_effect=[0, 0, 89_999_999]):
+        headers, alice = await register_and_headers(client, "alice", "alice@example.com")
+        invite = (await client.get("/api/v1/admin/invite-code", headers=headers)).json()
+        _, bob = await register_and_headers(
+            client, "bob", "bob@example.com", invite_code=invite["invite_code"]
+        )
+    assert alice["user"]["public_id"] == "10000000"
+    assert bob["user"]["public_id"] == "99999999"
+
+
+@pytest.mark.asyncio
+async def test_sqlite_backfills_user_ids_once_and_enforces_uniqueness():
+    engine = database.build_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("CREATE TABLE users (id VARCHAR(36) PRIMARY KEY)"))
+            await conn.execute(text("INSERT INTO users (id) VALUES ('a'), ('b')"))
+
+        with patch("app.core.public_ids.secrets.randbelow", side_effect=[5, 5, 6]):
+            await database.init_db(engine)
+        query = text("SELECT id, uuid, public_id FROM users ORDER BY id")
+        async with engine.connect() as conn:
+            before = (await conn.execute(query)).all()
+        assert [row.id for row in before] == ["a", "b"]
+        assert all(UUID(row.uuid).version == 4 for row in before)
+        assert before[0].uuid != before[1].uuid
+        assert {row.public_id for row in before} == {"10000005", "10000006"}
+
+        await database.init_db(engine)
+        async with engine.connect() as conn:
+            assert (await conn.execute(query)).all() == before
+            with pytest.raises(IntegrityError):
+                await conn.execute(
+                    text("UPDATE users SET public_id = :new_id WHERE id = 'b'"),
+                    {"new_id": before[0].public_id},
+                )
+            with pytest.raises(IntegrityError):
+                await conn.execute(
+                    text("UPDATE users SET uuid = :uuid WHERE id = 'b'"), {"uuid": before[0].uuid}
+                )
+    finally:
+        await engine.dispose()

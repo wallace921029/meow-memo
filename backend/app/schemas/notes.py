@@ -29,6 +29,17 @@ class NoteGroupOut(BaseModel):
     children: list[NoteGroupOut] = Field(default_factory=list)
 
 
+class NoteTreeItem(BaseModel):
+    id: str
+    group_id: str | None
+    title: str
+
+
+class NoteTreeOut(BaseModel):
+    groups: list[NoteGroupOut]
+    notes: list[NoteTreeItem]
+
+
 class NoteCreate(BaseModel):
     title: str = Field(default="", max_length=255)
     note_type: Literal["md", "txt"] = "md"
@@ -75,3 +86,11 @@ class NoteOut(BaseModel):
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class NotePageOut(BaseModel):
+    items: list[NoteSummaryOut]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool

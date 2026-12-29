@@ -161,7 +161,7 @@ flowchart TB
 
 | 表名 | 核心字段 | 说明 |
 | --- | --- | --- |
-| `users` | `id`, `username`, `email`, `password_hash`, `created_at`, `updated_at` | 账号即租户（`tenant_id = users.id`） |
+| `users` | `id`, `uuid`, `public_id`, `username`, `nickname`, `avatar`, `email`, `password_hash`, `created_at`, `updated_at` | `id` 用于租户隔离，保留稳定的 `uuid`，`public_id` 为系统分配的唯一、只读 8 位数字用户 ID，供分享和好友查找使用 |
 | `note_groups` | `id`, `tenant_id`, `parent_id`, `name`, `sort_order`, `created_at`, `updated_at`, `deleted_at` | 多级树形分组（自引用 `parent_id`） |
 | `notes` | `id`, `tenant_id`, `group_id`, `title`, `note_type` (`md`/`txt`), `content`, `tags` (JSON), `is_pinned`, `source_type`, `source_key_id`, `created_at`, `updated_at`, `deleted_at` | 笔记主表 |
 | `memories` | `id`, `tenant_id`, `tier` (`short`/`mid`/`long`), `summary`, `content`, `importance`, `tags` (JSON), `status` (`active`/`promoted`/`archived`), `expires_at`, `linked_note_id`, `promoted_from_ids` (JSON), `source_type`, `source_key_id`, `access_count`, `last_accessed_at`, `created_at`, `updated_at`, `deleted_at` | 原子化分层记忆表 |
@@ -178,7 +178,7 @@ flowchart TB
 
 - **认证 `/auth`**：`POST /register`、`POST /login`、`POST /refresh`、`GET /me`、`PUT /password`
 - **笔记分组 `/note-groups`**：`GET /`（返回树）、`POST /`、`PATCH /{id}`、`DELETE /{id}`
-- **笔记 `/notes`**：`GET /`（分组/标签/类型/关键词筛选）、`POST /`、`GET /{id}`、`PATCH /{id}`、`DELETE /{id}`（软删除）、`POST /import`、`GET /{id}/export`、`GET /export-all`
+- **笔记 `/notes`**：`GET /`（分组/标签/类型/关键词筛选）、`GET /tree`（目录树及全部可关联笔记的 ID、标题和分组 ID）、`POST /`、`GET /{id}`、`PATCH /{id}`、`DELETE /{id}`（软删除）、`POST /import`、`GET /{id}/export`、`GET /export-all`
 - **记忆 `/memories`**：`GET /`（层级/状态/标签/过期筛选）、`POST /`、`GET /{id}`、`PATCH /{id}`、`DELETE /{id}`、`POST /promote`（单条升级或多条合并提炼）、`POST /{id}/archive`
 - **检索 `/search`**：`POST /`（支持范围 `all`/`notes`/`memories`，返回 `search_mode: "hybrid" | "keyword"` 与相关性分数）
 - **回收站 `/trash`**：`GET /`、`POST /{resource_type}/{id}/restore`、`DELETE /{resource_type}/{id}`（永久删除）、`DELETE /empty`

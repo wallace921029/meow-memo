@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useOutlet, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { AnimatePresence, motion } from "motion/react";
@@ -7,41 +7,46 @@ import {
   Archive,
   ArrowUpRight,
   Bot,
+  CheckCircle2,
   Clock,
   FileText,
   GitBranch,
   Layers,
+  MoreHorizontal,
   Pencil,
   Plus,
   Search,
   Sparkles,
   Trash2,
-  User as UserIcon,
   X,
 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
 import { SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
-import type { Memory, MemoryStatus, MemoryTier, NoteSummary } from "@/types/api";
+import type { Memory, MemoryPage, MemoryStatus, MemoryTier } from "@/types/api";
 import {
   SidebarExpandLogoButton,
   SidebarPortal,
   useHideMobileDock,
 } from "@/components/layout/app-shell";
 import { MeowEmptyCat } from "@/components/ui/meow-logo";
-import { SimpleTooltip } from "@/components/ui/simple-tooltip";
-import { toast } from "@/components/ui/toast";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+  Pagination,
+  PaginationContent,
+  PaginationEllipsis,
+  PaginationItem,
+  PaginationLink,
+  PaginationNext,
+  PaginationPrevious,
+} from "@/components/ui/pagination";
+import { SimpleTooltip } from "@/components/ui/simple-tooltip";
+import { Spinner } from "@/components/ui/spinner";
+import { toast } from "@/components/ui/toast";
+import { MemoryEditor } from "@/components/memories/memory-editor";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
-import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
@@ -51,19 +56,44 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
-const TIER_STYLE: Record<MemoryTier, { dotClass: string; badgeClass: string }> = {
+const PAGE_SIZE = 18;
+
+function getPaginationPages(current: number, totalPages: number): Array<number | "ellipsis"> {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+  const pages: Array<number | "ellipsis"> = [1];
+  const start = Math.max(2, current - 1);
+  const end = Math.min(totalPages - 1, current + 1);
+
+  if (start > 2) pages.push("ellipsis");
+  for (let p = start; p <= end; p++) pages.push(p);
+  if (end < totalPages - 1) pages.push("ellipsis");
+
+  pages.push(totalPages);
+  return pages;
+}
+
+const TIER_STYLE: Record<MemoryTier, { dotClass: string; textClass: string }> = {
   short: {
     dotClass: "bg-[#f2a93b]",
-    badgeClass: "bg-[#fff5e3] text-[#a66314] dark:bg-[#f2a93b]/15 dark:text-[#f7c372]",
+    textClass: "text-[#b86d14] dark:text-[#f7c372]",
   },
   mid: {
     dotClass: "bg-[#5196f0]",
-    badgeClass: "bg-[#ebf4ff] text-[#2665ab] dark:bg-[#5196f0]/15 dark:text-[#8bc0fa]",
+    textClass: "text-[#2968b3] dark:text-[#8bc0fa]",
   },
   long: {
     dotClass: "bg-[#3cb584]",
-    badgeClass: "bg-[#e9f8f1] text-[#217a56] dark:bg-[#3cb584]/15 dark:text-[#76d8ad]",
+    textClass: "text-[#1f7a54] dark:text-[#76d8ad]",
   },
 };
 
@@ -73,7 +103,7 @@ export default function MemoriesPage() {
 
   const tierMeta: Record<
     MemoryTier,
-    { label: string; shortLabel: string; desc: string; dotClass: string; badgeClass: string }
+    { label: string; shortLabel: string; desc: string; dotClass: string; textClass: string }
   > = {
     short: {
       ...TIER_STYLE.short,
@@ -96,10 +126,30 @@ export default function MemoriesPage() {
   };
 
   const statusOptions = [
-    { id: "active", label: t("memories.statusActive") },
-    { id: "expired", label: t("memories.statusExpired") },
-    { id: "promoted", label: t("memories.statusPromoted") },
-    { id: "archived", label: t("memories.statusArchived") },
+    {
+      id: "active",
+      label: t("memories.statusActive"),
+      icon: CheckCircle2,
+      iconClass: "text-emerald-500",
+    },
+    {
+      id: "expired",
+      label: t("memories.statusExpired"),
+      icon: Clock,
+      iconClass: "text-amber-500",
+    },
+    {
+      id: "promoted",
+      label: t("memories.statusPromoted"),
+      icon: Sparkles,
+      iconClass: "text-primary",
+    },
+    {
+      id: "archived",
+      label: t("memories.statusArchived"),
+      icon: Archive,
+      iconClass: "text-muted-foreground",
+    },
   ] as const;
   const [searchParams] = useSearchParams();
   const highlightId = searchParams.get("highlight");
@@ -114,26 +164,63 @@ export default function MemoriesPage() {
     "active",
   );
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
 
   const [memories, setMemories] = useState<Memory[]>([]);
-  const [notes, setNotes] = useState<NoteSummary[]>([]);
+  const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   useHideMobileDock(selectedIds.length > 0);
 
-  // Create / Edit Dialog
-  const [editorOpen, setEditorOpen] = useState(false);
-  const [editingMemory, setEditingMemory] = useState<Memory | null>(null);
-  const [formTier, setFormTier] = useState<MemoryTier>("short");
-  const [formSummary, setFormSummary] = useState("");
-  const [formContent, setFormContent] = useState("");
-  const [formImportance, setFormImportance] = useState(3);
-  const [formTags, setFormTags] = useState("");
-  const [formTtlDays, setFormTtlDays] = useState<string>("7");
-  const [formLinkedNoteId, setFormLinkedNoteId] = useState<string>("");
-  const [submitting, setSubmitting] = useState(false);
+  const isMobile = useIsMobile();
+  const filterKey = `${tierFilter}|${viewFilter}|${debouncedQuery}|${isMobile ? "m" : "d"}`;
+  const [pageState, setPageState] = useState({ key: filterKey, page: 1 });
+  const page = pageState.key === filterKey ? pageState.page : 1;
+  const setPage = useCallback(
+    (nextPage: number) => setPageState({ key: filterKey, page: nextPage }),
+    [filterKey],
+  );
+
+  const editorPage = useOutlet();
+  const showingList = !editorPage;
+  const [dialog, setDialog] = useState<{ memory?: Memory } | null>(null);
+  const defaultTier = tierFilter === "all" ? "short" : tierFilter;
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const requestSeqRef = useRef(0);
+  const nextOffsetRef = useRef(0);
+  const loadedCountRef = useRef(0);
+
+  useEffect(() => {
+    loadedCountRef.current = memories.length;
+  }, [memories.length]);
+
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQuery(trimmed), 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  function openEditor(memory?: Memory) {
+    if (isMobile) {
+      const tierQuery = tierFilter === "all" ? "" : `?tier=${tierFilter}`;
+      const target = memory ? `/memories/${memory.id}/edit` : `/memories/new${tierQuery}`;
+      void navigate(target, { state: { from: "/memories" } });
+    } else {
+      setDialog({ memory });
+    }
+  }
 
   // Promote / Distill Dialog
+  const [submitting, setSubmitting] = useState(false);
   const [promoteOpen, setPromoteOpen] = useState(false);
   const [promoteSourceIds, setPromoteSourceIds] = useState<string[]>([]);
   const [promoteTargetTier, setPromoteTargetTier] = useState<"mid" | "long">("mid");
@@ -142,10 +229,9 @@ export default function MemoriesPage() {
   const [promoteImportance, setPromoteImportance] = useState(4);
   const [promoteTags, setPromoteTags] = useState("");
 
-  const loadMemories = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params: Record<string, string | boolean> = {};
+  const buildFilterParams = useCallback(
+    (offset: number, limit: number) => {
+      const params: Record<string, string | number | boolean> = { limit, offset };
       if (tierFilter !== "all") params.tier = tierFilter;
       if (viewFilter === "expired") {
         params.status = "active";
@@ -153,99 +239,123 @@ export default function MemoriesPage() {
       } else {
         params.status = viewFilter as MemoryStatus;
       }
-      if (searchQuery.trim()) params.q = searchQuery.trim();
-      const res = await api.get<Memory[]>("/memories", { params });
-      setMemories(res.data);
-    } catch (err) {
-      toast.add({ title: getApiError(err, t("memories.loadFailed")), type: "error" });
-    } finally {
-      setLoading(false);
-    }
-  }, [tierFilter, viewFilter, searchQuery, t]);
+      if (debouncedQuery) params.q = debouncedQuery;
+      return params;
+    },
+    [tierFilter, viewFilter, debouncedQuery],
+  );
 
-  const loadNotes = useCallback(async () => {
-    try {
-      const res = await api.get<NoteSummary[]>("/notes", { params: { limit: 100 } });
-      setNotes(res.data);
-    } catch {
-      // ignore optional linked-note dropdown failure
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadMemories();
-  }, [loadMemories]);
-
-  useEffect(() => {
-    void loadNotes();
-  }, [loadNotes]);
-
-  const openCreateDialog = () => {
-    setEditingMemory(null);
-    const defaultTier = tierFilter === "all" ? "short" : tierFilter;
-    setFormTier(defaultTier);
-    setFormSummary("");
-    setFormContent("");
-    setFormImportance(3);
-    setFormTags("");
-    setFormTtlDays(defaultTier === "short" ? "7" : "");
-    setFormLinkedNoteId("");
-    setEditorOpen(true);
-  };
-
-  const openEditDialog = (m: Memory) => {
-    setEditingMemory(m);
-    setFormTier(m.tier);
-    setFormSummary(m.summary || "");
-    setFormContent(m.content);
-    setFormImportance(m.importance);
-    setFormTags(m.tags.join(", "));
-    setFormTtlDays("");
-    setFormLinkedNoteId(m.linked_note_id || "");
-    setEditorOpen(true);
-  };
-
-  const handleSaveMemory = async () => {
-    if (!formContent.trim()) return;
-    setSubmitting(true);
-    try {
-      const parsedTags = formTags
-        .split(/[,，]/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const ttlParsed = formTtlDays.trim() === "" ? undefined : Number(formTtlDays);
-
-      if (editingMemory) {
-        await api.patch(`/memories/${editingMemory.id}`, {
-          tier: formTier,
-          summary: formSummary.trim() || null,
-          content: formContent.trim(),
-          importance: formImportance,
-          tags: parsedTags,
-          linked_note_id: formLinkedNoteId || null,
-          ...(ttlParsed !== undefined && !Number.isNaN(ttlParsed) ? { ttl_days: ttlParsed } : {}),
-        });
-        toast.add({ title: t("memories.updatedToast"), type: "success" });
+  const fetchMemoriesPage = useCallback(
+    async ({
+      offset,
+      limit = PAGE_SIZE,
+      append = false,
+    }: {
+      offset: number;
+      limit?: number;
+      append?: boolean;
+    }) => {
+      const seq = ++requestSeqRef.current;
+      if (append) {
+        setLoadingMore(true);
+        setLoadMoreError(false);
       } else {
-        await api.post("/memories", {
-          tier: formTier,
-          summary: formSummary.trim() || null,
-          content: formContent.trim(),
-          importance: formImportance,
-          tags: parsedTags,
-          linked_note_id: formLinkedNoteId || null,
-          ...(ttlParsed !== undefined && !Number.isNaN(ttlParsed) ? { ttl_days: ttlParsed } : {}),
-        });
-        toast.add({ title: t("memories.createdToast"), type: "success" });
+        setLoading(true);
+        setLoadMoreError(false);
       }
-      setEditorOpen(false);
-      await loadMemories();
-    } catch (err) {
-      toast.add({ title: getApiError(err, t("memories.saveFailed")), type: "error" });
-    } finally {
-      setSubmitting(false);
+      try {
+        const res = await api.get<MemoryPage>("/memories/page", {
+          params: buildFilterParams(offset, limit),
+        });
+        if (seq !== requestSeqRef.current) return;
+        const data = res.data;
+        setTotal(data.total);
+        setHasMore(data.has_more);
+        nextOffsetRef.current = data.offset + data.items.length;
+
+        if (append) {
+          setMemories((prev) => {
+            const seen = new Set(prev.map((item) => item.id));
+            const fresh = data.items.filter((item) => !seen.has(item.id));
+            return [...prev, ...fresh];
+          });
+        } else {
+          setMemories(data.items);
+          if (!isMobile && offset > 0 && data.items.length === 0 && data.total > 0) {
+            setPage(Math.max(1, Math.ceil(data.total / PAGE_SIZE)));
+          }
+        }
+      } catch (err) {
+        if (seq !== requestSeqRef.current) return;
+        if (append) setLoadMoreError(true);
+        toast.add({ title: getApiError(err, t("memories.loadFailed")), type: "error" });
+      } finally {
+        if (seq === requestSeqRef.current) {
+          if (append) setLoadingMore(false);
+          else setLoading(false);
+        }
+      }
+    },
+    [buildFilterParams, isMobile, setPage, t],
+  );
+
+  const reloadCurrentView = useCallback(async () => {
+    if (isMobile) {
+      const targetLimit = Math.min(100, Math.max(PAGE_SIZE, loadedCountRef.current));
+      await fetchMemoriesPage({ offset: 0, limit: targetLimit, append: false });
+    } else {
+      await fetchMemoriesPage({ offset: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE, append: false });
     }
+  }, [fetchMemoriesPage, isMobile, page]);
+
+  useEffect(() => {
+    if (!showingList) return;
+    if (isMobile) {
+      void fetchMemoriesPage({ offset: 0, limit: PAGE_SIZE, append: false });
+    } else {
+      void fetchMemoriesPage({ offset: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE, append: false });
+    }
+  }, [fetchMemoriesPage, isMobile, page, showingList]);
+
+  const loadMore = useCallback(() => {
+    if (!isMobile || !hasMore || loading || loadingMore) return;
+    void fetchMemoriesPage({ offset: nextOffsetRef.current, limit: PAGE_SIZE, append: true });
+  }, [fetchMemoriesPage, hasMore, isMobile, loading, loadingMore]);
+
+  // Mobile infinite scroll sentinel observer
+  useEffect(() => {
+    if (!isMobile || !showingList || !hasMore || loading || loadingMore || loadMoreError) return;
+    const root = scrollContainerRef.current;
+    const sentinel = sentinelRef.current;
+    if (!sentinel) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          loadMore();
+        }
+      },
+      { root, rootMargin: "240px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, isMobile, loadMore, loadMoreError, loading, loadingMore, showingList]);
+
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const paginationPages = useMemo(
+    () => getPaginationPages(page, totalPages),
+    [page, totalPages],
+  );
+
+  const goToPage = (nextPage: number) => {
+    const clamped = Math.min(totalPages, Math.max(1, nextPage));
+    if (clamped === page) return;
+    setSelectedIds([]);
+    setPage(clamped);
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" });
   };
+
+  if (editorPage) return editorPage;
 
   const openPromoteDialog = (ids: string[]) => {
     const selected = memories.filter((m) => ids.includes(m.id));
@@ -290,7 +400,7 @@ export default function MemoriesPage() {
         description: t("memories.promotedToastDesc"),
         type: "success",
       });
-      await loadMemories();
+      await reloadCurrentView();
     } catch (err) {
       toast.add({ title: getApiError(err, t("memories.promoteFailed")), type: "error" });
     } finally {
@@ -302,7 +412,7 @@ export default function MemoriesPage() {
     try {
       await api.post(`/memories/${m.id}/archive`);
       toast.add({ title: t("memories.archivedToast"), type: "success" });
-      await loadMemories();
+      await reloadCurrentView();
     } catch (err) {
       toast.add({ title: getApiError(err, t("memories.archiveFailed")), type: "error" });
     }
@@ -313,7 +423,7 @@ export default function MemoriesPage() {
       await api.delete(`/memories/${m.id}`);
       setSelectedIds((prev) => prev.filter((id) => id !== m.id));
       toast.add({ title: t("memories.deletedToast"), type: "info" });
-      await loadMemories();
+      await reloadCurrentView();
     } catch (err) {
       toast.add({ title: getApiError(err, t("memories.deleteFailed")), type: "error" });
     }
@@ -354,7 +464,7 @@ export default function MemoriesPage() {
               <Button
                 size="icon-sm"
                 className="size-8.5 shrink-0 rounded-[11px]"
-                onClick={openCreateDialog}
+                onClick={() => openEditor()}
               >
                 <Plus className="size-4" />
               </Button>
@@ -397,11 +507,13 @@ export default function MemoriesPage() {
                     />
                   )}
                   <span className="relative z-10 flex items-center gap-2.5">
-                    {item.dot ? (
-                      <span className={`size-2 shrink-0 rounded-full ${item.dot}`} />
-                    ) : (
-                      <Layers className={`size-3.5 ${active ? "text-primary" : ""}`} />
-                    )}
+                    <span className="flex size-4 shrink-0 items-center justify-center">
+                      {item.dot ? (
+                        <span className={`size-2 rounded-full ${item.dot}`} />
+                      ) : (
+                        <Layers className={`size-3.5 ${active ? "text-primary" : ""}`} />
+                      )}
+                    </span>
                     <span>{item.label}</span>
                   </span>
                 </button>
@@ -416,6 +528,7 @@ export default function MemoriesPage() {
             </div>
             {statusOptions.map((st) => {
               const active = viewFilter === st.id;
+              const StatusIcon = st.icon;
               return (
                 <button
                   key={st.id}
@@ -424,7 +537,7 @@ export default function MemoriesPage() {
                     setViewFilter(st.id);
                     setSelectedIds([]);
                   }}
-                  className={`relative flex h-8 w-full items-center rounded-[10px] px-2.5 text-[12.5px] transition-colors ${
+                  className={`relative flex h-8 w-full items-center rounded-[10px] border border-transparent px-2.5 text-[12.5px] transition-colors ${
                     active
                       ? "font-semibold text-accent-foreground"
                       : "text-muted-foreground hover:bg-foreground/[0.045] hover:text-foreground"
@@ -437,7 +550,16 @@ export default function MemoriesPage() {
                       className="pointer-events-none absolute inset-0 rounded-[10px] bg-accent"
                     />
                   )}
-                  <span className="relative z-10">{st.label}</span>
+                  <span className="relative z-10 flex items-center gap-2.5">
+                    <span className="flex size-4 shrink-0 items-center justify-center">
+                      <StatusIcon
+                        className={`size-3.5 transition-opacity ${st.iconClass} ${
+                          active ? "opacity-100" : "opacity-75"
+                        }`}
+                      />
+                    </span>
+                    <span>{st.label}</span>
+                  </span>
                 </button>
               );
             })}
@@ -451,14 +573,14 @@ export default function MemoriesPage() {
           <SidebarExpandLogoButton />
           <h1 className="text-sm font-bold tracking-tight">{activeTitle}</h1>
           <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
-            {t("memories.countBadge", { count: memories.length })}
+            {t("memories.countBadge", { count: total })}
           </span>
         </div>
 
         <Button
           size="sm"
           className="h-8 rounded-[10px] px-3 text-xs"
-          onClick={openCreateDialog}
+          onClick={() => openEditor()}
         >
           <Plus className="size-3.5" />
           {t("memories.newMemory")}
@@ -494,23 +616,27 @@ export default function MemoriesPage() {
             </button>
           ))}
           <div className="mx-0.5 h-3.5 w-px shrink-0 bg-border" />
-          {statusOptions.map((st) => (
-            <button
-              key={st.id}
-              type="button"
-              onClick={() => {
-                setViewFilter(st.id);
-                setSelectedIds([]);
-              }}
-              className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-medium ${
-                viewFilter === st.id
-                  ? "bg-accent text-accent-foreground"
-                  : "text-muted-foreground"
-              }`}
-            >
-              {st.label}
-            </button>
-          ))}
+          {statusOptions.map((st) => {
+            const StatusIcon = st.icon;
+            return (
+              <button
+                key={st.id}
+                type="button"
+                onClick={() => {
+                  setViewFilter(st.id);
+                  setSelectedIds([]);
+                }}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium ${
+                  viewFilter === st.id
+                    ? "bg-accent text-accent-foreground"
+                    : "text-muted-foreground"
+                }`}
+              >
+                <StatusIcon className={`size-3 shrink-0 ${st.iconClass}`} />
+                <span>{st.label}</span>
+              </button>
+            );
+          })}
         </div>
         <div className="relative">
           <Search className="pointer-events-none absolute top-2.5 left-3 size-3.5 text-muted-foreground" />
@@ -524,7 +650,10 @@ export default function MemoriesPage() {
       </div>
 
       {/* Clean Memory Cards Canvas */}
-      <div className="flex-1 overflow-y-auto px-4 py-5 pb-24 sm:px-7 sm:py-6">
+      <div
+        ref={scrollContainerRef}
+        className="flex-1 overflow-y-auto px-4 py-5 pb-24 sm:px-7 sm:py-6 md:pb-8"
+      >
         {loading ? (
           <div className="py-20 text-center text-xs text-muted-foreground">
             {t("memories.loadingList")}
@@ -536,198 +665,352 @@ export default function MemoriesPage() {
             <p className="mt-1.5 text-xs leading-5 text-muted-foreground">
               {tierFilter !== "all" ? tierMeta[tierFilter].desc : t("memories.emptyDesc")}
             </p>
-            <Button size="sm" className="mt-5 rounded-xl px-4" onClick={openCreateDialog}>
+            <Button size="sm" className="mt-5 rounded-xl px-4" onClick={() => openEditor()}>
               <Plus className="size-3.5" />
               {t("memories.createFirst")}
             </Button>
           </div>
         ) : (
-          <div className="mx-auto grid max-w-5xl gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
-            <AnimatePresence mode="popLayout">
-            {memories.map((m, idx) => {
-              const meta = tierMeta[m.tier];
-              const isSelected = selectedIds.includes(m.id);
-              const isHighlighted = highlightId === m.id;
-              return (
-                <motion.article
-                  key={m.id}
-                  layout
-                  initial={{ opacity: 0, y: 22, scale: 0.94 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.92, y: -8 }}
-                  whileHover={{ y: -5, scale: 1.015 }}
-                  transition={{ ...SPRING_GENTLE, delay: Math.min(idx * 0.055, 0.3) }}
-                  className={`glass-card group flex flex-col justify-between rounded-[18px] p-4.5 transition-colors ${
-                    isSelected
-                      ? "border-primary ring-2 ring-primary/25"
-                      : isHighlighted
-                        ? "border-primary ring-2 ring-primary/20"
-                        : "hover:border-primary/45"
-                  }`}
-                >
-                  <div className="space-y-3">
-                    {/* Header row */}
-                    <div className="flex items-start gap-2.5">
-                      {m.status === "active" && m.tier !== "long" && (
-                        <Checkbox
-                          checked={isSelected}
-                          onCheckedChange={() => toggleSelect(m.id)}
-                          className="mt-0.5"
-                        />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="mx-auto max-w-6xl">
+            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+              <AnimatePresence mode="popLayout">
+              {memories.map((m, idx) => {
+                const meta = tierMeta[m.tier];
+                const canPromote = m.status === "active" && m.tier !== "long";
+                const isSelected = selectedIds.includes(m.id);
+                const isHighlighted = highlightId === m.id;
+                const multiSelectActive = selectedIds.length > 0;
+                const visibleTags = m.tags.slice(0, 3);
+                const extraTags = m.tags.slice(3);
+                return (
+                  <motion.article
+                    key={m.id}
+                    layout
+                    initial={{ opacity: 0, y: 14, scale: 0.97 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, scale: 0.95, y: -6 }}
+                    whileHover={{ y: -2 }}
+                    transition={{
+                      ...SPRING_GENTLE,
+                      delay: Math.min((idx % PAGE_SIZE) * 0.025, 0.15),
+                    }}
+                    onClick={() => {
+                      if (multiSelectActive && canPromote) {
+                        toggleSelect(m.id);
+                      } else {
+                        openEditor(m);
+                      }
+                    }}
+                    className={`glass-card group flex cursor-pointer flex-col justify-between rounded-[18px] p-4.5 transition-colors ${
+                      isSelected
+                        ? "border-primary ring-2 ring-primary/25"
+                        : isHighlighted
+                          ? "border-primary ring-2 ring-primary/20"
+                          : "hover:border-primary/40"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      {/* Row 1: Uniform flush-left header (tier + importance + optional AI badge | checkbox + menu) */}
+                      <div className="flex h-6 items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
                           <span
-                            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${meta.badgeClass}`}
+                            className={`inline-flex shrink-0 items-center gap-1.5 text-[11.5px] font-semibold ${meta.textClass}`}
                           >
                             <span className={`size-1.5 rounded-full ${meta.dotClass}`} />
                             {meta.shortLabel}
                           </span>
 
+                          <span className="text-border">·</span>
+
                           <SimpleTooltip
                             content={t("memories.importanceTooltip", { value: m.importance })}
                           >
-                            <span className="inline-flex items-center gap-0.5 px-1">
+                            <span
+                              className="inline-flex shrink-0 items-center gap-0.5 py-1"
+                              onClick={(e) => e.stopPropagation()}
+                            >
                               {[1, 2, 3, 4, 5].map((dot) => (
                                 <span
                                   key={dot}
-                                  className={`size-1.5 rounded-full ${
-                                    dot <= m.importance ? "bg-primary" : "bg-muted"
+                                  className={`size-1 rounded-full ${
+                                    dot <= m.importance
+                                      ? "bg-foreground/55 dark:bg-foreground/70"
+                                      : "bg-foreground/12"
                                   }`}
                                 />
                               ))}
                             </span>
                           </SimpleTooltip>
 
-                          {m.source_type === "mcp" ? (
-                            <span className="ml-auto inline-flex items-center gap-1 rounded-full bg-accent px-2 py-0.5 text-[10.5px] font-medium text-accent-foreground">
-                              <Bot className="size-2.5" />
-                              {m.source_label || t("common.ai")}
-                            </span>
-                          ) : (
-                            <span className="ml-auto inline-flex items-center gap-1 rounded-full bg-muted/80 px-2 py-0.5 text-[10.5px] text-muted-foreground">
-                              <UserIcon className="size-2.5" />
-                              {t("common.human")}
+                          {m.source_type === "mcp" && (
+                            <span className="inline-flex min-w-0 items-center gap-1 rounded-full bg-accent/80 px-2 py-0.5 text-[10.5px] font-medium text-accent-foreground">
+                              <Bot className="size-2.5 shrink-0" />
+                              <span className="truncate">{m.source_label || t("common.ai")}</span>
                             </span>
                           )}
                         </div>
 
-                        {m.summary && (
-                          <h3 className="mt-2.5 text-sm font-semibold leading-snug text-foreground">
-                            {m.summary}
-                          </h3>
+                        <div
+                          className="flex shrink-0 items-center gap-1"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {canPromote && (
+                            <div
+                              className={`flex items-center justify-center transition-opacity ${
+                                isSelected || multiSelectActive
+                                  ? "opacity-100"
+                                  : "opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100"
+                              }`}
+                            >
+                              <Checkbox
+                                checked={isSelected}
+                                aria-label={t("memories.selectCard")}
+                                onCheckedChange={() => toggleSelect(m.id)}
+                              />
+                            </div>
+                          )}
+
+                          <DropdownMenu>
+                            <DropdownMenuTrigger
+                              aria-label={t("memories.cardActions")}
+                              className="flex size-6.5 items-center justify-center rounded-lg text-muted-foreground transition-all outline-none hover:bg-foreground/[0.06] hover:text-foreground md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 group-has-[[data-popup-open]]:opacity-100"
+                            >
+                              <MoreHorizontal className="size-4" />
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" className="w-40">
+                              <DropdownMenuItem onClick={() => openEditor(m)}>
+                                <Pencil className="size-3.5" />
+                                {t("common.edit")}
+                              </DropdownMenuItem>
+                              {canPromote && (
+                                <DropdownMenuItem onClick={() => openPromoteDialog([m.id])}>
+                                  <ArrowUpRight className="size-3.5 text-primary" />
+                                  {t("memories.promoteAction")}
+                                </DropdownMenuItem>
+                              )}
+                              {m.status === "active" && (
+                                <DropdownMenuItem onClick={() => void handleArchive(m)}>
+                                  <Archive className="size-3.5" />
+                                  {t("memories.archiveTooltip")}
+                                </DropdownMenuItem>
+                              )}
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant="destructive"
+                                onClick={() => void handleDelete(m)}
+                              >
+                                <Trash2 className="size-3.5" />
+                                {t("notes.moveToTrash")}
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
+                      </div>
+
+                      {/* Row 2: Main readable body (uniform vertical clamping) */}
+                      <div className="mt-2.5">
+                        {m.summary ? (
+                          <>
+                            <h3 className="line-clamp-2 text-[14.5px] font-semibold leading-snug tracking-[-0.01em] text-foreground">
+                              {m.summary}
+                            </h3>
+                            <p className="mt-1.5 line-clamp-3 text-[13px] leading-relaxed text-muted-foreground">
+                              {m.content}
+                            </p>
+                          </>
+                        ) : (
+                          <p className="line-clamp-4 text-[13.5px] leading-relaxed text-foreground/90">
+                            {m.content}
+                          </p>
                         )}
                       </div>
+
+                      {/* Row 3: Quiet inline tags (max 3 + overflow tooltip) */}
+                      {visibleTags.length > 0 && (
+                        <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                          {visibleTags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="max-w-36 truncate rounded-md bg-foreground/[0.045] px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                            >
+                              #{tag}
+                            </span>
+                          ))}
+                          {extraTags.length > 0 && (
+                            <SimpleTooltip content={extraTags.map((tg) => `#${tg}`).join("  ")}>
+                              <span
+                                onClick={(e) => e.stopPropagation()}
+                                className="rounded-md bg-foreground/[0.045] px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground/80"
+                              >
+                                +{extraTags.length}
+                              </span>
+                            </SimpleTooltip>
+                          )}
+                        </div>
+                      )}
                     </div>
 
-                    {/* Content */}
-                    <p className="whitespace-pre-wrap text-[13px] leading-6 text-muted-foreground">
-                      {m.content}
-                    </p>
-
-                    {/* Tags & Relations */}
-                    {(m.tags.length > 0 ||
-                      m.promoted_from_ids.length > 0 ||
-                      m.linked_note_id ||
-                      m.is_expired) && (
-                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        {m.is_expired && (
-                          <Badge variant="destructive" className="rounded-full px-2 py-0 text-[10px]">
-                            {t("memories.expiredBadge")}
-                          </Badge>
-                        )}
-                        {m.tags.map((tag) => (
+                    {/* Row 4: Calm single-row metadata & relations footer */}
+                    <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-border/50 pt-2.5 text-[11px] text-muted-foreground">
+                      <div className="flex min-w-0 items-center gap-2.5 tabular-nums">
+                        <SimpleTooltip content={dayjs(m.updated_at).format("YYYY-MM-DD HH:mm")}>
+                          <span onClick={(e) => e.stopPropagation()}>
+                            {dayjs(m.updated_at).format("MM-DD")}
+                          </span>
+                        </SimpleTooltip>
+                        {m.expires_at && (
                           <span
-                            key={tag}
-                            className="rounded-md bg-muted/80 px-2 py-0.5 text-[11px] text-muted-foreground"
+                            className={`inline-flex items-center gap-1 ${
+                              m.is_expired ? "font-medium text-destructive" : ""
+                            }`}
                           >
-                            #{tag}
+                            <Clock className="size-3" />
+                            {m.is_expired
+                              ? t("memories.expiredBadge")
+                              : dayjs(m.expires_at).format("MM-DD")}
                           </span>
-                        ))}
+                        )}
+                        {m.access_count > 0 && (
+                          <span className="truncate">
+                            {t("memories.accessHits", { count: m.access_count })}
+                          </span>
+                        )}
+                      </div>
+
+                      <div
+                        className="flex shrink-0 items-center gap-1.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         {m.promoted_from_ids.length > 0 && (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-border bg-card px-2 py-0.5 text-[10px] text-muted-foreground">
-                            <GitBranch className="size-2.5" />
-                            {t("memories.promotedFrom", { count: m.promoted_from_ids.length })}
-                          </span>
+                          <SimpleTooltip
+                            content={t("memories.promotedFrom", {
+                              count: m.promoted_from_ids.length,
+                            })}
+                          >
+                            <span className="inline-flex items-center gap-0.5 text-muted-foreground/80">
+                              <GitBranch className="size-3" />
+                              <span className="tabular-nums">{m.promoted_from_ids.length}</span>
+                            </span>
+                          </SimpleTooltip>
                         )}
                         {m.linked_note_id && (
                           <button
                             type="button"
                             onClick={() => navigate(`/notes?id=${m.linked_note_id}`)}
-                            className="inline-flex items-center gap-1 rounded-full bg-accent px-2 py-0.5 text-[10.5px] font-medium text-accent-foreground hover:bg-primary/20"
+                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-primary/90 transition-colors hover:bg-accent hover:text-primary"
                           >
-                            <FileText className="size-2.5" />
-                            {t("memories.linkedNote")}
+                            <FileText className="size-3" />
+                            <span>{t("memories.linkedNote")}</span>
                           </button>
                         )}
                       </div>
-                    )}
-                  </div>
-
-                  {/* Card Footer */}
-                  <div className="mt-4 flex items-center justify-between border-t border-border/60 pt-3 text-[11px] text-muted-foreground">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span>{dayjs(m.updated_at).format("MM-DD HH:mm")}</span>
-                      {m.expires_at && (
-                        <span className="inline-flex items-center gap-1">
-                          <Clock className="size-3" />
-                          {dayjs(m.expires_at).format("MM-DD")}
-                        </span>
-                      )}
-                      {m.access_count > 0 && (
-                        <span>{t("memories.accessHits", { count: m.access_count })}</span>
-                      )}
                     </div>
+                  </motion.article>
+                );
+              })}
+              </AnimatePresence>
+            </div>
 
-                    <div className="flex items-center gap-0.5">
-                      {m.status === "active" && m.tier !== "long" && (
-                        <button
-                          type="button"
-                          onClick={() => openPromoteDialog([m.id])}
-                          className="inline-flex items-center gap-0.5 rounded-full bg-accent px-2.5 py-1 text-[11px] font-semibold text-accent-foreground transition-colors hover:bg-primary/20"
-                        >
-                          {t("memories.promoteButton")}
-                          <ArrowUpRight className="size-3" />
-                        </button>
-                      )}
-                      <SimpleTooltip content={t("common.edit")}>
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          className="rounded-lg"
-                          onClick={() => openEditDialog(m)}
-                        >
-                          <Pencil className="size-3" />
-                        </Button>
-                      </SimpleTooltip>
-                      {m.status === "active" && (
-                        <SimpleTooltip content={t("memories.archiveTooltip")}>
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            className="rounded-lg"
-                            onClick={() => void handleArchive(m)}
+            {/* Desktop Pagination Bar */}
+            {!isMobile && totalPages > 1 && (
+              <div className="mt-6 flex flex-col items-center justify-between gap-3 border-t border-border/50 pt-4 sm:flex-row">
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {t("memories.paginationRange", {
+                    start: (page - 1) * PAGE_SIZE + 1,
+                    end: Math.min(page * PAGE_SIZE, total),
+                    total,
+                  })}
+                </span>
+                <Pagination className="mx-0 w-auto">
+                  <PaginationContent>
+                    <PaginationItem>
+                      <PaginationPrevious
+                        href={`#page-${Math.max(1, page - 1)}`}
+                        text={t("memories.paginationPrev")}
+                        aria-disabled={page <= 1}
+                        tabIndex={page <= 1 ? -1 : undefined}
+                        className={page <= 1 ? "pointer-events-none opacity-45" : undefined}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          goToPage(page - 1);
+                        }}
+                      />
+                    </PaginationItem>
+                    {paginationPages.map((item, idx) =>
+                      item === "ellipsis" ? (
+                        <PaginationItem key={`ellipsis-${idx}`}>
+                          <PaginationEllipsis />
+                        </PaginationItem>
+                      ) : (
+                        <PaginationItem key={item}>
+                          <PaginationLink
+                            href={`#page-${item}`}
+                            isActive={item === page}
+                            className="tabular-nums"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              goToPage(item);
+                            }}
                           >
-                            <Archive className="size-3" />
-                          </Button>
-                        </SimpleTooltip>
-                      )}
-                      <SimpleTooltip content={t("notes.moveToTrash")}>
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          className="rounded-lg hover:bg-destructive/10 hover:text-destructive"
-                          onClick={() => void handleDelete(m)}
-                        >
-                          <Trash2 className="size-3" />
-                        </Button>
-                      </SimpleTooltip>
-                    </div>
+                            {item}
+                          </PaginationLink>
+                        </PaginationItem>
+                      ),
+                    )}
+                    <PaginationItem>
+                      <PaginationNext
+                        href={`#page-${Math.min(totalPages, page + 1)}`}
+                        text={t("memories.paginationNext")}
+                        aria-disabled={page >= totalPages}
+                        tabIndex={page >= totalPages ? -1 : undefined}
+                        className={page >= totalPages ? "pointer-events-none opacity-45" : undefined}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          goToPage(page + 1);
+                        }}
+                      />
+                    </PaginationItem>
+                  </PaginationContent>
+                </Pagination>
+              </div>
+            )}
+
+            {/* Mobile Infinite Scroll Sentinel & Footer */}
+            {isMobile && (
+              <div ref={sentinelRef} className="mt-5 flex min-h-10 items-center justify-center">
+                {loadingMore ? (
+                  <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                    <Spinner className="size-3.5" />
+                    <span>{t("memories.loadingMore")}</span>
                   </div>
-                </motion.article>
-              );
-            })}
-            </AnimatePresence>
+                ) : loadMoreError ? (
+                  <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                    <span>{t("memories.loadMoreFailed")}</span>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      className="rounded-lg"
+                      onClick={() => loadMore()}
+                    >
+                      {t("memories.retry")}
+                    </Button>
+                  </div>
+                ) : hasMore ? (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="rounded-xl text-xs text-muted-foreground"
+                    onClick={() => loadMore()}
+                  >
+                    {t("memories.loadMoreButton")}
+                  </Button>
+                ) : total > PAGE_SIZE ? (
+                  <span className="text-[11px] text-muted-foreground/75">
+                    {t("memories.allLoaded", { total })}
+                  </span>
+                ) : null}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -769,152 +1052,19 @@ export default function MemoriesPage() {
         )}
       </AnimatePresence>
 
-      {/* Create / Edit Dialog */}
-      <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
+      <Dialog open={!!dialog} onOpenChange={(open) => { if (!open) setDialog(null); }}>
         <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>
-              {editingMemory ? t("memories.editDialogTitle") : t("memories.createDialogTitle")}
-            </DialogTitle>
-            <DialogDescription>{t("memories.editorDialogDesc")}</DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label className="text-xs">{t("memories.tierLabel")}</Label>
-                <div className="grid grid-cols-3 gap-1 rounded-xl bg-secondary p-1">
-                  {(["short", "mid", "long"] as const).map((tier) => (
-                    <button
-                      key={tier}
-                      type="button"
-                      onClick={() => {
-                        setFormTier(tier);
-                        if (!editingMemory) {
-                          setFormTtlDays(tier === "short" ? "7" : "");
-                        }
-                      }}
-                      className={`rounded-lg py-1.5 text-xs font-medium transition-all ${
-                        formTier === tier
-                          ? "bg-card text-foreground shadow-2xs"
-                          : "text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      {tierMeta[tier].shortLabel}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs">{t("memories.importanceLabel")}</Label>
-                <div className="grid grid-cols-5 gap-1 rounded-xl bg-secondary p-1">
-                  {[1, 2, 3, 4, 5].map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      onClick={() => setFormImportance(n)}
-                      className={`rounded-lg py-1.5 text-xs font-semibold transition-all ${
-                        formImportance === n
-                          ? "bg-primary text-primary-foreground shadow-2xs"
-                          : "text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      {n}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs">{t("memories.summaryLabel")}</Label>
-              <Input
-                value={formSummary}
-                onChange={(e) => setFormSummary(e.target.value)}
-                placeholder={t("memories.summaryPlaceholder")}
-                className="h-9.5 rounded-xl bg-secondary"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs">{t("memories.contentLabel")}</Label>
-              <Textarea
-                rows={4}
-                value={formContent}
-                onChange={(e) => setFormContent(e.target.value)}
-                placeholder={t("memories.contentPlaceholder")}
-                className="rounded-xl bg-secondary"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label className="text-xs">{t("memories.tagsLabel")}</Label>
-                <Input
-                  value={formTags}
-                  onChange={(e) => setFormTags(e.target.value)}
-                  placeholder="preference, coding"
-                  className="h-9.5 rounded-xl bg-secondary"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs">{t("memories.ttlLabel")}</Label>
-                <Input
-                  type="number"
-                  min={0}
-                  max={3650}
-                  value={formTtlDays}
-                  onChange={(e) => setFormTtlDays(e.target.value)}
-                  placeholder={
-                    formTier === "short"
-                      ? t("memories.ttlShortPlaceholder")
-                      : t("memories.ttlDefaultPlaceholder")
-                  }
-                  className="h-9.5 rounded-xl bg-secondary"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs">{t("memories.linkedNoteLabel")}</Label>
-              <Select
-                value={formLinkedNoteId || "__none__"}
-                onValueChange={(val) =>
-                  setFormLinkedNoteId(!val || val === "__none__" ? "" : String(val))
-                }
-              >
-                <SelectTrigger className="h-9.5 w-full rounded-xl bg-secondary text-xs">
-                  <SelectValue placeholder={t("memories.linkedNoteNone")}>
-                    {(value) => {
-                      if (!value || value === "__none__") return t("memories.linkedNoteNone");
-                      return (
-                        notes.find((n) => n.id === value)?.title || t("memories.linkedNoteSelected")
-                      );
-                    }}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent align="start" alignItemWithTrigger={false}>
-                  <SelectItem value="__none__">{t("memories.linkedNoteNone")}</SelectItem>
-                  {notes.map((n) => (
-                    <SelectItem key={n.id} value={n.id}>
-                      {n.title}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" className="rounded-xl" onClick={() => setEditorOpen(false)}>
-              {t("common.cancel")}
-            </Button>
-            <Button
-              className="rounded-xl"
-              disabled={submitting || !formContent.trim()}
-              onClick={() => void handleSaveMemory()}
-            >
-              {submitting ? t("common.saving") : t("common.save")}
-            </Button>
-          </DialogFooter>
+          {dialog && (
+            <MemoryEditor
+              memory={dialog.memory}
+              defaultTier={defaultTier}
+              onCancel={() => setDialog(null)}
+              onSaved={() => {
+                setDialog(null);
+                void reloadCurrentView();
+              }}
+            />
+          )}
         </DialogContent>
       </Dialog>
 

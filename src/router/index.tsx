@@ -6,8 +6,18 @@ import { MeowLogo } from "@/components/ui/meow-logo";
 import AuthPage from "@/pages/auth";
 import NotesPage from "@/pages/notes";
 import MemoriesPage from "@/pages/memories";
+import MemoryEditorPage from "@/pages/memory-editor";
+import MePage from "@/pages/me";
 import TrashPage from "@/pages/trash";
 import SettingsPage from "@/pages/settings";
+import ProfilePage from "@/pages/settings/profile";
+import EditProfilePage from "@/pages/settings/edit-profile";
+import AppearancePage from "@/pages/settings/appearance";
+import EmbeddingPage from "@/pages/settings/embedding";
+import McpPage from "@/pages/settings/mcp";
+import AccountPage from "@/pages/settings/account";
+import AuditPage from "@/pages/settings/audit";
+import AdminPage from "@/pages/settings/admin";
 
 function ProtectedLayout() {
   const { t } = useTranslation();
@@ -37,9 +47,31 @@ export const router = createBrowserRouter([
     children: [
       { index: true, element: <Navigate to="/notes" replace /> },
       { path: "notes", element: <NotesPage /> },
-      { path: "memories", element: <MemoriesPage /> },
+      {
+        path: "memories",
+        element: <MemoriesPage />,
+        children: [
+          { path: "new", element: <MemoryEditorPage /> },
+          { path: ":memoryId/edit", element: <MemoryEditorPage /> },
+        ],
+      },
+      { path: "me", element: <MePage /> },
       { path: "trash", element: <TrashPage /> },
-      { path: "settings", element: <SettingsPage /> },
+      {
+        path: "settings",
+        element: <SettingsPage />,
+        children: [
+          { path: "profile", element: <ProfilePage /> },
+          { path: "profile/edit", element: <EditProfilePage /> },
+          { path: "appearance", element: <AppearancePage /> },
+          { path: "embedding", element: <EmbeddingPage /> },
+          { path: "mcp", element: <McpPage /> },
+          { path: "account", element: <AccountPage /> },
+          { path: "audit", element: <AuditPage /> },
+          { path: "admin", element: <AdminPage /> },
+          { path: "*", element: <Navigate to="/settings" replace /> },
+        ],
+      },
     ],
   },
   {

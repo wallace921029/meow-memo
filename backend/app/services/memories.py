@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from fastapi import HTTPException, status
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -12,6 +12,7 @@ from app.models.models import Memory, Note
 from app.schemas.memories import (
     MemoryCreate,
     MemoryOut,
+    MemoryPageOut,
     MemoryPromoteRequest,
     MemoryPromoteResponse,
     MemoryUpdate,
@@ -54,6 +55,8 @@ def to_memory_out(memory: Memory, now: datetime | None = None) -> MemoryOut:
 def _compute_expires_at(
     tier: str, ttl_days: int | None, explicit_expires_at: datetime | None
 ) -> datetime | None:
+    if tier == "long":
+        return None
     if explicit_expires_at is not None:
         return ensure_utc(explicit_expires_at)
     if ttl_days is not None:
@@ -78,6 +81,92 @@ async def _validate_linked_note(db: AsyncSession, tenant_id: str, note_id: str |
         raise HTTPException(status_code=404, detail="关联笔记不存在")
 
 
+def _now_for_db(db: AsyncSession, now: datetime) -> datetime:
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite":
+        return now.replace(tzinfo=None)
+    return now
+
+
+async def list_memories_page(
+    db: AsyncSession,
+    tenant_id: str,
+    tier: str | None = None,
+    status_filter: str | None = "active",
+    tag: str | None = None,
+    min_importance: int | None = None,
+    include_expired: bool = False,
+    expired_only: bool = False,
+    q: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> MemoryPageOut:
+    now = utcnow()
+    now_db = _now_for_db(db, now)
+
+    conditions = [Memory.tenant_id == tenant_id, Memory.deleted_at.is_(None)]
+    if tier in ("short", "mid", "long"):
+        conditions.append(Memory.tier == tier)
+    if status_filter in ("active", "promoted", "archived"):
+        conditions.append(Memory.status == status_filter)
+    if min_importance is not None:
+        conditions.append(Memory.importance >= min_importance)
+
+    if expired_only:
+        conditions.append(Memory.expires_at.is_not(None))
+        conditions.append(Memory.expires_at <= now_db)
+    elif not include_expired:
+        conditions.append(or_(Memory.expires_at.is_(None), Memory.expires_at > now_db))
+
+    order_by = (desc(Memory.importance), desc(Memory.updated_at), Memory.id)
+
+    has_text_filter = bool((tag and tag.strip()) or (q and q.strip()))
+    if not has_text_filter:
+        total_res = await db.execute(select(func.count()).select_from(Memory).where(*conditions))
+        total = int(total_res.scalar_one() or 0)
+
+        rows_res = await db.execute(
+            select(Memory).where(*conditions).order_by(*order_by).limit(limit).offset(offset)
+        )
+        sliced = list(rows_res.scalars().all())
+        items = [to_memory_out(m, now) for m in sliced]
+        return MemoryPageOut(
+            items=items,
+            total=total,
+            limit=limit,
+            offset=offset,
+            has_more=(offset + len(items)) < total,
+        )
+
+    res = await db.execute(select(Memory).where(*conditions).order_by(*order_by))
+    all_rows = list(res.scalars().all())
+
+    filtered: list[Memory] = []
+    tl = tag.strip().lower() if tag and tag.strip() else None
+    ql = q.strip().lower() if q and q.strip() else None
+    for m in all_rows:
+        if tl and not any(t.lower() == tl for t in (m.tags or [])):
+            continue
+        if ql and (
+            ql not in m.content.lower()
+            and ql not in (m.summary or "").lower()
+            and not any(ql in t.lower() for t in (m.tags or []))
+        ):
+            continue
+        filtered.append(m)
+
+    total = len(filtered)
+    sliced = filtered[offset : offset + limit]
+    items = [to_memory_out(m, now) for m in sliced]
+    return MemoryPageOut(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+        has_more=(offset + len(items)) < total,
+    )
+
+
 async def list_memories(
     db: AsyncSession,
     tenant_id: str,
@@ -91,44 +180,20 @@ async def list_memories(
     limit: int = 100,
     offset: int = 0,
 ) -> list[MemoryOut]:
-    stmt = select(Memory).where(Memory.tenant_id == tenant_id, Memory.deleted_at.is_(None))
-    if tier in ("short", "mid", "long"):
-        stmt = stmt.where(Memory.tier == tier)
-    if status_filter in ("active", "promoted", "archived"):
-        stmt = stmt.where(Memory.status == status_filter)
-    if min_importance is not None:
-        stmt = stmt.where(Memory.importance >= min_importance)
-
-    stmt = stmt.order_by(desc(Memory.importance), desc(Memory.updated_at))
-    res = await db.execute(stmt)
-    items = list(res.scalars().all())
-    now = utcnow()
-
-    filtered: list[Memory] = []
-    for m in items:
-        expired = is_memory_expired(m, now)
-        if expired_only:
-            if not expired:
-                continue
-        elif not include_expired and expired:
-            continue
-
-        if tag:
-            tl = tag.strip().lower()
-            if not any(t.lower() == tl for t in (m.tags or [])):
-                continue
-        if q:
-            ql = q.strip().lower()
-            if (
-                ql not in m.content.lower()
-                and ql not in (m.summary or "").lower()
-                and not any(ql in t.lower() for t in (m.tags or []))
-            ):
-                continue
-        filtered.append(m)
-
-    sliced = filtered[offset : offset + limit]
-    return [to_memory_out(m, now) for m in sliced]
+    page = await list_memories_page(
+        db,
+        tenant_id=tenant_id,
+        tier=tier,
+        status_filter=status_filter,
+        tag=tag,
+        min_importance=min_importance,
+        include_expired=include_expired,
+        expired_only=expired_only,
+        q=q,
+        limit=limit,
+        offset=offset,
+    )
+    return page.items
 
 
 async def get_memory(db: AsyncSession, tenant_id: str, memory_id: str) -> MemoryOut:
@@ -195,10 +260,9 @@ async def update_memory(
     if "linked_note_id" in fields_set:
         await _validate_linked_note(db, actor.tenant_id, data.linked_note_id)
         mem.linked_note_id = data.linked_note_id
-    if "tier" in fields_set and data.tier is not None:
+    tier_changed = data.tier is not None and data.tier != mem.tier
+    if data.tier is not None:
         mem.tier = data.tier
-        if data.tier in ("mid", "long") and "expires_at" not in fields_set and "ttl_days" not in fields_set:
-            mem.expires_at = None
     if "summary" in fields_set:
         mem.summary = data.summary.strip() if data.summary else None
     if "content" in fields_set and data.content is not None:
@@ -209,10 +273,12 @@ async def update_memory(
         mem.tags = normalize_tags(data.tags)
     if "status" in fields_set and data.status is not None:
         mem.status = data.status
-    if "expires_at" in fields_set:
+    if mem.tier == "long":
+        mem.expires_at = None
+    elif "expires_at" in fields_set:
         mem.expires_at = ensure_utc(data.expires_at)
-    elif "ttl_days" in fields_set and data.ttl_days is not None:
-        mem.expires_at = None if data.ttl_days == 0 else utcnow() + timedelta(days=data.ttl_days)
+    elif tier_changed or data.ttl_days is not None:
+        mem.expires_at = _compute_expires_at(mem.tier, data.ttl_days, None)
 
     if actor.actor_type == "mcp":
         mem.source_type = "mcp"

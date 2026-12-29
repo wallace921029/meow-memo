@@ -19,7 +19,7 @@ class MemoryCreate(BaseModel):
         default=None,
         ge=0,
         le=3650,
-        description="Days until expiration. Defaults to 7 for short tier, None for mid/long. Set 0 for never expire.",
+        description="Short defaults to 7 days, mid to no expiry. 0 disables expiry. Long never expires.",
     )
     expires_at: datetime | None = None
     linked_note_id: str | None = None
@@ -74,3 +74,11 @@ class MemoryOut(BaseModel):
 class MemoryPromoteResponse(BaseModel):
     promoted_memory: MemoryOut
     source_memories: list[MemoryOut]
+
+
+class MemoryPageOut(BaseModel):
+    items: list[MemoryOut]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool

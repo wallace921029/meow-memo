@@ -63,6 +63,13 @@ async def test_notes_groups_import_export_and_trash(client):
     assert md_note["note_type"] == "md"
     assert txt_note["note_type"] == "txt"
 
+    directory = (await client.get("/api/v1/notes/tree", headers=headers)).json()
+    assert directory["groups"][0]["children"][0]["id"] == child["id"]
+    assert directory["notes"] == [
+        {"id": md_note["id"], "group_id": child["id"], "title": md_note["title"]},
+        {"id": txt_note["id"], "group_id": None, "title": txt_note["title"]},
+    ]
+
     # Untitled note automatically derives title from first non-empty line
     auto_titled = (
         await client.post(
@@ -136,6 +143,8 @@ async def test_notes_groups_import_export_and_trash(client):
     # Soft delete -> trash -> restore -> delete -> empty trash
     del_resp = await client.delete(f"/api/v1/notes/{txt_note['id']}", headers=headers)
     assert del_resp.status_code == 204
+    directory = (await client.get("/api/v1/notes/tree", headers=headers)).json()
+    assert all(note["id"] != txt_note["id"] for note in directory["notes"])
     trash = (await client.get("/api/v1/trash", headers=headers)).json()
     assert any(item["id"] == txt_note["id"] and item["resource_type"] == "note" for item in trash)
 

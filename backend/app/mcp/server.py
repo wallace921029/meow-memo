@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Any, Literal
 
+from fastapi import HTTPException
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core import database
 from app.schemas.memories import MemoryCreate, MemoryPromoteRequest, MemoryUpdate
-from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteUpdate
+from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteGroupUpdate, NoteUpdate
 from app.schemas.search import SearchRequest
 from app.services import mcp_keys as mcp_keys_service
 from app.services import memories as memories_service
@@ -21,6 +26,31 @@ from app.services import search as search_service
 from app.services.audit import ActorContext
 
 current_mcp_actor: ContextVar[ActorContext | None] = ContextVar("current_mcp_actor", default=None)
+
+READ_ONLY_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+CREATE_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=False,
+)
+UPDATE_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+DELETE_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=True,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
 
 
 def _require_actor(*required_scopes: str) -> ActorContext:
@@ -33,32 +63,44 @@ def _require_actor(*required_scopes: str) -> ActorContext:
     return actor
 
 
+@asynccontextmanager
+async def _mcp_session() -> AsyncIterator[AsyncSession]:
+    async with database.AsyncSessionLocal() as db:
+        try:
+            yield db
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, str) else json.dumps(exc.detail, ensure_ascii=False)
+            raise ToolError(detail) from exc
+
+
 mcp_server = MCPServer(
     name="Meow Memo",
     instructions=(
-        "Meow Memo 是一个多租户笔记与分层记忆（短期/中期/长期）系统。"
+        "Meow Memo 是一个多租户 Markdown 笔记与分层记忆（短期/中期/长期）系统。"
         "对话开始时可优先调用 get_memory_context 获取用户的长期偏好与近期记忆；"
+        "需要按 ID 查看完整记忆详情时调用 get_memory；列表工具（list_notes / list_memories）均返回含 total 与 has_more 的分页结构并支持 limit/offset 翻页；"
         "遇到重要结论或阶段总结可使用 add_memory 或 promote_memory 进行沉淀；"
-        "长文档与结构化资料请使用笔记相关工具（create_note / update_note / search_notes）。"
+        "长文档与结构化资料请使用笔记与分组工具（create_note / update_note / search_notes / update_note_group）；"
+        "在 update_note / update_note_group / update_memory 中传入空字符串 \"\" 可清空分组（移回根目录）或解除关联笔记。"
     ),
 )
 
 
 # ---------------------------------------------------------------------------
-# Notes Tools
+# Notes & Groups Tools
 # ---------------------------------------------------------------------------
 
 
-@mcp_server.tool()
-async def list_note_groups() -> list[dict[str, Any]]:
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def list_note_groups() -> dict[str, Any]:
     """获取当前账户的多级笔记分组树结构。"""
     actor = _require_actor("notes:read")
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         groups = await notes_service.list_group_tree(db, actor.tenant_id)
-        return [g.model_dump(mode="json") for g in groups]
+        return {"groups": [g.model_dump(mode="json") for g in groups]}
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=CREATE_ANNOTATIONS)
 async def create_note_group(
     name: str,
     parent_id: str | None = None,
@@ -66,65 +108,110 @@ async def create_note_group(
 ) -> dict[str, Any]:
     """创建笔记分组（支持通过 parent_id 创建子分组）。"""
     actor = _require_actor("notes:write")
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         group = await notes_service.create_group(
-            db, actor, NoteGroupCreate(name=name, parent_id=parent_id, sort_order=sort_order)
+            db,
+            actor,
+            NoteGroupCreate(
+                name=name,
+                parent_id=parent_id or None,
+                sort_order=sort_order,
+            ),
         )
         return group.model_dump(mode="json")
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=UPDATE_ANNOTATIONS)
+async def update_note_group(
+    group_id: str,
+    name: str | None = None,
+    parent_id: str | None = None,
+    sort_order: int | None = None,
+) -> dict[str, Any]:
+    """更新笔记分组的名称、父分组或排序；传入 parent_id=\"\" 可将分组移回根目录。"""
+    actor = _require_actor("notes:write")
+    fields: dict[str, Any] = {}
+    if name is not None:
+        fields["name"] = name
+    if parent_id is not None:
+        fields["parent_id"] = parent_id.strip() or None
+    if sort_order is not None:
+        fields["sort_order"] = sort_order
+
+    async with _mcp_session() as db:
+        group = await notes_service.update_group(db, actor, group_id, NoteGroupUpdate(**fields))
+        return group.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=DELETE_ANNOTATIONS)
+async def delete_note_group(
+    group_id: str,
+    delete_notes: bool = False,
+) -> dict[str, Any]:
+    """软删除指定笔记分组及其子分组（移入回收站）；delete_notes=False 时组内笔记会安全移回根目录。"""
+    actor = _require_actor("notes:write")
+    async with _mcp_session() as db:
+        await notes_service.delete_group(db, actor, group_id, delete_notes=delete_notes)
+        return {
+            "status": "soft_deleted",
+            "group_id": group_id,
+            "delete_notes": delete_notes,
+        }
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def list_notes(
     group_id: str | None = None,
-    note_type: Literal["md", "txt"] | None = None,
+    ungrouped_only: bool = False,
     tag: str | None = None,
     q: str | None = None,
     limit: int = 50,
-) -> list[dict[str, Any]]:
-    """列出笔记摘要（不含完整正文以节省上下文 Token）。"""
+    offset: int = 0,
+) -> dict[str, Any]:
+    """分页列出 Markdown 笔记摘要（不含完整正文以节省上下文 Token），返回 items / total / limit / offset / has_more。"""
     actor = _require_actor("notes:read")
-    async with database.AsyncSessionLocal() as db:
-        items = await notes_service.list_notes(
+    async with _mcp_session() as db:
+        page = await notes_service.list_notes_page(
             db,
             tenant_id=actor.tenant_id,
             group_id=group_id,
-            note_type=note_type,
+            ungrouped_only=ungrouped_only,
             tag=tag,
             q=q,
             limit=max(1, min(limit, 200)),
+            offset=max(0, offset),
         )
-        return [n.model_dump(mode="json") for n in items]
+        return page.model_dump(mode="json")
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_note(note_id: str) -> dict[str, Any]:
-    """获取指定笔记的完整内容与元数据。"""
+    """获取指定笔记的完整 Markdown 内容与元数据。"""
     actor = _require_actor("notes:read")
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         note = await notes_service.get_note(db, actor.tenant_id, note_id)
         return note.model_dump(mode="json")
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=CREATE_ANNOTATIONS)
 async def create_note(
     content: str = "",
     title: str = "",
-    note_type: Literal["md", "txt"] = "md",
     group_id: str | None = None,
     tags: list[str] | None = None,
     is_pinned: bool = False,
 ) -> dict[str, Any]:
-    """创建一篇新的笔记（若未提供 title，自动提取正文第一行作为标题）。"""
+    """创建一篇新的 Markdown 笔记（若未提供 title，自动提取 YAML frontmatter 或正文第一行作为标题）。"""
     actor = _require_actor("notes:write")
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         note = await notes_service.create_note(
             db,
             actor,
             NoteCreate(
                 title=title,
                 content=content,
-                note_type=note_type,
-                group_id=group_id,
+                note_type="md",
+                group_id=group_id.strip() or None if group_id is not None else None,
                 tags=tags or [],
                 is_pinned=is_pinned,
             ),
@@ -132,34 +219,31 @@ async def create_note(
         return note.model_dump(mode="json")
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=UPDATE_ANNOTATIONS)
 async def update_note(
     note_id: str,
     title: str | None = None,
     content: str | None = None,
     append_content: str | None = None,
-    note_type: Literal["md", "txt"] | None = None,
     group_id: str | None = None,
     tags: list[str] | None = None,
     is_pinned: bool | None = None,
 ) -> dict[str, Any]:
-    """更新笔记标题、正文（可覆盖 content 或追加 append_content）、分组或标签。"""
+    """更新笔记标题、正文（可覆盖 content 或追加 append_content）、分组或标签；传入 group_id=\"\" 可将笔记移回根目录。"""
     actor = _require_actor("notes:write")
     fields: dict[str, Any] = {}
     if title is not None:
         fields["title"] = title
     if content is not None:
         fields["content"] = content
-    if note_type is not None:
-        fields["note_type"] = note_type
     if group_id is not None:
-        fields["group_id"] = group_id
+        fields["group_id"] = group_id.strip() or None
     if tags is not None:
         fields["tags"] = tags
     if is_pinned is not None:
         fields["is_pinned"] = is_pinned
 
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         note = await notes_service.update_note(
             db,
             actor,
@@ -170,16 +254,16 @@ async def update_note(
         return note.model_dump(mode="json")
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=DELETE_ANNOTATIONS)
 async def delete_note(note_id: str) -> dict[str, str]:
     """软删除指定笔记（移入回收站，可由用户在界面恢复）。"""
     actor = _require_actor("notes:write")
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         await notes_service.soft_delete_note(db, actor, note_id)
         return {"status": "soft_deleted", "note_id": note_id}
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def search_notes(
     query: str,
     group_id: str | None = None,
@@ -188,7 +272,7 @@ async def search_notes(
 ) -> dict[str, Any]:
     """搜索笔记（若账户已配置 Embedding 模型则自动走混合语义检索，否则降级纯文本检索）。"""
     actor = _require_actor("notes:read")
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         res = await search_service.unified_search(
             db,
             actor.tenant_id,
@@ -208,30 +292,45 @@ async def search_notes(
 # ---------------------------------------------------------------------------
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def list_memories(
     tier: Literal["short", "mid", "long"] | None = None,
     status: Literal["active", "promoted", "archived"] = "active",
     tag: str | None = None,
+    q: str | None = None,
     include_expired: bool = False,
+    expired_only: bool = False,
     limit: int = 50,
-) -> list[dict[str, Any]]:
-    """按层级（short/mid/long）、状态与标签列出记忆条目。"""
+    offset: int = 0,
+) -> dict[str, Any]:
+    """分页列出记忆条目（支持层级、状态、标签与关键词过滤），返回 items / total / limit / offset / has_more。"""
     actor = _require_actor("memories:read")
-    async with database.AsyncSessionLocal() as db:
-        items = await memories_service.list_memories(
+    async with _mcp_session() as db:
+        page = await memories_service.list_memories_page(
             db,
             tenant_id=actor.tenant_id,
             tier=tier,
             status_filter=status,
             tag=tag,
+            q=q,
             include_expired=include_expired,
+            expired_only=expired_only,
             limit=max(1, min(limit, 200)),
+            offset=max(0, offset),
         )
-        return [m.model_dump(mode="json") for m in items]
+        return page.model_dump(mode="json")
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_memory(memory_id: str) -> dict[str, Any]:
+    """按 ID 获取单条记忆的完整内容、层级、过期时间、关联笔记与提炼溯源信息。"""
+    actor = _require_actor("memories:read")
+    async with _mcp_session() as db:
+        mem = await memories_service.get_memory(db, actor.tenant_id, memory_id)
+        return mem.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=CREATE_ANNOTATIONS)
 async def add_memory(
     content: str,
     tier: Literal["short", "mid", "long"] = "short",
@@ -241,9 +340,9 @@ async def add_memory(
     ttl_days: int | None = None,
     linked_note_id: str | None = None,
 ) -> dict[str, Any]:
-    """写入一条新的原子化记忆（short 默认 7 天过期，mid/long 默认不过期）。"""
+    """写入一条新的原子化记忆（short 默认 7 天过期，mid 默认不过期，long 永不过期）。"""
     actor = _require_actor("memories:write")
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         mem = await memories_service.create_memory(
             db,
             actor,
@@ -254,13 +353,13 @@ async def add_memory(
                 importance=max(1, min(importance, 5)),
                 tags=tags or [],
                 ttl_days=ttl_days,
-                linked_note_id=linked_note_id,
+                linked_note_id=linked_note_id.strip() or None if linked_note_id is not None else None,
             ),
         )
         return mem.model_dump(mode="json")
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=UPDATE_ANNOTATIONS)
 async def update_memory(
     memory_id: str,
     content: str | None = None,
@@ -270,8 +369,9 @@ async def update_memory(
     tags: list[str] | None = None,
     status: Literal["active", "promoted", "archived"] | None = None,
     ttl_days: int | None = None,
+    linked_note_id: str | None = None,
 ) -> dict[str, Any]:
-    """更新一条记忆的正文、层级、重要度、标签、状态或过期天数。"""
+    """更新一条记忆的正文、摘要、层级、重要度、标签、状态、过期天数或关联笔记；传入 linked_note_id=\"\" 可解除关联。"""
     actor = _require_actor("memories:write")
     fields: dict[str, Any] = {}
     if content is not None:
@@ -288,13 +388,15 @@ async def update_memory(
         fields["status"] = status
     if ttl_days is not None:
         fields["ttl_days"] = ttl_days
+    if linked_note_id is not None:
+        fields["linked_note_id"] = linked_note_id.strip() or None
 
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         mem = await memories_service.update_memory(db, actor, memory_id, MemoryUpdate(**fields))
         return mem.model_dump(mode="json")
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=CREATE_ANNOTATIONS)
 async def promote_memory(
     source_memory_ids: list[str],
     target_tier: Literal["mid", "long"],
@@ -302,10 +404,12 @@ async def promote_memory(
     summary: str | None = None,
     importance: int | None = None,
     tags: list[str] | None = None,
+    ttl_days: int | None = None,
+    linked_note_id: str | None = None,
 ) -> dict[str, Any]:
-    """将一条或多条低层级记忆提炼/合并升级为中期（mid）或长期（long）记忆，并保留溯源链路。"""
+    """将一条或多条低层级记忆提炼/合并升级为中期（mid）或长期（long）记忆，并保留溯源链路与可选关联笔记。"""
     actor = _require_actor("memories:write")
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         result = await memories_service.promote_memories(
             db,
             actor,
@@ -314,23 +418,25 @@ async def promote_memory(
                 target_tier=target_tier,
                 content=content,
                 summary=summary,
-                importance=importance,
+                importance=max(1, min(importance, 5)) if importance is not None else None,
                 tags=tags,
+                ttl_days=ttl_days,
+                linked_note_id=linked_note_id.strip() or None if linked_note_id is not None else None,
             ),
         )
         return result.model_dump(mode="json")
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=DELETE_ANNOTATIONS)
 async def delete_memory(memory_id: str) -> dict[str, str]:
     """软删除指定记忆（移入回收站，可由用户恢复）。"""
     actor = _require_actor("memories:write")
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         await memories_service.soft_delete_memory(db, actor, memory_id)
         return {"status": "soft_deleted", "memory_id": memory_id}
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def search_memories(
     query: str,
     tier: Literal["short", "mid", "long"] | None = None,
@@ -339,7 +445,7 @@ async def search_memories(
 ) -> dict[str, Any]:
     """检索相关记忆（自动走混合语义或纯文本检索，并记录命中次数）。"""
     actor = _require_actor("memories:read")
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         res = await search_service.unified_search(
             db,
             actor.tenant_id,
@@ -357,29 +463,46 @@ async def search_memories(
         return res.model_dump(mode="json")
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_memory_context(
     query: str | None = None,
     limit_long: int = 15,
     limit_mid: int = 10,
     limit_short: int = 10,
 ) -> dict[str, Any]:
-    """AI Agent 对话开场专用：一次性拉取用户的长期核心记忆、活跃中期记忆、近期短期记忆，及可选的 query 相关召回。"""
+    """AI Agent 对话开场专用：一次性拉取长期核心记忆、活跃中期记忆、近期短期记忆及去重后的 query 相关召回。"""
     actor = _require_actor("memories:read")
-    async with database.AsyncSessionLocal() as db:
-        long_items = await memories_service.list_memories(
-            db, actor.tenant_id, tier="long", status_filter="active", limit=limit_long
+    clamped_long = max(0, min(limit_long, 50))
+    clamped_mid = max(0, min(limit_mid, 50))
+    clamped_short = max(0, min(limit_short, 50))
+
+    async with _mcp_session() as db:
+        long_items = (
+            await memories_service.list_memories(
+                db, actor.tenant_id, tier="long", status_filter="active", limit=clamped_long
+            )
+            if clamped_long > 0
+            else []
         )
-        mid_items = await memories_service.list_memories(
-            db, actor.tenant_id, tier="mid", status_filter="active", limit=limit_mid
+        mid_items = (
+            await memories_service.list_memories(
+                db, actor.tenant_id, tier="mid", status_filter="active", limit=clamped_mid
+            )
+            if clamped_mid > 0
+            else []
         )
-        short_items = await memories_service.list_memories(
-            db, actor.tenant_id, tier="short", status_filter="active", limit=limit_short
+        short_items = (
+            await memories_service.list_memories(
+                db, actor.tenant_id, tier="short", status_filter="active", limit=clamped_short
+            )
+            if clamped_short > 0
+            else []
         )
 
+        returned_ids = {m.id for m in long_items + mid_items + short_items}
         recalled_hits: list[dict[str, Any]] = []
         search_mode = None
-        accessed_ids = [m.id for m in long_items + mid_items + short_items]
+        accessed_ids = list(returned_ids)
 
         if query and query.strip():
             search_res = await search_service.unified_search(
@@ -388,9 +511,9 @@ async def get_memory_context(
                 SearchRequest(query=query.strip(), scope="memories", limit=10),
             )
             search_mode = search_res.search_mode
-            recalled_hits = [h.model_dump(mode="json") for h in search_res.hits]
             for h in search_res.hits:
-                if h.id not in accessed_ids:
+                if h.id not in returned_ids:
+                    recalled_hits.append(h.model_dump(mode="json"))
                     accessed_ids.append(h.id)
 
         if accessed_ids:
@@ -405,7 +528,7 @@ async def get_memory_context(
         }
 
 
-@mcp_server.tool()
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def unified_search(
     query: str,
     scope: Literal["all", "notes", "memories"] = "all",
@@ -420,7 +543,7 @@ async def unified_search(
         required.append("memories:read")
     actor = _require_actor(*required)
 
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         res = await search_service.unified_search(
             db,
             actor.tenant_id,
@@ -436,26 +559,18 @@ async def unified_search(
 
 @mcp_server.resource("meow://notes/tree")
 async def resource_notes_tree() -> str:
-    """当前账户的笔记分组树与未分组笔记概览。"""
+    """当前账户的完整轻量笔记目录树（分组树与全部笔记的 id / group_id / title）。"""
     actor = _require_actor("notes:read")
-    async with database.AsyncSessionLocal() as db:
-        groups = await notes_service.list_group_tree(db, actor.tenant_id)
-        notes = await notes_service.list_notes(db, actor.tenant_id, limit=200)
-        return json.dumps(
-            {
-                "groups": [g.model_dump(mode="json") for g in groups],
-                "notes": [n.model_dump(mode="json") for n in notes],
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
+    async with _mcp_session() as db:
+        tree = await notes_service.get_note_tree(db, actor.tenant_id)
+        return json.dumps(tree.model_dump(mode="json"), ensure_ascii=False, indent=2)
 
 
 @mcp_server.resource("meow://memories/long")
 async def resource_long_memories() -> str:
     """当前账户所有活跃的长期记忆列表。"""
     actor = _require_actor("memories:read")
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         items = await memories_service.list_memories(
             db, actor.tenant_id, tier="long", status_filter="active", limit=200
         )
@@ -466,7 +581,7 @@ async def resource_long_memories() -> str:
 async def resource_active_memories() -> str:
     """当前账户所有活跃记忆概览（长期 + 中期 + 未过期短期）。"""
     actor = _require_actor("memories:read")
-    async with database.AsyncSessionLocal() as db:
+    async with _mcp_session() as db:
         items = await memories_service.list_memories(
             db, actor.tenant_id, status_filter="active", include_expired=False, limit=200
         )
@@ -516,7 +631,7 @@ class McpBearerAuthASGI:
 
         if actor is None:
             response = JSONResponse(
-                {"detail": "Invalid, expired, or revoked MCP API key"},
+                {"detail": "Invalid, expired, or deleted MCP API key"},
                 status_code=401,
             )
             await response(scope, receive, send)

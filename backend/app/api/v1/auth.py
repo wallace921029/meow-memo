@@ -5,6 +5,8 @@ import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
@@ -21,6 +23,7 @@ from app.schemas.auth import (
     AuthTokenResponse,
     LoginRequest,
     PasswordChangeRequest,
+    ProfileUpdateRequest,
     RefreshRequest,
     RegisterRequest,
     RegistrationStatusOut,
@@ -81,14 +84,25 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
             )
 
     username = await _derive_unique_username(db, email)
-    user = User(
-        username=username,
-        email=email,
-        password_hash=hash_password(payload.password),
-        is_superadmin=is_first_user,
+    # Let the unique index arbitrate concurrent signups. Each retry generates a new public_id.
+    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+    statement = (
+        insert(User)
+        .values(
+            username=username,
+            email=email,
+            password_hash=hash_password(payload.password),
+            is_superadmin=is_first_user,
+        )
+        .on_conflict_do_nothing(index_elements=[User.public_id])
+        .returning(User)
     )
-    db.add(user)
-    await db.flush()
+    for _ in range(10):
+        user = await db.scalar(statement)
+        if user is not None:
+            break
+    else:
+        raise HTTPException(status_code=503, detail="暂时无法分配用户 ID，请稍后重试")
 
     if is_first_user:
         # Initialize platform invite code owned by the first superadmin
@@ -148,6 +162,18 @@ async def refresh_token(
 
 @router.get("/me", response_model=UserOut)
 async def me(user: User = Depends(get_current_user)) -> UserOut:
+    return UserOut.model_validate(user)
+
+
+@router.put("/me", response_model=UserOut)
+async def update_profile(
+    payload: ProfileUpdateRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> UserOut:
+    user.nickname = payload.nickname
+    user.avatar = payload.avatar
+    await db.commit()
     return UserOut.model_validate(user)
 
 

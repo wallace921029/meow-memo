@@ -17,7 +17,10 @@ from app.schemas.notes import (
     NoteGroupOut,
     NoteGroupUpdate,
     NoteOut,
+    NotePageOut,
     NoteSummaryOut,
+    NoteTreeItem,
+    NoteTreeOut,
     NoteUpdate,
 )
 from app.services.audit import ActorContext, record_audit
@@ -166,6 +169,19 @@ async def list_group_tree(db: AsyncSession, tenant_id: str) -> list[NoteGroupOut
     return roots
 
 
+async def get_note_tree(db: AsyncSession, tenant_id: str) -> NoteTreeOut:
+    groups = await list_group_tree(db, tenant_id)
+    rows = await db.execute(
+        select(Note.id, Note.group_id, Note.title)
+        .where(Note.tenant_id == tenant_id, Note.deleted_at.is_(None))
+        .order_by(desc(Note.is_pinned), desc(Note.updated_at), Note.id)
+    )
+    return NoteTreeOut(
+        groups=groups,
+        notes=[NoteTreeItem.model_validate(row) for row in rows.mappings()],
+    )
+
+
 async def create_group(
     db: AsyncSession, actor: ActorContext, data: NoteGroupCreate
 ) -> NoteGroupOut:
@@ -292,6 +308,71 @@ async def delete_group(
     await db.commit()
 
 
+async def list_notes_page(
+    db: AsyncSession,
+    tenant_id: str,
+    group_id: str | None = None,
+    ungrouped_only: bool = False,
+    note_type: str | None = None,
+    tag: str | None = None,
+    q: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> NotePageOut:
+    conditions = [Note.tenant_id == tenant_id, Note.deleted_at.is_(None)]
+    if ungrouped_only:
+        conditions.append(Note.group_id.is_(None))
+    elif group_id:
+        conditions.append(Note.group_id == group_id)
+    if note_type in ("md", "txt"):
+        conditions.append(Note.note_type == note_type)
+
+    order_by = (desc(Note.is_pinned), desc(Note.updated_at), Note.id)
+    has_text_filter = bool((tag and tag.strip()) or (q and q.strip()))
+
+    if not has_text_filter:
+        total_res = await db.execute(select(func.count()).select_from(Note).where(*conditions))
+        total = int(total_res.scalar_one() or 0)
+        res = await db.execute(
+            select(Note).where(*conditions).order_by(*order_by).limit(limit).offset(offset)
+        )
+        items = [to_note_summary(n) for n in res.scalars().all()]
+        return NotePageOut(
+            items=items,
+            total=total,
+            limit=limit,
+            offset=offset,
+            has_more=(offset + len(items)) < total,
+        )
+
+    res = await db.execute(select(Note).where(*conditions).order_by(*order_by))
+    notes = list(res.scalars().all())
+
+    if tag and tag.strip():
+        tag_lower = tag.strip().lower()
+        notes = [n for n in notes if any(t.lower() == tag_lower for t in (n.tags or []))]
+    if q and q.strip():
+        ql = q.strip().lower()
+        notes = [
+            n
+            for n in notes
+            if ql in n.title.lower()
+            or ql in n.content.lower()
+            or any(ql in t.lower() for t in (n.tags or []))
+        ]
+
+    total = len(notes)
+    sliced = notes[offset : offset + limit]
+    items = [to_note_summary(n) for n in sliced]
+    return NotePageOut(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+        has_more=(offset + len(items)) < total,
+    )
+
+
 async def list_notes(
     db: AsyncSession,
     tenant_id: str,
@@ -303,33 +384,18 @@ async def list_notes(
     limit: int = 100,
     offset: int = 0,
 ) -> list[NoteSummaryOut]:
-    stmt = select(Note).where(Note.tenant_id == tenant_id, Note.deleted_at.is_(None))
-    if ungrouped_only:
-        stmt = stmt.where(Note.group_id.is_(None))
-    elif group_id:
-        stmt = stmt.where(Note.group_id == group_id)
-    if note_type in ("md", "txt"):
-        stmt = stmt.where(Note.note_type == note_type)
-
-    stmt = stmt.order_by(desc(Note.is_pinned), desc(Note.updated_at))
-    res = await db.execute(stmt)
-    notes = list(res.scalars().all())
-
-    if tag:
-        tag_lower = tag.strip().lower()
-        notes = [n for n in notes if any(t.lower() == tag_lower for t in (n.tags or []))]
-    if q:
-        ql = q.strip().lower()
-        notes = [
-            n
-            for n in notes
-            if ql in n.title.lower()
-            or ql in n.content.lower()
-            or any(ql in t.lower() for t in (n.tags or []))
-        ]
-
-    sliced = notes[offset : offset + limit]
-    return [to_note_summary(n) for n in sliced]
+    page = await list_notes_page(
+        db,
+        tenant_id=tenant_id,
+        group_id=group_id,
+        ungrouped_only=ungrouped_only,
+        note_type=note_type,
+        tag=tag,
+        q=q,
+        limit=limit,
+        offset=offset,
+    )
+    return page.items
 
 
 async def get_note(db: AsyncSession, tenant_id: str, note_id: str) -> NoteOut:

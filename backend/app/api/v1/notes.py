@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_actor
 from app.core.database import get_db
-from app.schemas.notes import NoteCreate, NoteOut, NoteSummaryOut, NoteUpdate
+from app.schemas.notes import NoteCreate, NoteOut, NoteSummaryOut, NoteTreeOut, NoteUpdate
 from app.services import notes as notes_service
 from app.services.audit import ActorContext
 
@@ -98,6 +98,14 @@ async def export_all_notes(
         media_type="application/zip",
         headers={"Content-Disposition": 'attachment; filename="meow-memo-notes.zip"'},
     )
+
+
+@router.get("/tree", response_model=NoteTreeOut)
+async def get_note_tree(
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> NoteTreeOut:
+    return await notes_service.get_note_tree(db, actor.tenant_id)
 
 
 @router.get("/{note_id}", response_model=NoteOut)
