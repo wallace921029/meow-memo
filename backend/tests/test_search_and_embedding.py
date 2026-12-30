@@ -4,7 +4,6 @@ import httpx
 import pytest
 
 from app.services import embedding as embedding_service
-from app.services import search as search_service
 from tests.conftest import register_and_headers
 
 
@@ -74,7 +73,6 @@ async def test_search_fallback_and_optional_embedding_hybrid(client, monkeypatch
         return [vector_of(text) for text in texts]
 
     monkeypatch.setattr(embedding_service, "fetch_embeddings", fake_fetch)
-    monkeypatch.setattr(search_service, "fetch_embeddings", fake_fetch)
 
     # Reindex existing records
     reindex = (await client.post("/api/v1/settings/embedding/reindex", headers=headers)).json()
@@ -94,7 +92,7 @@ async def test_search_fallback_and_optional_embedding_hybrid(client, monkeypatch
     async def failing_fetch(*args, **kwargs):
         raise RuntimeError("OpenRouter 503 unavailable")
 
-    monkeypatch.setattr(search_service, "fetch_embeddings", failing_fetch)
+    monkeypatch.setattr(embedding_service, "fetch_embeddings", failing_fetch)
     degraded = (
         await client.post("/api/v1/search", json={"query": "split-pane"}, headers=headers)
     ).json()

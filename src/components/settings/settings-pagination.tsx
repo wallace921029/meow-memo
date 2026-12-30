@@ -33,7 +33,8 @@ interface SettingsPaginationProps {
     | "levels.paginationRange"
     | "invites.paginationRange"
     | "settings.auditPaginationRange"
-    | "files.paginationRange";
+    | "files.paginationRange"
+    | "knowledge.paginationRange";
   onPageChange: (page: number) => void;
 }
 

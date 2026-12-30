@@ -21,6 +21,8 @@ VALID_MCP_SCOPES = (
     "todos:write",
     "tasks:read",
     "tasks:write",
+    "knowledge:read",
+    "knowledge:write",
     "memories:read",
     "memories:write",
     "friends:read",

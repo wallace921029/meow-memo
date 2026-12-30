@@ -96,6 +96,23 @@ COVERED = {
 }
 
 COVERED |= {
+    "GET /knowledge/bases": "query_knowledge",
+    "GET /knowledge/documents": "query_knowledge",
+    "GET /knowledge/documents/{document_id}": "query_knowledge",
+    "GET /knowledge/documents/{document_id}/passages": "query_knowledge",
+    "GET /knowledge/search": "query_knowledge",
+    "POST /knowledge/bases": "manage_knowledge:create_base",
+    "PATCH /knowledge/bases/{base_id}": "manage_knowledge:update_base",
+    "DELETE /knowledge/bases/{base_id}": "manage_knowledge:delete_base",
+    "POST /knowledge/documents/text": "manage_knowledge:add_text",
+    "POST /knowledge/documents/upload": "manage_knowledge:upload",
+    "POST /knowledge/documents/upload-by-ticket": "manage_knowledge:create_upload_url",
+    "PATCH /knowledge/documents/{document_id}": "manage_knowledge:update_document",
+    "DELETE /knowledge/documents/{document_id}": "manage_knowledge:delete_document",
+    "POST /knowledge/documents/{document_id}/retry": "manage_knowledge:retry_document",
+}
+
+COVERED |= {
     "GET /auth/me": "query_account",
     "GET /auth/storage": "query_account",
     "GET /audit-logs": "query_account",

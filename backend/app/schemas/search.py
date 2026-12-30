@@ -10,7 +10,7 @@ from app.schemas.friends import AccessRole
 
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=500)
-    scope: Literal["all", "notes", "todos", "tasks", "memories"] = "all"
+    scope: Literal["all", "notes", "todos", "tasks", "knowledge", "memories"] = "all"
     limit: int = Field(default=20, ge=1, le=100)
     note_group_id: str | None = None
     memory_tier: Literal["short", "mid", "long"] | None = None
@@ -18,7 +18,7 @@ class SearchRequest(BaseModel):
 
 
 class SearchHit(BaseModel):
-    resource_type: Literal["note", "todo", "task", "memory"]
+    resource_type: Literal["note", "todo", "task", "knowledge", "memory"]
     id: str
     title: str
     snippet: str
@@ -34,6 +34,11 @@ class SearchHit(BaseModel):
     project_id: str | None = None
     column_name: str | None = None
     issue_type: str | None = None
+    # Knowledge documents: where the best passage is.
+    base_name: str | None = None
+    passage_index: int | None = None
+    page: int | None = None
+    headings: str | None = None
     is_shared_with_me: bool = False
     my_role: AccessRole = "owner"
     owner_name: str | None = None

@@ -42,6 +42,7 @@ def _to_admin_user_out(u: User, breakdown: StorageBreakdown) -> AdminUserOut:
             notes_bytes=breakdown.notes_bytes,
             todos_bytes=breakdown.todos_bytes,
             tasks_bytes=breakdown.tasks_bytes,
+            knowledge_bytes=breakdown.knowledge_bytes,
             memories_bytes=breakdown.memories_bytes,
             files_bytes=breakdown.files_bytes,
             embeddings_bytes=breakdown.embeddings_bytes,

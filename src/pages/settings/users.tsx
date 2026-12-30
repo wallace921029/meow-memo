@@ -390,6 +390,7 @@ export default function UsersAdminPage() {
                     `${t("nav.notes")}: ${formatBytes(u.breakdown.notes_bytes)}`,
                     `${t("nav.todos")}: ${formatBytes(u.breakdown.todos_bytes)}`,
                     `${t("nav.tasks")}: ${formatBytes(u.breakdown.tasks_bytes)}`,
+                    `${t("nav.knowledge")}: ${formatBytes(u.breakdown.knowledge_bytes)}`,
                     `${t("nav.memories")}: ${formatBytes(u.breakdown.memories_bytes)}`,
                     `${t("files.storageLabel")}: ${formatBytes(u.breakdown.files_bytes)}`,
                     `${t("levels.breakdownEmbeddings")}: ${formatBytes(u.breakdown.embeddings_bytes)}`,
@@ -541,6 +542,11 @@ export default function UsersAdminPage() {
                 { key: "notes", label: t("nav.notes"), bytes: selectedUser.breakdown.notes_bytes },
                 { key: "todos", label: t("nav.todos"), bytes: selectedUser.breakdown.todos_bytes },
                 { key: "tasks", label: t("nav.tasks"), bytes: selectedUser.breakdown.tasks_bytes },
+                {
+                  key: "knowledge",
+                  label: t("nav.knowledge"),
+                  bytes: selectedUser.breakdown.knowledge_bytes,
+                },
                 {
                   key: "memories",
                   label: t("nav.memories"),

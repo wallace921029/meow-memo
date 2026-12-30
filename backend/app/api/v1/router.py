@@ -7,6 +7,7 @@ from app.api.v1 import (
     auth,
     files,
     friends,
+    knowledge,
     memories,
     note_groups,
     note_shares,
@@ -28,6 +29,7 @@ api_router.include_router(note_shares.router)
 api_router.include_router(notes.router)
 api_router.include_router(todos.router)
 api_router.include_router(tasks.router)
+api_router.include_router(knowledge.router)
 api_router.include_router(memories.router)
 api_router.include_router(search.router)
 api_router.include_router(trash.router)

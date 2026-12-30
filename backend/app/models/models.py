@@ -278,6 +278,90 @@ class EmbeddingChunk(Base):
     )
 
 
+class KnowledgeBase(Base):
+    """A named collection of documents."""
+
+    __tablename__ = "knowledge_bases"
+    __table_args__ = (Index("ix_knowledge_bases_tenant", "tenant_id", "deleted_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    description: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class KnowledgeDocument(Base):
+    """A collected document. Its text is in KnowledgeChunk, its file in FileAsset."""
+
+    __tablename__ = "knowledge_documents"
+    __table_args__ = (
+        Index("ix_knowledge_documents_base", "base_id", "deleted_at"),
+        Index("ix_knowledge_documents_tenant", "tenant_id", "deleted_at"),
+        Index("ix_knowledge_documents_status", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    base_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("knowledge_bases.id", ondelete="CASCADE"), nullable=False
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # "file" | "text"
+    tags: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    # pending -> parsing -> indexing -> ready, or failed. See knowledge_worker.
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    index_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    char_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    passage_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class KnowledgeChunk(Base):
+    """A passage of a document. The vector is added later and replaced with the model."""
+
+    __tablename__ = "knowledge_chunks"
+    __table_args__ = (
+        UniqueConstraint("document_id", "chunk_index", name="uq_knowledge_chunk"),
+        Index("ix_knowledge_chunks_tenant", "tenant_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("knowledge_documents.id", ondelete="CASCADE"), nullable=False
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Place in the extracted text.
+    start_offset: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_offset: Mapped[int] = mapped_column(Integer, nullable=False)
+    page: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    headings: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    lead: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    # Set without a vector if the model refused the passage.
+    model_signature: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    dimensions: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    vector_bytes: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+
+
 class McpApiKey(Base):
     """Scoped API keys for MCP Streamable HTTP access."""
 
@@ -650,7 +734,7 @@ class FileAsset(Base):
     )
     resource_type: Mapped[str | None] = mapped_column(
         String(16), nullable=True
-    )  # note | todo | task
+    )  # note | todo | task | knowledge
     resource_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     placement: Mapped[str] = mapped_column(
         String(16), default="attachment", server_default="attachment", nullable=False

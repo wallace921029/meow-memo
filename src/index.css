@@ -233,6 +233,18 @@
   --aurora-3-via: #38bdf8;
   --aurora-3-to: #a5b4fc;
 }
+.aurora[data-theme="knowledge"] {
+  --aurora-base: #f8f1f3;
+  --aurora-1-from: #fb7185;
+  --aurora-1-via: #f43f5e;
+  --aurora-1-to: #f472b6;
+  --aurora-2-from: #f9a8d4;
+  --aurora-2-via: #fda4af;
+  --aurora-2-to: #fdba74;
+  --aurora-3-from: #e11d48;
+  --aurora-3-via: #fb7185;
+  --aurora-3-to: #f0abfc;
+}
 .aurora[data-theme="memories"] {
   --aurora-base: #f8f4ef;
   --aurora-1-from: #fbbf24;

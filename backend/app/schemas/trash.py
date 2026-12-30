@@ -17,6 +17,8 @@ TrashResourceType = Literal[
     "task_project",
     "task_column",
     "task_subtask",
+    "knowledge_base",
+    "knowledge_document",
     "file",
     "invite_code",
     "embedding_model",

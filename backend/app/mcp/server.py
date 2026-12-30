@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import date, timedelta
 from io import BytesIO
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from fastapi import HTTPException, UploadFile
 from mcp.server import MCPServer
@@ -39,6 +39,13 @@ from app.schemas.invite_codes import (
     InviteCodeStatus,
     InviteCodeUpdate,
     RegistrationSettings,
+)
+from app.schemas.knowledge import (
+    KnowledgeBaseCreate,
+    KnowledgeBaseUpdate,
+    KnowledgeDocumentOut,
+    KnowledgeDocumentUpdate,
+    KnowledgeTextCreate,
 )
 from app.schemas.memories import MemoryCreate, MemoryOut, MemoryPromoteRequest, MemoryUpdate
 from app.schemas.note_shares import NoteShareUpdate
@@ -76,6 +83,7 @@ from app.services import embedding as embedding_service
 from app.services import files as files_service
 from app.services import friends as friends_service
 from app.services import invite_codes as invite_codes_service
+from app.services import knowledge as knowledge_service
 from app.services import mcp_keys as mcp_keys_service
 from app.services import memories as memories_service
 from app.services import note_shares as note_shares_service
@@ -105,7 +113,7 @@ WRITE_MUTATION_ANNOTATIONS = ToolAnnotations(
 
 # Scope requirements used to dynamically filter tools/list and resources/list per API Key.
 # A tuple means "any of these scopes": the tool itself then checks the scope of the module it touches.
-CONTENT_READ_SCOPES = ("notes:read", "todos:read", "tasks:read")
+CONTENT_READ_SCOPES = ("notes:read", "todos:read", "tasks:read", "knowledge:read")
 TOOL_REQUIRED_SCOPES: dict[str, str | tuple[str, ...]] = {
     "unified_search": (*CONTENT_READ_SCOPES, "memories:read"),
     "list_notes": "notes:read",
@@ -119,13 +127,15 @@ TOOL_REQUIRED_SCOPES: dict[str, str | tuple[str, ...]] = {
     "manage_task": "tasks:write",
     "manage_task_project": "tasks:write",
     "manage_subtask": ("todos:write", "tasks:write"),
+    "query_knowledge": "knowledge:read",
+    "manage_knowledge": "knowledge:write",
     "get_memory_context": "memories:read",
     "list_memories": "memories:read",
     "manage_memory": "memories:write",
     "list_files": CONTENT_READ_SCOPES,
-    "manage_file": ("notes:write", "todos:write", "tasks:write"),
+    "manage_file": ("notes:write", "todos:write", "tasks:write", "knowledge:write"),
     "list_trash": (*CONTENT_READ_SCOPES, "memories:read", "account:read"),
-    "list_people": (*CONTENT_READ_SCOPES, "friends:read"),
+    "list_people": ("notes:read", "todos:read", "tasks:read", "friends:read"),
     "manage_friend": "friends:write",
     "manage_collaborator": "friends:write",
     "query_account": "account:read",
@@ -239,14 +249,15 @@ async def _mcp_session() -> AsyncIterator[AsyncSession]:
 mcp_server = ScopedMCPServer(
     name="Meow Memo",
     instructions=(
-        "Meow Memo 是个人知识与效率工作台：笔记 notes、待办 todos、项目看板 tasks、分层记忆 memories，外加附件、回收站与好友协作。"
+        "Meow Memo 是个人知识与效率工作台：笔记 notes、待办 todos、项目看板 tasks、知识库 knowledge、分层记忆 memories，外加附件、回收站与好友协作。"
         "工具列表按当前 API Key 的 Scope 过滤，某项能力没有对应工具即表示该 Key 未获授权。\n"
         "按意图选工具：\n"
         "- 对话开场 → get_memory_context；今天要做什么 → list_todos(view='today', today=用户本地日期)\n"
         "- 只知道关键词、不确定在哪个模块 → unified_search，再用对应读取工具按 id 取全文\n"
         "- 日常琐事、提醒 → 待办 todo；有项目 / 泳道 / 编号（如 MEOW-3）的工作 → 任务 task\n"
         "- 子任务（检查项）→ manage_subtask，待办和任务通用\n"
-        "- 用户希望以后记住的偏好、事实 → manage_memory；成篇的内容 → manage_note\n"
+        "- 回答需要依据用户收集的资料、手册、论文 → query_knowledge(view='search')，并注明文档名与页码；用户给的资料要存档 → manage_knowledge\n"
+        "- 用户希望以后记住的偏好、事实 → manage_memory；用户自己成篇的内容 → manage_note\n"
         "- 误删恢复 → list_trash 取 id，再用对应 manage_* 的 action='restore'\n"
         "- 好友、协作成员、可指派的负责人 → list_people\n"
         "- 用户信息、存储用量、操作日志、语义检索配置、API Key、平台管理 → query_account / manage_account\n"
@@ -275,6 +286,9 @@ RESOURCE_SCOPE_FAMILY: dict[str, str] = {
     "task_column": "tasks",
     "todo_subtask": "todos",
     "task_subtask": "tasks",
+    "knowledge": "knowledge",
+    "knowledge_base": "knowledge",
+    "knowledge_document": "knowledge",
     "memory": "memories",
     "invite_code": "account",
     "embedding_model": "account",
@@ -306,6 +320,19 @@ Color = Annotated[
 ]
 ProjectRef = Annotated[str | None, Field(description="项目 UUID 或 Key，如 MEOW")]
 TaskRef = Annotated[str | None, Field(description="任务 UUID 或编号，如 MEOW-3")]
+
+
+INLINE_UPLOAD_HINT = "小文件可直接传 text 或 base64；约 3 MB 以上或本地已有的文件用 create_upload_url"
+UPLOAD_URL_TTL = timedelta(minutes=15)
+
+
+def _upload_link(path: str) -> dict[str, Any]:
+    url = f"{current_mcp_origin.get()}{path}"
+    return {
+        "upload_url": url,
+        "curl": f"curl -F 'file=@<本地文件路径>' '{url}'",
+        "expires_in_seconds": int(UPLOAD_URL_TTL.total_seconds()),
+    }
 
 
 def _clean(value: str | None) -> str | None:
@@ -359,7 +386,8 @@ async def _restore(
 async def unified_search(
     query: Annotated[str, Field(description="关键词或自然语言问题")],
     scope: Annotated[
-        Literal["all", "notes", "todos", "tasks", "memories"], Field(description="限定模块")
+        Literal["all", "notes", "todos", "tasks", "knowledge", "memories"],
+        Field(description="限定模块；all 时知识库最多返回 5 篇"),
     ] = "all",
     tag: Tag = None,
     note_group_id: Annotated[str | None, Field(description="仅搜索该笔记分组")] = None,
@@ -368,17 +396,17 @@ async def unified_search(
     ] = None,
     limit: Annotated[int, Field(description="最多返回条数，最大 50")] = 20,
 ) -> dict[str, Any]:
-    """全局搜索 search：按关键词或语义跨笔记、待办、任务、记忆查找。不确定内容在哪里时首选。返回摘要片段与 id；全文用 get_note，或 list_todos / query_tasks / list_memories 传 id 获取。"""
+    """全局搜索 search：按关键词或语义跨笔记、待办、任务、知识库、记忆查找。不确定内容在哪里时首选。返回摘要片段与 id；全文用 get_note，或 list_todos / query_tasks / query_knowledge / list_memories 传 id 获取。"""
     if scope == "all":
         actor = _require_actor()
         allowed_scopes = {
             name
-            for name in ("notes", "todos", "tasks", "memories")
+            for name in ("notes", "todos", "tasks", "knowledge", "memories")
             if actor.has_scope(f"{name}:read")
         }
         if not allowed_scopes:
             raise ToolError(
-                "当前 API Key 缺少读取权限（至少需要 notes:read / todos:read / tasks:read / memories:read 之一）"
+                "当前 API Key 缺少读取权限（至少需要 notes:read / todos:read / tasks:read / knowledge:read / memories:read 之一）"
             )
     else:
         actor = _require_actor(f"{scope}:read")
@@ -1156,6 +1184,211 @@ async def manage_subtask(
 
 
 # ---------------------------------------------------------------------------
+# Knowledge bases
+# ---------------------------------------------------------------------------
+
+
+def _dump_document(document: KnowledgeDocumentOut) -> dict[str, Any]:
+    payload = document.model_dump(mode="json", exclude={"file"})
+    if document.file is not None:
+        payload["file"] = {
+            "filename": document.file.filename,
+            "size_bytes": document.file.size_bytes,
+            "download_url": f"{current_mcp_origin.get()}{document.file.download_url}",
+        }
+    return payload
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def query_knowledge(
+    view: Annotated[
+        Literal["search", "bases", "documents", "read"],
+        Field(
+            description="search 按问题查找原文片段（需 query）；bases 列出知识库；documents 列出文档及处理状态；read 按顺序读取一篇文档（需 document_id）"
+        ),
+    ] = "search",
+    query: Annotated[str | None, Field(description="仅 search：关键词或自然语言问题")] = None,
+    base_id: Annotated[str | None, Field(description="仅该知识库（search / documents）")] = None,
+    document_id: Annotated[
+        str | None, Field(description="search 时仅搜索该文档；documents 时只返回该文档；read 时必填")
+    ] = None,
+    q: Annotated[str | None, Field(description="仅 documents：标题包含的文字")] = None,
+    tag: Tag = None,
+    start: Annotated[
+        int, Field(description="仅 read：从第几个片段开始，可传搜索结果的 passage_index")
+    ] = 0,
+    limit: Annotated[int, Field(description="search 与 read 最多 50 个片段，documents 最多 100 篇")] = 10,
+    offset: Offset = 0,
+) -> dict[str, Any]:
+    """查询知识库 knowledge base：在用户收集的 PDF、Word、手册、论文等资料中查找依据。search 返回完整的原文片段及出处（文档、章节 headings、页码 page），引用时请注明；需要上下文时用 read 从 passage_index 附近继续读。"""
+    actor = _require_actor("knowledge:read")
+    doc_ref = _clean(document_id)
+    async with _mcp_session() as db:
+        if view == "bases":
+            return {
+                "items": [
+                    _dump(b) for b in await knowledge_service.list_bases(db, actor.tenant_id)
+                ]
+            }
+        if view == "documents":
+            if doc_ref:
+                return _dump_document(
+                    await knowledge_service.get_document(db, actor.tenant_id, doc_ref)
+                )
+            page = await knowledge_service.list_documents(
+                db,
+                actor.tenant_id,
+                base_id=_clean(base_id),
+                q=q,
+                tag=tag,
+                limit=max(1, min(limit, 100)),
+                offset=max(0, offset),
+            )
+            return {
+                **page.model_dump(mode="json", exclude={"items"}),
+                "items": [_dump_document(d) for d in page.items],
+            }
+        if view == "read":
+            first = max(0, start)
+            passages = await knowledge_service.read_passages(
+                db,
+                actor.tenant_id,
+                _need(doc_ref, "view='read' 必须提供 document_id"),
+                start=first,
+                limit=max(1, min(limit, 50)),
+            )
+            following = first + len(passages.items)
+            return {
+                "document_id": passages.document_id,
+                "title": passages.title,
+                "total": passages.total,
+                "items": [
+                    p.model_dump(include={"index", "page", "headings", "text"})
+                    for p in passages.items
+                ],
+                "next_start": following if passages.items and following < passages.total else None,
+            }
+        return _dump(
+            await knowledge_service.search_knowledge(
+                db,
+                actor.tenant_id,
+                _need(query, "view='search' 必须提供 query")[:500],
+                base_id=_clean(base_id),
+                document_id=doc_ref,
+                tag=tag,
+                limit=max(1, min(limit, 50)),
+            )
+        )
+
+
+@mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
+async def manage_knowledge(
+    action: Annotated[
+        Literal[
+            "create_base",
+            "update_base",
+            "delete_base",
+            "restore_base",
+            "add_text",
+            "upload",
+            "create_upload_url",
+            "update_document",
+            "delete_document",
+            "restore_document",
+            "retry_document",
+        ],
+        Field(
+            description="add_text / upload / create_upload_url 需 base_id。retry_document 重新解析失败的文档，或补算缺少的向量。"
+            + INLINE_UPLOAD_HINT
+        ),
+    ],
+    base_id: Annotated[
+        str | None, Field(description="知识库 id；update_document 时表示移动到该知识库")
+    ] = None,
+    document_id: Annotated[str | None, Field(description="文档 id，*_document 操作必填")] = None,
+    name: Annotated[str | None, Field(description="知识库名称")] = None,
+    description: Annotated[str | None, Field(description="知识库说明；\"\" 清空")] = None,
+    title: Annotated[str | None, Field(description="文档标题；add_text 必填")] = None,
+    tags: Tags = None,
+    text: Annotated[
+        str | None, Field(description="add_text：正文，支持 Markdown；upload：文本文件内容")
+    ] = None,
+    filename: Annotated[
+        str | None, Field(description="仅 upload：含扩展名的文件名，支持 pdf / docx / md / txt")
+    ] = None,
+    base64: Annotated[str | None, Field(description="仅 upload：二进制文件的 Base64")] = None,
+) -> dict[str, Any]:
+    """管理知识库 knowledge base 与其中的文档：建库，添加文本、PDF、Word、Markdown 资料，改名、移动、打标签、删除与恢复。上传后在后台解析，用 query_knowledge(view='documents') 查看 status。文档内容只读，要改请重新添加。"""
+    actor = _require_actor("knowledge:write")
+    async with _mcp_session() as db:
+        if action == "create_base":
+            data = KnowledgeBaseCreate(
+                name=_need(name, "action='create_base' 必须提供 name"),
+                description=description or "",
+            )
+            return _dump(await knowledge_service.create_base(db, actor, data))
+
+        if action in ("add_text", "upload", "create_upload_url", "update_base", "delete_base", "restore_base"):
+            base_ref = _need(base_id, f"action='{action}' 必须提供 base_id")
+            if action == "update_base":
+                changes = KnowledgeBaseUpdate(**_given(name=name, description=description))
+                return _dump(await knowledge_service.update_base(db, actor, base_ref, changes))
+            if action == "delete_base":
+                await knowledge_service.delete_base(db, actor, base_ref)
+                return {"status": "soft_deleted", "base_id": base_ref}
+            if action == "restore_base":
+                return await _restore(db, actor, "knowledge_base", base_ref)
+            if action == "add_text":
+                content = KnowledgeTextCreate(
+                    base_id=base_ref,
+                    title=_need(title, "action='add_text' 必须提供 title"),
+                    text=_need(text, "action='add_text' 必须提供 text"),
+                    tags=tags or [],
+                )
+                return _dump_document(
+                    await knowledge_service.create_text_document(db, actor, content)
+                )
+            if action == "create_upload_url":
+                await knowledge_service.get_base(db, actor.tenant_id, base_ref)
+                ticket = create_upload_ticket(
+                    actor.api_key_id or "", "knowledge_base", base_ref, UPLOAD_URL_TTL
+                )
+                return _upload_link(f"/api/v1/knowledge/documents/upload-by-ticket?ticket={ticket}")
+            raw = _decode_upload(text, base64)
+            document = await knowledge_service.upload_document(
+                db,
+                actor,
+                base_ref,
+                UploadFile(
+                    BytesIO(raw),
+                    size=len(raw),
+                    filename=_need(filename, "action='upload' 必须提供 filename"),
+                ),
+            )
+            updates = _given(title=_clean(title), tags=tags)
+            if updates:
+                document = await knowledge_service.update_document(
+                    db, actor, document.id, KnowledgeDocumentUpdate(**updates)
+                )
+            return _dump_document(document)
+
+        doc_ref = _need(document_id, f"action='{action}' 必须提供 document_id")
+        if action == "delete_document":
+            await knowledge_service.delete_document(db, actor, doc_ref)
+            return {"status": "soft_deleted", "document_id": doc_ref}
+        if action == "restore_document":
+            return await _restore(db, actor, "knowledge_document", doc_ref)
+        if action == "retry_document":
+            return _dump_document(await knowledge_service.retry_document(db, actor, doc_ref))
+        changes = KnowledgeDocumentUpdate(
+            **_given(base_id=_clean(base_id), title=title, tags=tags)
+        )
+        return _dump_document(
+            await knowledge_service.update_document(db, actor, doc_ref, changes)
+        )
+
+
+# ---------------------------------------------------------------------------
 # Memories
 # ---------------------------------------------------------------------------
 
@@ -1350,7 +1583,9 @@ async def manage_memory(
 # Files, trash & collaboration (cross-module, guarded by each resource's own scope)
 # ---------------------------------------------------------------------------
 
-FILE_RESOURCES: tuple[FileResourceType, ...] = ("note", "todo", "task")
+AttachableType = Literal["note", "todo", "task"]
+ATTACHABLE: tuple[AttachableType, ...] = get_args(AttachableType)
+FILE_RESOURCES: tuple[FileResourceType, ...] = get_args(FileResourceType)
 # Internal bookkeeping an agent has no use for.
 FILE_HIDDEN_FIELDS = {
     "tenant_id",
@@ -1363,13 +1598,12 @@ FILE_HIDDEN_FIELDS = {
 }
 
 
-INLINE_UPLOAD_HINT = "小文件可直接传 text 或 base64；约 3 MB 以上或本地已有的文件用 create_upload_url"
-UPLOAD_URL_TTL = timedelta(minutes=15)
 
 
 def _file_scopes(module: str | None, access: Literal["read", "write"]) -> tuple[str, ...]:
-    """A file follows the record it belongs to; an unattached one needs access to every module."""
-    modules = (module,) if module else FILE_RESOURCES
+    """A file follows the record it belongs to; an unattached one needs access to every module
+    that has attachments."""
+    modules = (module,) if module else ATTACHABLE
     return tuple(f"{RESOURCE_SCOPE_FAMILY[m]}:{access}" for m in modules)
 
 
@@ -1397,7 +1631,7 @@ async def list_files(
         FileResourceType | None, Field(description="仅该模块的文件；传 resource_id 时必填")
     ] = None,
     resource_id: Annotated[
-        str | None, Field(description="列出该笔记 / 待办 / 任务的附件；任务可用编号如 MEOW-3")
+        str | None, Field(description="列出该笔记 / 待办 / 任务的附件，或知识库文档的原文件；任务可用编号如 MEOW-3")
     ] = None,
     category: Annotated[
         FileCategory | None, Field(description="文件类型（未传 resource_id 时有效）")
@@ -1412,10 +1646,10 @@ async def list_files(
         r for r in FILE_RESOURCES if actor.has_scope(f"{RESOURCE_SCOPE_FAMILY[r]}:read")
     ]
     if not readable:
-        raise ToolError("当前 API Key 缺少读取权限（需要 notes:read / todos:read / tasks:read 之一）")
+        raise ToolError("当前 API Key 缺少读取权限（需要 notes:read / todos:read / tasks:read / knowledge:read 之一）")
     if resource_type is not None:
         _require_actor(f"{RESOURCE_SCOPE_FAMILY[resource_type]}:read")
-    full_access = len(readable) == len(FILE_RESOURCES)
+    unattached = [None] if set(ATTACHABLE) <= set(readable) else []
 
     async with _mcp_session() as db:
         if single_id := _clean(file_id):
@@ -1441,7 +1675,7 @@ async def list_files(
             q=q,
             limit=max(1, min(limit, 100)),
             offset=max(0, offset),
-            visible_types=None if full_access else readable,
+            visible_types=[*readable, *unattached],
         )
         return {
             **page.model_dump(mode="json", exclude={"items", "inline_images"}),
@@ -1475,7 +1709,8 @@ async def manage_file(
     ],
     file_id: Annotated[str | None, Field(description="文件 id，见 list_files / list_trash")] = None,
     resource_type: Annotated[
-        FileResourceType | None, Field(description="上传时：附加到哪类对象")
+        AttachableType | None,
+        Field(description="上传时：附加到哪类对象。知识库文档用 manage_knowledge 上传"),
     ] = None,
     resource_id: Annotated[
         str | None, Field(description="上传时：笔记 / 待办 id，或任务 UUID / 编号如 MEOW-3")
@@ -1518,11 +1753,8 @@ async def manage_file(
             ticket = create_upload_ticket(
                 actor.api_key_id or "", resource_type, target_id, UPLOAD_URL_TTL
             )
-            url = f"{current_mcp_origin.get()}/api/v1/files/upload-by-ticket?ticket={ticket}"
             return {
-                "upload_url": url,
-                "curl": f"curl -F 'file=@<本地文件路径>' '{url}'",
-                "expires_in_seconds": int(UPLOAD_URL_TTL.total_seconds()),
+                **_upload_link(f"/api/v1/files/upload-by-ticket?ticket={ticket}"),
                 "max_file_mb": page.summary.max_file_mb,
             }
 
@@ -1548,7 +1780,7 @@ async def list_trash(
     limit: Limit = 50,
     offset: Offset = 0,
 ) -> dict[str, Any]:
-    """查看回收站 trash 中已删除的内容（笔记、待办、任务、记忆、附件、子任务、泳道、邀请码、Embedding 模型及各类容器），最近删除的在前。恢复时将 id 传给对应 manage_* 工具的 restore 操作。"""
+    """查看回收站 trash 中已删除的内容（笔记、待办、任务、知识库与文档、记忆、附件、子任务、泳道、邀请码、Embedding 模型及各类容器），最近删除的在前。恢复时将 id 传给对应 manage_* 工具的 restore 操作。"""
     actor = _require_actor()
 
     def scopes_of(kind: TrashResourceType, module: str | None = None) -> tuple[str, ...]:

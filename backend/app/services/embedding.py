@@ -1,7 +1,7 @@
 """Embedding models of an account and the vectors of its notes and memories.
 
 A memory has one vector for its whole text. A note has one per chunk, see `chunking`, and is found
-through its best chunk. Vectors of different models cannot be compared, so `model_signature`
+through its best chunk. Knowledge documents keep their vectors with their passages. Vectors of different models cannot be compared, so `model_signature`
 tells which ones are usable.
 """
 
@@ -26,7 +26,16 @@ from app.core.database import utcnow
 from app.core.embedding_models import BAILIAN_BASE_URLS, OPENROUTER_BASE_URL
 from app.core.outbound import PrivateAddressError, pin_public_address
 from app.core.security import decrypt_secret, encrypt_secret
-from app.models.models import EmbeddingModel, EmbeddingChunk, Memory, Note, User
+from app.models.models import (
+    EmbeddingChunk,
+    EmbeddingModel,
+    KnowledgeBase,
+    KnowledgeChunk,
+    KnowledgeDocument,
+    Memory,
+    Note,
+    User,
+)
 from app.schemas.settings import (
     EmbeddingModelIn,
     EmbeddingModelOut,
@@ -340,10 +349,23 @@ async def get_embedding_overview(db: AsyncSession, tenant_id: str) -> EmbeddingO
                 or_(note_live, memory_live),
             )
         )
+    documents = await db.scalar(
+        select(func.count()).select_from(KnowledgeDocument).join(KnowledgeBase).where(
+            _indexable_documents(tenant_id)
+        )
+    )
+    unfinished = documents
+    if active is not None:
+        signature = build_model_signature(active.base_url, active.model, active.dimensions)
+        unfinished = await db.scalar(
+            select(func.count()).select_from(KnowledgeDocument).join(KnowledgeBase).where(
+                _indexable_documents(tenant_id), _missing_vectors(signature).exists()
+            )
+        )
     return EmbeddingOverviewOut(
         models=[_to_out(m) for m in models],
-        indexed_count=indexed or 0,
-        indexable_count=(notes or 0) + (memories or 0),
+        indexed_count=(indexed or 0) + (documents or 0) - (unfinished or 0),
+        indexable_count=(notes or 0) + (memories or 0) + (documents or 0),
     )
 
 
@@ -721,16 +743,27 @@ async def _embed_items(
                 vectors[content_hash] = known[content_hash]
             else:
                 missing[content_hash] = text.text
-    hashes = [h for h in missing if h not in vectors]
-    batches = [hashes[i : i + BATCH_SIZE] for i in range(0, len(hashes), BATCH_SIZE)]
+    computed, refusal = await _embed_texts(
+        target, {h: text for h, text in missing.items() if h not in vectors}
+    )
+    return vectors | computed, refusal
+
+
+async def _embed_texts(
+    target: EmbeddingTarget, texts: dict[str, str]
+) -> tuple[dict[str, bytes], Exception | None]:
+    """Vectors of `texts` by key, without those the provider refused."""
+    vectors: dict[str, bytes] = {}
+    keys = list(texts)
+    batches = [keys[i : i + BATCH_SIZE] for i in range(0, len(keys), BATCH_SIZE)]
     slots = asyncio.Semaphore(CONCURRENCY)
 
     async def embed(batch: list[str]) -> Exception | None:
         async with slots:
-            results, refusal = await _embed_batch(target, [missing[h] for h in batch])
-        for content_hash, vector in zip(batch, results):
+            results, refusal = await _embed_batch(target, [texts[key] for key in batch])
+        for key, vector in zip(batch, results):
             if vector is not None:
-                vectors[content_hash] = pack_vector(vector)
+                vectors[key] = pack_vector(vector)
         return refusal
 
     try:
@@ -739,6 +772,108 @@ async def _embed_items(
     except ExceptionGroup as errors:
         raise errors.exceptions[0]
     return vectors, next((e for t in tasks if (e := t.result())), None)
+
+
+# ---------------------------------------------------------------------------
+# Knowledge documents
+# ---------------------------------------------------------------------------
+
+
+def _indexable_documents(tenant_id: str):
+    """Needs a join with the base. Documents that are still processed get their vectors then."""
+    return and_(
+        KnowledgeDocument.tenant_id == tenant_id,
+        KnowledgeDocument.deleted_at.is_(None),
+        KnowledgeDocument.status == "ready",
+        KnowledgeBase.deleted_at.is_(None),
+    )
+
+
+def _missing_vectors(signature: str):
+    """Passages of the document in the outer query without a result of this model."""
+    return select(KnowledgeChunk.id).where(
+        KnowledgeChunk.document_id == KnowledgeDocument.id,
+        KnowledgeChunk.model_signature.is_distinct_from(signature),
+    )
+
+
+async def count_missing_vectors(db: AsyncSession, document_id: str, signature: str) -> int:
+    return (
+        await db.scalar(
+            select(func.count()).where(
+                KnowledgeChunk.document_id == document_id,
+                KnowledgeChunk.model_signature.is_distinct_from(signature),
+            )
+        )
+        or 0
+    )
+
+
+@dataclass
+class PassageStep:
+    computed: int
+    refused: int
+    error: Exception | None
+
+
+async def embed_document_passages(
+    db: AsyncSession, target: EmbeddingTarget, document_id: str
+) -> PassageStep:
+    """Compute the next GROUP_TEXTS missing vectors of a document and save them.
+
+    A passage the provider refuses is marked as done without a vector, so that it does not
+    keep the others from being computed. It is still found by keywords.
+    """
+    title = await db.scalar(select(KnowledgeDocument.title).where(KnowledgeDocument.id == document_id))
+    rows = (
+        await db.execute(
+            select(KnowledgeChunk.id, KnowledgeChunk.headings, KnowledgeChunk.lead, KnowledgeChunk.text)
+            .where(
+                KnowledgeChunk.document_id == document_id,
+                KnowledgeChunk.model_signature.is_distinct_from(target.signature),
+            )
+            .order_by(KnowledgeChunk.chunk_index)
+            .limit(GROUP_TEXTS)
+        )
+    ).all()
+    # Do not keep a transaction open while the provider works.
+    await db.commit()
+    texts = {
+        row.id: "\n".join(part for part in (title, row.headings, row.lead, row.text.strip()) if part)
+        for row in rows
+    }
+    vectors, error = await _embed_texts(target, texts)
+    for chunk_id in texts:
+        blob = vectors.get(chunk_id)
+        await db.execute(
+            update(KnowledgeChunk)
+            .where(KnowledgeChunk.id == chunk_id)
+            .values(
+                model_signature=target.signature,
+                dimensions=len(blob) // 4 if blob else None,
+                vector_bytes=blob,
+            )
+        )
+    await db.commit()
+    return PassageStep(computed=len(texts), refused=len(texts) - len(vectors), error=error)
+
+
+async def embed_query(
+    db: AsyncSession, tenant_id: str, query: str
+) -> tuple[list[float] | None, str | None, str | None]:
+    """(vector, model signature, None), or (None, None, reason) for a search by keywords."""
+    target = await get_active_target(db, tenant_id)
+    if target is None:
+        return None, None, "embedding_not_configured"
+    try:
+        [vector] = await fetch_embeddings(target, [query], timeout=10.0)
+        return vector, target.signature, None
+    except Exception as exc:
+        problem = describe_provider_error(exc)
+        logger.warning(
+            "Semantic search failed for tenant %s, falling back to keyword: %s", tenant_id, problem
+        )
+        return None, None, f"embedding_error: {problem}"
 
 
 async def reindex_tenant_embeddings(
@@ -754,15 +889,20 @@ async def reindex_tenant_embeddings(
         return ReindexResponse(ok=False, message="还没有启用 Embedding 模型，当前使用关键词检索")
     signature = target.signature
 
-    counts = {"note": 0, "memory": 0}
+    counts = {"note": 0, "memory": 0, "knowledge": 0}
     skipped = errors = seen = computed = 0
     error: Exception | None = None
     stopped = False
-    while limit is None or seen < limit:
+    while (limit is None or seen < limit) and not (cursor or "").startswith("knowledge:"):
         size = BATCH_SIZE if limit is None else min(BATCH_SIZE, limit - seen)
         upcoming = await _next_items(db, tenant_id, cursor, size)
         if not upcoming:
-            cursor = None
+            cursor = "knowledge:"
+            skipped += await db.scalar(
+                select(func.count()).select_from(KnowledgeDocument).join(KnowledgeBase).where(
+                    _indexable_documents(tenant_id), ~_missing_vectors(signature).exists()
+                )
+            ) or 0
             break
         stored = await _load_stored(db, tenant_id, [(kind, item_id) for kind, item_id, _ in upcoming])
         pending: list[_Item] = []
@@ -799,6 +939,55 @@ async def reindex_tenant_embeddings(
         if limit is not None and computed >= GROUP_TEXTS:
             break
 
+    # Knowledge documents come last. The cursor stays before a long one until it is complete.
+    while (cursor or "").startswith("knowledge:"):
+        document_id = await db.scalar(
+            select(KnowledgeDocument.id)
+            .join(KnowledgeBase)
+            .where(
+                _indexable_documents(tenant_id),
+                KnowledgeDocument.id > cursor.partition(":")[2],
+                _missing_vectors(signature).exists(),
+            )
+            .order_by(KnowledgeDocument.id)
+            .limit(1)
+        )
+        if document_id is None:
+            cursor = None
+            break
+        if limit is not None and (seen >= limit or computed >= GROUP_TEXTS):
+            break
+        try:
+            step = await embed_document_passages(db, target, document_id)
+        except Exception as exc:
+            logger.warning("Reindex stopped for tenant %s: %s", tenant_id, describe_provider_error(exc))
+            error, stopped, cursor = exc, True, None
+            break
+        computed += step.computed
+        error = step.error or error
+        if await count_missing_vectors(db, document_id, signature):
+            continue
+        refused = await db.scalar(
+            select(func.count()).where(
+                KnowledgeChunk.document_id == document_id, KnowledgeChunk.vector_bytes.is_(None)
+            )
+        )
+        if refused:
+            errors += 1
+        else:
+            counts["knowledge"] += 1
+        await db.execute(
+            update(KnowledgeDocument)
+            .where(KnowledgeDocument.id == document_id)
+            .values(
+                index_error=f"{refused} 个片段没有向量，被服务商拒绝" if refused else None,
+                updated_at=KnowledgeDocument.updated_at,
+            )
+        )
+        await db.commit()
+        seen += 1
+        cursor = f"knowledge:{document_id}"
+
     if cursor is None and not stopped:
         await db.execute(
             update(EmbeddingModel)
@@ -809,7 +998,7 @@ async def reindex_tenant_embeddings(
 
     problem = describe_provider_error(error) if error else None
     reason = f"：{problem}" if problem else ""
-    summary = f"新增或更新 {counts['note']} 篇笔记、{counts['memory']} 条记忆，{skipped} 条无需更新"
+    summary = f"新增或更新 {counts['note']} 篇笔记、{counts['memory']} 条记忆、{counts['knowledge']} 篇知识库文档，{skipped} 条无需更新"
     if stopped:
         message = f"索引中断{reason}。已完成的部分会保留（{summary}）"
     elif errors:
@@ -820,6 +1009,7 @@ async def reindex_tenant_embeddings(
         ok=error is None,
         indexed_notes=counts["note"],
         indexed_memories=counts["memory"],
+        indexed_documents=counts["knowledge"],
         skipped=skipped,
         errors=errors,
         stopped=stopped,

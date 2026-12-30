@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.models import (
     EmbeddingChunk,
     FileAsset,
+    KnowledgeChunk,
     Memory,
     Note,
     NoteGroup,
@@ -138,6 +139,7 @@ class StorageBreakdown:
     notes_bytes: int = 0
     todos_bytes: int = 0
     tasks_bytes: int = 0
+    knowledge_bytes: int = 0
     memories_bytes: int = 0
     files_bytes: int = 0
     embeddings_bytes: int = 0
@@ -148,6 +150,7 @@ class StorageBreakdown:
             self.notes_bytes
             + self.todos_bytes
             + self.tasks_bytes
+            + self.knowledge_bytes
             + self.memories_bytes
             + self.files_bytes
             + self.embeddings_bytes
@@ -277,6 +280,17 @@ async def compute_bulk_storage_breakdowns(
         .group_by(EmbeddingChunk.tenant_id),
         "embeddings_bytes",
     )
+    knowledge = (
+        ("knowledge_bytes", _col_octet_len(KnowledgeChunk.text)),
+        ("embeddings_bytes", func.coalesce(func.length(KnowledgeChunk.vector_bytes), 0)),
+    )
+    for attr, size in knowledge:
+        await _accumulate(
+            select(KnowledgeChunk.tenant_id, func.sum(size))
+            .where(KnowledgeChunk.tenant_id.in_(tenant_ids))
+            .group_by(KnowledgeChunk.tenant_id),
+            attr,
+        )
 
     return result
 

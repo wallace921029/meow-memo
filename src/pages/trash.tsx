@@ -3,6 +3,8 @@ import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  BookOpen,
+  Library,
   Brain,
   CheckSquare,
   Columns3,
@@ -45,6 +47,8 @@ const TYPE_ICONS = {
   task_subtask: ListChecks,
   memory: Brain,
   note_group: Folder,
+  knowledge_base: Library,
+  knowledge_document: BookOpen,
   file: Paperclip,
   invite_code: Ticket,
   embedding_model: Sparkles,
@@ -130,6 +134,8 @@ export default function TrashPage() {
       { id: "task_column", label: t("trash.filterTaskColumns"), icon: Columns3 },
       { id: "subtask", label: t("trash.filterSubtasks"), icon: ListChecks },
       { id: "memory", label: t("trash.filterMemories"), icon: Brain },
+      { id: "knowledge_base", label: t("trash.typeKnowledgeBase"), icon: Library },
+      { id: "knowledge_document", label: t("trash.typeKnowledgeDocument"), icon: BookOpen },
       { id: "note_group", label: t("trash.filterGroups"), icon: Folder },
       { id: "file", label: t("trash.filterFiles"), icon: Paperclip },
       { id: "embedding_model", label: t("trash.typeEmbeddingModel"), icon: Sparkles },
@@ -149,6 +155,8 @@ export default function TrashPage() {
     task_column: t("trash.typeTaskColumn"),
     task_subtask: t("trash.typeSubtask"),
     note_group: t("trash.typeGroup"),
+    knowledge_base: t("trash.typeKnowledgeBase"),
+    knowledge_document: t("trash.typeKnowledgeDocument"),
     file: t("trash.typeFile"),
     invite_code: t("trash.typeInviteCode"),
     embedding_model: t("trash.typeEmbeddingModel"),

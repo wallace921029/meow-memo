@@ -1,4 +1,4 @@
-"""Cut a Markdown note into chunks that each hold one coherent piece of meaning.
+"""Cut a Markdown text into chunks that each hold one coherent piece of meaning.
 
 Neither paragraphs nor a fixed length decide where to cut:
 
@@ -28,7 +28,7 @@ TINY = 16
 MAX_LEAD = 60
 # Bounds the work for unusual notes with a huge number of tiny sections.
 MAX_UNITS = 64
-# The rest of an extremely long note is found by keyword only.
+# Default limit: the rest of an extremely long note is found by keyword only.
 MAX_CHARS = 200_000
 
 # Price of cutting before a unit.
@@ -274,8 +274,8 @@ class _Reader:
         return self.units
 
 
-def split_markdown(text: str) -> list[Chunk]:
-    text = text[:MAX_CHARS]
+def split_markdown(text: str, max_chars: int = MAX_CHARS) -> list[Chunk]:
+    text = text[:max_chars]
     units = _Reader(text).read()
     if not units:
         return []

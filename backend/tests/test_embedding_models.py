@@ -14,7 +14,6 @@ from app.core.embedding_chunks import move_embeddings
 from app.core.embedding_models import move_embedding_configs
 from app.models.models import EmbeddingChunk, Note
 from app.services import embedding as embedding_service
-from app.services import search as search_service
 from tests.conftest import new_invite_code, register_and_headers
 
 URL = "/api/v1/settings/embedding"
@@ -48,7 +47,6 @@ class Provider:
 def provider(monkeypatch) -> Provider:
     fake = Provider()
     monkeypatch.setattr(embedding_service, "fetch_embeddings", fake)
-    monkeypatch.setattr(search_service, "fetch_embeddings", fake)
     return fake
 
 
@@ -165,7 +163,6 @@ async def test_long_notes_are_found_by_their_parts(client, provider, monkeypatch
         return [[1.0, 0.0] if "宠物" in text or text == "kitty" else [0.0, 1.0] for text in texts]
 
     monkeypatch.setattr(embedding_service, "fetch_embeddings", by_topic)
-    monkeypatch.setattr(search_service, "fetch_embeddings", by_topic)
     await client.patch(url, json={"title": "周报 2"}, headers=headers)
     (hit,) = (await client.post("/api/v1/search", json={"query": "kitty"}, headers=headers)).json()["hits"]
     assert hit["snippet"].startswith("## 宠物")

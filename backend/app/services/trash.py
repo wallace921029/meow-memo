@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import HTTPException
-from sqlalchemy import delete, desc, select
+from sqlalchemy import and_, delete, desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import ensure_utc, utcnow
@@ -9,6 +9,8 @@ from app.models.models import (
     EmbeddingModel,
     FileAsset,
     InviteCode,
+    KnowledgeBase,
+    KnowledgeDocument,
     Memory,
     Note,
     NoteGroup,
@@ -29,6 +31,7 @@ from app.services.embedding import (
     sync_item_embedding,
 )
 from app.services.files import cleanup_storage_objects, delete_files_for_resources
+from app.services.knowledge_queue import wake_workers
 from app.services.notes import make_excerpt
 
 # Records restored and purged without side effects on others: resource type -> (model, name column, label used in messages).
@@ -39,6 +42,12 @@ CHILD_RESOURCES = {
     "file": (FileAsset, "original_filename", "文件"),
     "invite_code": (InviteCode, "code", "邀请码"),
     "embedding_model": (EmbeddingModel, "model", "Embedding 模型"),
+}
+
+
+KNOWLEDGE_RESOURCES = {
+    "knowledge_base": (KnowledgeBase, "name", "知识库"),
+    "knowledge_document": (KnowledgeDocument, "title", "知识库文档"),
 }
 
 
@@ -118,6 +127,16 @@ async def _list_deleted_children(db: AsyncSession, tenant_id: str) -> list[Trash
 
 async def _get_deleted_child(db: AsyncSession, tenant_id: str, resource_type: str, item_id: str):
     model, name, label = CHILD_RESOURCES[resource_type]
+    item = await db.get(model, item_id)
+    if item is None or item.tenant_id != tenant_id or item.deleted_at is None:
+        raise HTTPException(status_code=404, detail=f"回收站中未找到该{label}")
+    return item, getattr(item, name), label
+
+
+async def _get_deleted_knowledge(
+    db: AsyncSession, tenant_id: str, resource_type: str, item_id: str
+):
+    model, name, label = KNOWLEDGE_RESOURCES[resource_type]
     item = await db.get(model, item_id)
     if item is None or item.tenant_id != tenant_id or item.deleted_at is None:
         raise HTTPException(status_code=404, detail=f"回收站中未找到该{label}")
@@ -259,6 +278,40 @@ async def list_trash(db: AsyncSession, tenant_id: str) -> list[TrashItemOut]:
             )
         )
 
+    bases = await db.scalars(
+        select(KnowledgeBase).where(
+            KnowledgeBase.tenant_id == tenant_id, KnowledgeBase.deleted_at.is_not(None)
+        )
+    )
+    items.extend(
+        TrashItemOut(
+            resource_type="knowledge_base",
+            id=base.id,
+            title=base.name,
+            preview=base.description or "知识库及其中的文档",
+            deleted_at=base.deleted_at,
+        )
+        for base in bases.all()
+    )
+    documents = await db.execute(
+        select(KnowledgeDocument, KnowledgeBase.name)
+        .join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.base_id)
+        .where(
+            KnowledgeDocument.tenant_id == tenant_id, KnowledgeDocument.deleted_at.is_not(None)
+        )
+    )
+    items.extend(
+        TrashItemOut(
+            resource_type="knowledge_document",
+            id=document.id,
+            title=document.title,
+            preview=f"知识库「{base_name}」的文档",
+            deleted_at=document.deleted_at,
+            extra={"parent_id": document.base_id},
+        )
+        for document, base_name in documents.all()
+    )
+
     items.extend(await _list_deleted_children(db, tenant_id))
     items.sort(key=lambda x: ensure_utc(x.deleted_at), reverse=True)
     return items
@@ -383,6 +436,22 @@ async def restore_trash_item(
             db, actor, "restore_task_project", "task_project", item.id, f"从回收站恢复任务项目「{item.name}」"
         )
         await db.commit()
+        return
+
+    if resource_type in KNOWLEDGE_RESOURCES:
+        item, name, label = await _get_deleted_knowledge(db, actor.tenant_id, resource_type, item_id)
+        if isinstance(item, KnowledgeDocument):
+            # A document is only visible in a base that is not deleted itself.
+            base = await db.get(KnowledgeBase, item.base_id)
+            if base is not None:
+                base.deleted_at = None
+        item.deleted_at = None
+        await record_audit(
+            db, actor, f"restore_{resource_type}", resource_type, item_id, f"从回收站恢复{label}「{name}」"
+        )
+        await db.commit()
+        # It may have been deleted before it was processed.
+        wake_workers()
         return
 
     if resource_type in CHILD_RESOURCES:
@@ -521,6 +590,22 @@ async def permanently_delete_trash_item(
         await cleanup_storage_objects(objects)
         return
 
+    if resource_type in KNOWLEDGE_RESOURCES:
+        item, name, label = await _get_deleted_knowledge(db, actor.tenant_id, resource_type, item_id)
+        column = KnowledgeDocument.id if isinstance(item, KnowledgeDocument) else KnowledgeDocument.base_id
+        document_ids = list(
+            await db.scalars(select(KnowledgeDocument.id).where(column == item.id))
+        )
+        objects = await delete_files_for_resources(db, actor.tenant_id, "knowledge", document_ids)
+        # Documents and passages are removed by the database along with their parent.
+        await db.delete(item)
+        await record_audit(
+            db, actor, f"purge_{resource_type}", resource_type, item_id, f"永久删除{label}「{name}」"
+        )
+        await db.commit()
+        await cleanup_storage_objects(objects)
+        return
+
     if resource_type in CHILD_RESOURCES:
         item, name, label = await _get_deleted_child(db, actor.tenant_id, resource_type, item_id)
         await db.delete(item)
@@ -599,6 +684,21 @@ async def empty_trash(db: AsyncSession, actor: ActorContext) -> int:
     )
     task_project_ids = list(task_projects_res.scalars().all())
 
+    # Documents of a deleted base go with it, whether they were deleted themselves or not.
+    trashed_bases = select(KnowledgeBase.id).where(
+        KnowledgeBase.tenant_id == actor.tenant_id, KnowledgeBase.deleted_at.is_not(None)
+    )
+    trashed_documents = and_(
+        KnowledgeDocument.tenant_id == actor.tenant_id,
+        or_(KnowledgeDocument.deleted_at.is_not(None), KnowledgeDocument.base_id.in_(trashed_bases)),
+    )
+    base_ids = list(await db.scalars(trashed_bases))
+    document_ids = list(await db.scalars(select(KnowledgeDocument.id).where(trashed_documents)))
+    objects += await delete_files_for_resources(db, actor.tenant_id, "knowledge", document_ids)
+    await db.flush()
+    await db.execute(delete(KnowledgeDocument).where(trashed_documents))
+    await db.execute(delete(KnowledgeBase).where(KnowledgeBase.id.in_(base_ids)))
+
     objects += await delete_files_for_resources(db, actor.tenant_id, "note", note_ids)
     objects += await delete_files_for_resources(db, actor.tenant_id, "todo", todo_ids)
     objects += await delete_files_for_resources(db, actor.tenant_id, "task", task_ids)
@@ -642,6 +742,8 @@ async def empty_trash(db: AsyncSession, actor: ActorContext) -> int:
         + len(todo_list_ids)
         + len(task_ids)
         + len(task_project_ids)
+        + len(base_ids)
+        + len(document_ids)
         + child_count
     )
     await record_audit(db, actor, "empty_trash", "trash", None, f"清空回收站（共 {total} 项）")

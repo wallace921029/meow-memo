@@ -43,6 +43,7 @@ export interface StorageBreakdown {
   notes_bytes: number;
   todos_bytes: number;
   tasks_bytes: number;
+  knowledge_bytes: number;
   memories_bytes: number;
   files_bytes?: number;
   embeddings_bytes: number;
@@ -283,7 +284,7 @@ export interface PublicNoteShare {
   inline_images?: PublicShareAttachment[];
 }
 
-export type FileResourceType = "note" | "todo" | "task";
+export type FileResourceType = "note" | "todo" | "task" | "knowledge";
 export type FileCategory = "image" | "document" | "media" | "archive" | "other";
 
 export interface FileAsset {
@@ -539,7 +540,7 @@ export interface TaskPage {
 }
 
 export interface SearchHit {
-  resource_type: "note" | "todo" | "task" | "memory";
+  resource_type: "note" | "todo" | "task" | "knowledge" | "memory";
   id: string;
   title: string;
   snippet: string;
@@ -555,6 +556,10 @@ export interface SearchHit {
   project_id?: string | null;
   column_name?: string | null;
   issue_type?: TaskIssueType | null;
+  base_name?: string | null;
+  passage_index?: number | null;
+  page?: number | null;
+  headings?: string | null;
   is_shared_with_me?: boolean;
   my_role?: AccessRole;
   owner_name?: string | null;
@@ -581,6 +586,8 @@ export interface TrashItem {
     | "task_project"
     | "task_column"
     | "task_subtask"
+    | "knowledge_base"
+    | "knowledge_document"
     | "file"
     | "invite_code"
     | "embedding_model";
@@ -622,6 +629,7 @@ export interface ReindexResponse {
   ok: boolean;
   indexed_notes: number;
   indexed_memories: number;
+  indexed_documents: number;
   skipped: number;
   errors: number;
   stopped: boolean;
@@ -637,6 +645,8 @@ export type McpScope =
   | "todos:write"
   | "tasks:read"
   | "tasks:write"
+  | "knowledge:read"
+  | "knowledge:write"
   | "memories:read"
   | "memories:write"
   | "friends:read"
@@ -678,4 +688,88 @@ export interface AuditLogPage {
   limit: number;
   offset: number;
   has_more: boolean;
+}
+
+export interface KnowledgeBase {
+  id: string;
+  name: string;
+  description: string;
+  document_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type KnowledgeDocumentStatus = "pending" | "parsing" | "indexing" | "ready" | "failed";
+
+export interface KnowledgeDocument {
+  id: string;
+  base_id: string;
+  base_name: string;
+  title: string;
+  kind: "file" | "text";
+  tags: string[];
+  status: KnowledgeDocumentStatus;
+  error: string | null;
+  index_error: string | null;
+  char_count: number;
+  page_count: number | null;
+  passage_count: number;
+  indexed_count: number;
+  file: {
+    id: string;
+    filename: string;
+    size_bytes: number;
+    mime_type: string;
+    signed_url: string;
+    download_url: string;
+  } | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeDocumentPage {
+  items: KnowledgeDocument[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  semantic: boolean;
+}
+
+export interface KnowledgePassage {
+  index: number;
+  page: number | null;
+  headings: string;
+  lead: string;
+  text: string;
+  follows_directly: boolean;
+}
+
+export interface KnowledgePassagePage {
+  document_id: string;
+  title: string;
+  is_markdown: boolean;
+  items: KnowledgePassage[];
+  total: number;
+}
+
+export interface KnowledgeSearchHit {
+  document_id: string;
+  title: string;
+  base_id: string;
+  base_name: string;
+  tags: string[];
+  passage_index: number;
+  page: number | null;
+  headings: string;
+  text: string;
+  score: number;
+  updated_at: string;
+}
+
+export interface KnowledgeSearchResponse {
+  query: string;
+  search_mode: "hybrid" | "keyword";
+  fallback_reason: string | null;
+  hits: KnowledgeSearchHit[];
 }

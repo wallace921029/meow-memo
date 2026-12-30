@@ -10,6 +10,8 @@ import TodosPage from "@/pages/todos";
 import TodoEditorPage from "@/pages/todo-editor";
 import TasksPage from "@/pages/tasks";
 import TaskEditorPage from "@/pages/task-editor";
+import KnowledgePage from "@/pages/knowledge";
+import KnowledgeDocumentPage from "@/pages/knowledge-document";
 import MemoriesPage from "@/pages/memories";
 import MemoryEditorPage from "@/pages/memory-editor";
 import FriendsPage from "@/pages/friends";
@@ -75,6 +77,11 @@ export const router = createBrowserRouter([
           { path: "new", element: <TaskEditorPage /> },
           { path: ":taskId/edit", element: <TaskEditorPage /> },
         ],
+      },
+      {
+        path: "knowledge",
+        element: <KnowledgePage />,
+        children: [{ path: ":documentId", element: <KnowledgeDocumentPage /> }],
       },
       {
         path: "memories",

@@ -10,6 +10,7 @@ from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.database import init_db
 from app.mcp.server import build_mcp_asgi_app, mcp_server
+from app.services.knowledge_worker import run_workers
 
 settings = get_settings()
 
@@ -20,7 +21,7 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await init_db()
-        async with mcp_server.session_manager.run():
+        async with mcp_server.session_manager.run(), run_workers():
             yield
 
     app = FastAPI(

@@ -14,13 +14,15 @@ from urllib.parse import quote, urlencode
 
 import httpx
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import ensure_utc, utcnow
 from app.models.models import (
     FileAsset,
+    KnowledgeBase,
+    KnowledgeDocument,
     Note,
     NoteShare,
     TaskItem,
@@ -276,6 +278,26 @@ async def _resolve_target_resource(
             )
         return task.tenant_id, task.title, role
 
+    if resource_type == "knowledge":
+        # A document is made from its file, so files are not attached to it later on.
+        if require_write:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="请在知识库中上传文档"
+            )
+        document = await db.scalar(
+            select(KnowledgeDocument)
+            .join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.base_id)
+            .where(
+                KnowledgeDocument.id == rid,
+                KnowledgeDocument.tenant_id == user_id,
+                KnowledgeDocument.deleted_at.is_(None),
+                KnowledgeBase.deleted_at.is_(None),
+            )
+        )
+        if document is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+        return user_id, document.title, "owner"
+
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不支持的文件归属模块")
 
 
@@ -303,6 +325,15 @@ async def _load_resource_titles(
         ).all()
         for rid, title in rows:
             titles[("task", rid)] = title
+    document_ids = [a.resource_id for a in assets if a.resource_type == "knowledge" and a.resource_id]
+    if document_ids:
+        rows = await db.execute(
+            select(KnowledgeDocument.id, KnowledgeDocument.title).where(
+                KnowledgeDocument.id.in_(document_ids)
+            )
+        )
+        for rid, title in rows.all():
+            titles[("knowledge", rid)] = title
     return titles
 
 
@@ -356,10 +387,16 @@ async def upload_file_asset(
     from_editor: bool = False,
     resource_type: FileResourceType | None = None,
     resource_id: str | None = None,
+    document: KnowledgeDocument | None = None,
 ) -> FileAssetOut:
-    owner_tenant_id, resource_title, _ = await _resolve_target_resource(
-        db, actor.tenant_id, resource_type, resource_id, require_write=True
-    )
+    """`document` is a new knowledge document, saved together with its file."""
+    if document is not None:
+        resource_type, resource_id = "knowledge", document.id
+        owner_tenant_id, resource_title = document.tenant_id, document.title
+    else:
+        owner_tenant_id, resource_title, _ = await _resolve_target_resource(
+            db, actor.tenant_id, resource_type, resource_id, require_write=True
+        )
 
     filename, ext = sanitize_filename(upload.filename)
     if ext in BLOCKED_EXTENSIONS or filename.lower() in BLOCKED_EXTENSIONS:
@@ -423,9 +460,12 @@ async def upload_file_asset(
             select(User.level).where(User.id == owner_tenant_id).with_for_update()
         )
         _check_file_size(total_size, get_level_spec(current_level))
-        await _resolve_target_resource(
-            db, actor.tenant_id, resource_type, resource_id, require_write=True
-        )
+        if document is not None:
+            db.add(document)
+        else:
+            await _resolve_target_resource(
+                db, actor.tenant_id, resource_type, resource_id, require_write=True
+            )
         asset = FileAsset(
             id=file_id,
             tenant_id=owner_tenant_id,
@@ -483,9 +523,10 @@ async def list_file_assets(
     q: str | None = None,
     limit: int = 20,
     offset: int = 0,
-    visible_types: Sequence[FileResourceType] | None = None,
+    visible_types: Sequence[FileResourceType | None] | None = None,
 ) -> FileListPageOut:
-    """`visible_types` limits the personal listing to modules an MCP key may read."""
+    """`visible_types` limits the personal listing to modules an MCP key may read, where None
+    stands for files that belong to no module."""
     settings = get_settings()
     owner_id = actor.tenant_id
     if resource_id is not None:
@@ -546,7 +587,10 @@ async def list_file_assets(
     # Mode 2: Personal Settings File Manager (all files owned by actor.tenant_id)
     conditions = [FileAsset.tenant_id == actor.tenant_id, FileAsset.deleted_at.is_(None)]
     if visible_types is not None:
-        conditions.append(FileAsset.resource_type.in_(visible_types))
+        visible = FileAsset.resource_type.in_([kind for kind in visible_types if kind])
+        if None in visible_types:
+            visible = or_(visible, FileAsset.resource_type.is_(None))
+        conditions.append(visible)
     summary_row = (
         await db.execute(
             select(

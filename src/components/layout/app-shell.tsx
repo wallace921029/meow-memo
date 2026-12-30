@@ -23,6 +23,7 @@ import {
   FileText,
   Globe,
   Kanban,
+  Library,
   LogOut,
   Monitor,
   Moon,
@@ -69,6 +70,7 @@ const MOBILE_NAV_ITEMS = [
   { to: "/notes", labelKey: "nav.notes", icon: FileText },
   { to: "/todos", labelKey: "nav.todos", icon: CheckSquare },
   { to: "/tasks", labelKey: "nav.tasks", icon: Kanban },
+  { to: "/knowledge", labelKey: "nav.knowledge", icon: Library },
   { to: "/memories", labelKey: "nav.memories", icon: Brain },
   { to: "/me", labelKey: "nav.me", icon: CircleUserRound },
 ] as const;
@@ -165,7 +167,9 @@ function readInitialSidebarWidth(): number {
   return DEFAULT_SIDEBAR_WIDTH;
 }
 
-const AURORA_THEMES: AuroraTheme[] = ["todos", "tasks", "memories"];
+type SearchScope = "all" | "notes" | "todos" | "tasks" | "knowledge" | "memories";
+
+const AURORA_THEMES: AuroraTheme[] = ["todos", "tasks", "knowledge", "memories"];
 
 export function AppShell() {
   const { t } = useTranslation();
@@ -244,7 +248,7 @@ export function AppShell() {
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [scope, setScope] = useState<"all" | "notes" | "todos" | "tasks" | "memories">("all");
+  const [scope, setScope] = useState<SearchScope>("all");
   const [searching, setSearching] = useState(false);
   const [searchResult, setSearchResult] = useState<SearchResponse | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -288,7 +292,7 @@ export function AppShell() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const runSearch = useCallback(async (q: string, sc: "all" | "notes" | "todos" | "tasks" | "memories") => {
+  const runSearch = useCallback(async (q: string, sc: SearchScope) => {
     const trimmed = q.trim();
     if (!trimmed) {
       setSearchResult(null);
@@ -328,6 +332,8 @@ export function AppShell() {
     } else if (hit.resource_type === "task") {
       const projParam = hit.project_id ? `&project=${hit.project_id}` : "";
       navigate(`/tasks?id=${hit.id}${projParam}`);
+    } else if (hit.resource_type === "knowledge") {
+      navigate(`/knowledge/${hit.id}?passage=${hit.passage_index ?? 0}`);
     } else {
       const tierParam = hit.tier ? `&tier=${hit.tier}` : "";
       navigate(`/memories?highlight=${hit.id}${tierParam}`);
@@ -632,6 +638,7 @@ export function AppShell() {
                   { to: "/notes", label: t("nav.notes"), icon: FileText },
                   { to: "/todos", label: t("nav.todos"), icon: CheckSquare },
                   { to: "/tasks", label: t("nav.tasks"), icon: Kanban },
+                  { to: "/knowledge", label: t("nav.knowledge"), icon: Library },
                   { to: "/memories", label: t("nav.memories"), icon: Brain },
                 ] as const
               ).map(({ to, label, icon: Icon }) => (
@@ -671,6 +678,8 @@ export function AppShell() {
               key={
                 matchPath("/memories/*", location.pathname)
                   ? "/memories"
+                  : matchPath("/knowledge/*", location.pathname)
+                    ? "/knowledge"
                   : matchPath("/todos/*", location.pathname)
                     ? "/todos"
                     : matchPath("/tasks/*", location.pathname)
@@ -700,7 +709,7 @@ export function AppShell() {
             >
               <nav
                 aria-label={t("nav.bottomNavLabel")}
-                className="glass-dock pointer-events-auto relative grid w-full max-w-[404px] grid-cols-5 items-center gap-0.5 rounded-[28px] p-1.5"
+                className="glass-dock pointer-events-auto relative grid w-full max-w-[404px] grid-cols-6 items-center gap-0.5 rounded-[28px] p-1.5"
               >
                 {/* Subtle top liquid specular sheen */}
                 <span
@@ -796,6 +805,7 @@ export function AppShell() {
                       { id: "notes", label: t("nav.notes") },
                       { id: "todos", label: t("nav.todos") },
                       { id: "tasks", label: t("nav.tasks") },
+                      { id: "knowledge", label: t("nav.knowledge") },
                       { id: "memories", label: t("nav.memories") },
                     ] as const
                   ).map((item) => (
@@ -803,7 +813,7 @@ export function AppShell() {
                       key={item.id}
                       type="button"
                       onClick={() => setScope(item.id)}
-                      className={`flex-1 rounded-lg px-2.5 py-1 text-xs font-medium transition-all sm:flex-none ${
+                      className={`flex-auto rounded-lg px-0.5 py-1 text-xs font-medium transition-all sm:flex-none sm:px-2.5 ${
                         scope === item.id
                           ? "bg-card text-foreground shadow-2xs"
                           : "text-muted-foreground hover:text-foreground"
@@ -860,6 +870,8 @@ export function AppShell() {
                                 ? "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
                                 : hit.resource_type === "task"
                                   ? "bg-teal-500/12 text-teal-700 dark:text-teal-300"
+                                  : hit.resource_type === "knowledge"
+                                  ? "bg-rose-500/12 text-rose-700 dark:text-rose-300"
                                   : hit.tier === "long"
                                     ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
                                     : hit.tier === "mid"
@@ -875,6 +887,8 @@ export function AppShell() {
                                 ? hit.issue_key
                                   ? `${t("shell.hitTask")} · ${hit.issue_key}`
                                   : t("shell.hitTask")
+                                : hit.resource_type === "knowledge"
+                                ? `${t("shell.hitKnowledge")} · ${hit.base_name}`
                                 : hit.tier === "long"
                                   ? t("shell.hitMemoryLong")
                                   : hit.tier === "mid"

@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from app.schemas.friends import UserBriefOut
 
-FileResourceType = Literal["note", "todo", "task"]
+FileResourceType = Literal["note", "todo", "task", "knowledge"]
 FileCategory = Literal["image", "document", "media", "archive", "other"]
 
 

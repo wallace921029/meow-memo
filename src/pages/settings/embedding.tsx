@@ -64,7 +64,7 @@ export default function EmbeddingPage() {
           null,
           { params: { limit: INDEX_STEP, cursor: cursor ?? undefined }, signal },
         );
-        done += data.indexed_notes + data.indexed_memories + data.skipped + data.errors;
+        done += data.indexed_notes + data.indexed_memories + data.indexed_documents + data.skipped + data.errors;
         failed += data.errors;
         reason = data.error ?? reason;
         stopped = data.stopped;

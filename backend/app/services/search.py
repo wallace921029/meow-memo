@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 import re
 
 from sqlalchemy import or_, select
@@ -20,13 +19,7 @@ from app.models.models import (
 )
 from app.schemas.friends import AccessRole
 from app.schemas.search import SearchHit, SearchRequest, SearchResponse
-from app.services.embedding import (
-    cosine_similarity,
-    describe_provider_error,
-    fetch_embeddings,
-    get_active_target,
-    unpack_vector,
-)
+from app.services.embedding import cosine_similarity, embed_query, unpack_vector
 from app.services.friends import (
     get_direct_shared_note_roles,
     get_shared_note_group_scope,
@@ -35,9 +28,11 @@ from app.services.friends import (
     load_user_briefs,
     pick_higher_role,
 )
+from app.services.knowledge import find_passages
 from app.services.memories import is_memory_expired
 
-logger = logging.getLogger(__name__)
+# Collected documents must not push the user's own content out of a search across everything.
+MAX_DOCUMENTS_AMONG_ALL = 5
 
 
 def _tokenize_query(query: str) -> list[str]:
@@ -269,41 +264,26 @@ async def unified_search(
 
     owner_briefs = await load_user_briefs(db, tenant_id, owner_ids_needed)
 
-    # Attempt semantic embedding if tenant configured & enabled it
-    search_mode = "keyword"
-    fallback_reason: str | None = None
+    # Without an embedding model, or when it fails, only keywords are compared.
+    query_vec, signature, fallback_reason = await embed_query(db, tenant_id, query)
+    search_mode = "keyword" if query_vec is None else "hybrid"
     # The closest chunk of every item: similarity and its place in the content.
     closest: dict[tuple[str, str], tuple[float, int, int]] = {}
-
-    target = await get_active_target(db, tenant_id)
-    if target is None:
-        fallback_reason = "embedding_not_configured"
-    else:
-        try:
-            [query_vec] = await fetch_embeddings(target, [query], timeout=10.0)
-            emb_res = await db.execute(
-                select(EmbeddingChunk).where(
-                    EmbeddingChunk.tenant_id == tenant_id,
-                    EmbeddingChunk.model_signature == target.signature,
+    if query_vec is not None and (notes or memories):
+        emb_res = await db.execute(
+            select(EmbeddingChunk).where(
+                EmbeddingChunk.tenant_id == tenant_id,
+                EmbeddingChunk.model_signature == signature,
+            )
+        )
+        for rec in emb_res.scalars().all():
+            if rec.dimensions == len(query_vec):
+                similarity = cosine_similarity(
+                    query_vec, unpack_vector(rec.vector_bytes, rec.dimensions)
                 )
-            )
-            for rec in emb_res.scalars().all():
-                if rec.dimensions == len(query_vec):
-                    similarity = cosine_similarity(
-                        query_vec, unpack_vector(rec.vector_bytes, rec.dimensions)
-                    )
-                    key = (rec.target_type, rec.target_id)
-                    if key not in closest or similarity > closest[key][0]:
-                        closest[key] = (similarity, rec.start_offset, rec.end_offset)
-            search_mode = "hybrid"
-        except Exception as exc:
-            logger.warning(
-                "Semantic search failed for tenant %s, falling back to keyword: %s",
-                tenant_id,
-                describe_provider_error(exc),
-            )
-            search_mode = "keyword"
-            fallback_reason = f"embedding_error: {describe_provider_error(exc)}"
+                key = (rec.target_type, rec.target_id)
+                if key not in closest or similarity > closest[key][0]:
+                    closest[key] = (similarity, rec.start_offset, rec.end_offset)
 
     hits: list[SearchHit] = []
 
@@ -454,13 +434,39 @@ async def unified_search(
             )
         )
 
+    if _scope_enabled("knowledge"):
+        passages = await find_passages(
+            db, tenant_id, query, query_vec, signature, tag=req.tag
+        )
+        # Best first, so the first passage of a document is its best.
+        best = {p.document_id: p for p in reversed(passages)}
+        documents = sorted(best.values(), key=lambda p: p.score, reverse=True)
+        if req.scope == "all":
+            documents = documents[:MAX_DOCUMENTS_AMONG_ALL]
+        hits.extend(
+            SearchHit(
+                resource_type="knowledge",
+                id=passage.document_id,
+                title=passage.title,
+                snippet=_extract_snippet(passage.text, query),
+                score=passage.score,
+                tags=passage.tags,
+                base_name=passage.base_name,
+                passage_index=passage.passage_index,
+                page=passage.page,
+                headings=passage.headings or None,
+                updated_at=passage.updated_at,
+            )
+            for passage in documents
+        )
+
     hits.sort(key=lambda h: (h.score, h.updated_at), reverse=True)
     limited = hits[: req.limit]
 
     return SearchResponse(
         query=query,
         search_mode=search_mode,  # type: ignore[arg-type]
-        fallback_reason=fallback_reason if search_mode == "keyword" else None,
+        fallback_reason=fallback_reason,
         total=len(hits),
         hits=limited,
     )

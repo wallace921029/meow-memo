@@ -1,7 +1,7 @@
 import { motion } from "motion/react";
 
 /** Modules with their own palette. Palettes live in index.css; everything else uses the brand violet. */
-export type AuroraTheme = "todos" | "tasks" | "memories";
+export type AuroraTheme = "todos" | "tasks" | "knowledge" | "memories";
 
 export function LiquidAurora({ theme }: { theme?: AuroraTheme }) {
   return (

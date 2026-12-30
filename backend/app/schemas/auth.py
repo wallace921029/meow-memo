@@ -76,6 +76,7 @@ class StorageBreakdownOut(BaseModel):
     notes_bytes: int = 0
     todos_bytes: int = 0
     tasks_bytes: int = 0
+    knowledge_bytes: int = 0
     memories_bytes: int = 0
     files_bytes: int = 0
     embeddings_bytes: int = 0

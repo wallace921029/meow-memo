@@ -13,6 +13,8 @@ McpScope = Literal[
     "todos:write",
     "tasks:read",
     "tasks:write",
+    "knowledge:read",
+    "knowledge:write",
     "memories:read",
     "memories:write",
     "friends:read",
@@ -59,7 +61,8 @@ class EmbeddingModelOut(BaseModel):
 
 class EmbeddingOverviewOut(BaseModel):
     models: list[EmbeddingModelOut]
-    # Vectors usable with the model in use, out of all notes and active memories.
+    # Vectors usable with the model in use, out of all notes, active memories and
+    # knowledge documents.
     indexed_count: int
     indexable_count: int
 
@@ -79,6 +82,7 @@ class ReindexResponse(BaseModel):
     ok: bool
     indexed_notes: int = 0
     indexed_memories: int = 0
+    indexed_documents: int = 0
     skipped: int = 0
     errors: int = 0
     stopped: bool = False
