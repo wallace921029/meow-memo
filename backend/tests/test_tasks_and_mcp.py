@@ -7,6 +7,9 @@ import pytest
 
 from tests.conftest import register_and_headers
 
+# Cross-module read tools, visible to any key that can read notes, todos or tasks.
+SHARED_READ_TOOLS = {"list_files", "list_trash", "list_people"}
+
 
 async def _mcp_rpc(client, api_key: str, method: str, params: dict | None = None, req_id: int = 1):
     payload: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
@@ -248,7 +251,7 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
     # Verify dynamic scope filtering on tools/list & annotations
     ro_tools_resp = await _mcp_rpc(client, ro_key, "tools/list", {})
     ro_tools = {t["name"]: t for t in ro_tools_resp.json()["result"]["tools"]}
-    assert set(ro_tools) == {"query_tasks", "unified_search"}
+    assert set(ro_tools) == {"query_tasks", "unified_search", *SHARED_READ_TOOLS}
     assert ro_tools["query_tasks"]["annotations"]["readOnlyHint"] is True
 
     rw_tools_resp = await _mcp_rpc(client, rw_key, "tools/list", {})
@@ -257,11 +260,12 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
         "query_tasks",
         "manage_task",
         "manage_task_project",
-        "manage_task_column",
-        "manage_task_subtask",
+        "manage_subtask",
+        "manage_file",
         "unified_search",
+        *SHARED_READ_TOOLS,
     }
-    assert rw_tools["manage_task_subtask"]["annotations"]["destructiveHint"] is True
+    assert rw_tools["manage_subtask"]["annotations"]["destructiveHint"] is True
 
     # Read-only key denied on manage_task_project
     denied = await _mcp_rpc(
@@ -317,10 +321,10 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
             rw_key,
             "tools/call",
             {
-                "name": "manage_task_subtask",
+                "name": "manage_subtask",
                 "arguments": {
-                    "task_id": task["id"],
-                    "action": "add",
+                    "parent_type": "task", "parent_id": task["id"],
+                    "action": "create",
                     "titles": ["Build docker image", "Run smoke test"],
                 },
             },
@@ -338,7 +342,7 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
                 "arguments": {
                     "action": "move",
                     "task_id": task["id"],
-                    "target_column_id": done_col,
+                    "column_id": done_col,
                 },
             },
         )
@@ -397,10 +401,10 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
             rw_key,
             "tools/call",
             {
-                "name": "manage_task_column",
+                "name": "manage_task_project",
                 "arguments": {
                     "project_id": "APP",
-                    "action": "update",
+                    "action": "update_column",
                     "column_id": "开发中",
                     "wip_limit": 0,
                 },
@@ -446,12 +450,12 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
             rw_key,
             "tools/call",
             {
-                "name": "manage_task_subtask",
-                "arguments": {"task_id": "APP-1", "action": "add", "title": "FaceID prompt"},
+                "name": "manage_subtask",
+                "arguments": {"parent_type": "task", "parent_id": "APP-1", "action": "create", "titles": ["FaceID prompt"]},
             },
         )
     )
-    assert sub_by_key["title"] == "FaceID prompt"
+    assert sub_by_key["created"][0]["title"] == "FaceID prompt"
 
     moved_by_key = _tool_json(
         await _mcp_rpc(
@@ -460,7 +464,7 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
             "tools/call",
             {
                 "name": "manage_task",
-                "arguments": {"action": "move", "task_id": "APP-1", "target_column_id": "已发版"},
+                "arguments": {"action": "move", "task_id": "APP-1", "column_id": "已发版"},
             },
         )
     )

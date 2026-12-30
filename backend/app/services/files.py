@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
@@ -138,6 +139,9 @@ DOCUMENT_EXTENSIONS: frozenset[str] = frozenset(
         ".sql",
     }
 )
+# Text formats whose MIME type does not start with text/.
+TEXT_EXTENSIONS: frozenset[str] = frozenset({".json", ".yaml", ".yml", ".xml", ".sql", ".log"})
+INLINE_TEXT_MAX_BYTES = 100 * 1024
 MEDIA_EXTENSIONS: frozenset[str] = frozenset(
     {".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus", ".mp4", ".webm", ".mov", ".mkv"}
 )
@@ -479,7 +483,9 @@ async def list_file_assets(
     q: str | None = None,
     limit: int = 20,
     offset: int = 0,
+    visible_types: Sequence[FileResourceType] | None = None,
 ) -> FileListPageOut:
+    """`visible_types` limits the personal listing to modules an MCP key may read."""
     settings = get_settings()
     owner_id = actor.tenant_id
     if resource_id is not None:
@@ -499,6 +505,7 @@ async def list_file_assets(
                         FileAsset.tenant_id == owner_id,
                         FileAsset.resource_type == resource_type,
                         FileAsset.resource_id == resource_id.strip(),
+                        FileAsset.deleted_at.is_(None),
                     )
                     .order_by(desc(FileAsset.created_at), FileAsset.id)
                 )
@@ -537,12 +544,15 @@ async def list_file_assets(
         )
 
     # Mode 2: Personal Settings File Manager (all files owned by actor.tenant_id)
+    conditions = [FileAsset.tenant_id == actor.tenant_id, FileAsset.deleted_at.is_(None)]
+    if visible_types is not None:
+        conditions.append(FileAsset.resource_type.in_(visible_types))
     summary_row = (
         await db.execute(
             select(
                 func.count(FileAsset.id),
                 func.coalesce(func.sum(FileAsset.size_bytes), 0),
-            ).where(FileAsset.tenant_id == actor.tenant_id)
+            ).where(*conditions)
         )
     ).one()
     summary = FileListSummaryOut(
@@ -553,7 +563,6 @@ async def list_file_assets(
         storage_backend=settings.normalized_storage_backend,
     )
 
-    conditions = [FileAsset.tenant_id == actor.tenant_id]
     if resource_type:
         conditions.append(FileAsset.resource_type == resource_type)
     if category:
@@ -641,6 +650,66 @@ async def _verify_public_share_file_access(
     )
 
 
+async def _load_active_file(db: AsyncSession, file_id: str) -> FileAsset:
+    asset = await db.get(FileAsset, file_id)
+    if asset is None or asset.deleted_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文件不存在")
+    return asset
+
+
+async def _user_can_read_file(db: AsyncSession, asset: FileAsset, user_id: str) -> bool:
+    if asset.tenant_id == user_id:
+        return True
+    if not asset.resource_type or not asset.resource_id:
+        return False
+    if asset.placement == "unlinked" and asset.uploaded_by_user_id != user_id:
+        return False
+    try:
+        await _resolve_target_resource(
+            db,
+            user_id,
+            asset.resource_type,  # type: ignore[arg-type]
+            asset.resource_id,
+            require_write=False,
+        )
+    except HTTPException:
+        return False
+    return True
+
+
+async def get_file_asset(db: AsyncSession, actor: ActorContext, file_id: str) -> FileAssetOut:
+    asset = await _load_active_file(db, file_id)
+    if not await _user_can_read_file(db, asset, actor.tenant_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文件不存在")
+    titles = await _load_resource_titles(db, [asset])
+    briefs = await load_user_briefs(db, actor.tenant_id, [asset.uploaded_by_user_id])
+    return _to_file_out(
+        asset,
+        uploader=briefs.get(asset.uploaded_by_user_id or ""),
+        resource_title=titles.get((asset.resource_type or "", asset.resource_id or "")),
+    )
+
+
+async def read_small_text_file(db: AsyncSession, file_id: str) -> str | None:
+    """Decoded content of a small text file, else None. The caller must have authorized access."""
+    asset = await _load_active_file(db, file_id)
+    if asset.size_bytes > INLINE_TEXT_MAX_BYTES:
+        return None
+    if not asset.mime_type.startswith("text/") and asset.extension not in TEXT_EXTENSIONS:
+        return None
+    try:
+        raw = await get_storage_backend(asset.storage_backend).get_bytes(asset.storage_key)
+    except StorageObjectNotFoundError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文件内容已丢失或被清理")
+    except (ValueError, OSError, httpx.HTTPError) as exc:
+        logger.exception("File storage read failed")
+        raise HTTPException(status_code=503, detail="文件存储不可用，请检查存储配置") from exc
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gb18030", errors="replace")
+
+
 async def authorize_and_open_file(
     db: AsyncSession,
     file_id: str,
@@ -651,11 +720,7 @@ async def authorize_and_open_file(
     share_token: str | None = None,
     share_access: str | None = None,
 ):
-    asset = (
-        await db.execute(select(FileAsset).where(FileAsset.id == file_id))
-    ).scalar_one_or_none()
-    if asset is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文件不存在")
+    asset = await _load_active_file(db, file_id)
 
     authorized = False
     if verify_file_signature(asset.id, exp, sig):
@@ -663,23 +728,7 @@ async def authorize_and_open_file(
     elif share_token:
         authorized = await _verify_public_share_file_access(db, asset, share_token, share_access)
     elif current_user_id:
-        if asset.tenant_id == current_user_id:
-            authorized = True
-        elif (
-            asset.resource_type and asset.resource_id
-            and (asset.placement != "unlinked" or asset.uploaded_by_user_id == current_user_id)
-        ):
-            try:
-                await _resolve_target_resource(
-                    db,
-                    current_user_id,
-                    asset.resource_type,  # type: ignore[arg-type]
-                    asset.resource_id,
-                    require_write=False,
-                )
-                authorized = True
-            except HTTPException:
-                authorized = False
+        authorized = await _user_can_read_file(db, asset, current_user_id)
 
     if not authorized:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权访问该文件")
@@ -695,12 +744,9 @@ async def authorize_and_open_file(
     return asset, stream
 
 
-async def delete_file_asset(db: AsyncSession, actor: ActorContext, file_id: str) -> None:
-    asset = (
-        await db.execute(select(FileAsset).where(FileAsset.id == file_id))
-    ).scalar_one_or_none()
-    if asset is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文件不存在")
+async def soft_delete_file_asset(db: AsyncSession, actor: ActorContext, file_id: str) -> None:
+    """Move a file to its owner's trash. The stored object stays until the trash is purged."""
+    asset = await _load_active_file(db, file_id)
 
     allowed = asset.tenant_id == actor.tenant_id
     if not allowed and asset.resource_type and asset.resource_id:
@@ -716,17 +762,14 @@ async def delete_file_asset(db: AsyncSession, actor: ActorContext, file_id: str)
     if not allowed:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权删除该文件")
 
-    backend_name = asset.storage_backend
-    storage_key = asset.storage_key
-    filename = asset.original_filename
     res_type = asset.resource_type or "file"
     res_id = asset.resource_id or asset.id
 
-    await db.delete(asset)
-    await record_audit(db, actor, "delete_file", res_type, res_id, f"删除文件「{filename}」")
+    asset.deleted_at = utcnow()
+    await record_audit(
+        db, actor, "delete_file", res_type, res_id, f"软删除文件「{asset.original_filename}」"
+    )
     await db.commit()
-
-    await cleanup_storage_objects([(backend_name, storage_key)])
 
 
 async def cleanup_storage_objects(targets: list[tuple[str, str]]) -> None:

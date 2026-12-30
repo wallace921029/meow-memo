@@ -4,8 +4,20 @@ from fastapi import HTTPException
 from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import utcnow
-from app.models.models import Memory, Note, NoteGroup, TaskItem, TaskProject, TodoItem, TodoList
+from app.core.database import ensure_utc, utcnow
+from app.models.models import (
+    FileAsset,
+    Memory,
+    Note,
+    NoteGroup,
+    TaskColumn,
+    TaskItem,
+    TaskProject,
+    TaskSubtask,
+    TodoItem,
+    TodoList,
+    TodoSubtask,
+)
 from app.schemas.trash import TrashItemOut
 from app.services.audit import ActorContext, record_audit
 from app.services.embedding import (
@@ -16,6 +28,64 @@ from app.services.embedding import (
 )
 from app.services.files import cleanup_storage_objects, delete_files_for_resources
 from app.services.notes import make_excerpt
+
+# Parts of a larger record: resource type -> (model, name column, label used in messages).
+CHILD_RESOURCES = {
+    "todo_subtask": (TodoSubtask, "title", "待办子任务"),
+    "task_subtask": (TaskSubtask, "title", "任务子任务"),
+    "task_column": (TaskColumn, "name", "泳道"),
+    "file": (FileAsset, "original_filename", "文件"),
+}
+
+
+async def _list_deleted_children(db: AsyncSession, tenant_id: str) -> list[TrashItemOut]:
+    parent_joins = {
+        "todo_subtask": (TodoItem.id, TodoItem.title, TodoSubtask.todo_id),
+        "task_subtask": (TaskItem.id, TaskItem.title, TaskSubtask.task_id),
+        "task_column": (TaskProject.id, TaskProject.name, TaskColumn.project_id),
+    }
+    items: list[TrashItemOut] = []
+    for resource_type, (parent_id, parent_title, foreign_key) in parent_joins.items():
+        model, name, label = CHILD_RESOURCES[resource_type]
+        rows = await db.execute(
+            select(model, parent_id, parent_title)
+            .join(parent_id.class_, parent_id == foreign_key)
+            .where(model.tenant_id == tenant_id, model.deleted_at.is_not(None))
+        )
+        items.extend(
+            TrashItemOut(
+                resource_type=resource_type,
+                id=row.id,
+                title=getattr(row, name),
+                preview=f"{label}，属于「{title}」",
+                deleted_at=row.deleted_at,
+                extra={"parent_id": pid},
+            )
+            for row, pid, title in rows.all()
+        )
+    files = await db.scalars(
+        select(FileAsset).where(FileAsset.tenant_id == tenant_id, FileAsset.deleted_at.is_not(None))
+    )
+    items.extend(
+        TrashItemOut(
+            resource_type="file",
+            id=asset.id,
+            title=asset.original_filename,
+            preview="附件与图片",
+            deleted_at=asset.deleted_at,
+            extra={"module": asset.resource_type, "size_bytes": asset.size_bytes},
+        )
+        for asset in files.all()
+    )
+    return items
+
+
+async def _get_deleted_child(db: AsyncSession, tenant_id: str, resource_type: str, item_id: str):
+    model, name, label = CHILD_RESOURCES[resource_type]
+    item = await db.get(model, item_id)
+    if item is None or item.tenant_id != tenant_id or item.deleted_at is None:
+        raise HTTPException(status_code=404, detail=f"回收站中未找到该{label}")
+    return item, getattr(item, name), label
 
 
 async def list_trash(db: AsyncSession, tenant_id: str) -> list[TrashItemOut]:
@@ -153,7 +223,8 @@ async def list_trash(db: AsyncSession, tenant_id: str) -> list[TrashItemOut]:
             )
         )
 
-    items.sort(key=lambda x: x.deleted_at, reverse=True)
+    items.extend(await _list_deleted_children(db, tenant_id))
+    items.sort(key=lambda x: ensure_utc(x.deleted_at), reverse=True)
     return items
 
 
@@ -274,6 +345,15 @@ async def restore_trash_item(
         item.deleted_at = None
         await record_audit(
             db, actor, "restore_task_project", "task_project", item.id, f"从回收站恢复任务项目「{item.name}」"
+        )
+        await db.commit()
+        return
+
+    if resource_type in CHILD_RESOURCES:
+        item, name, label = await _get_deleted_child(db, actor.tenant_id, resource_type, item_id)
+        item.deleted_at = None
+        await record_audit(
+            db, actor, f"restore_{resource_type}", resource_type, item_id, f"从回收站恢复{label}「{name}」"
         )
         await db.commit()
         return
@@ -405,10 +485,35 @@ async def permanently_delete_trash_item(
         await cleanup_storage_objects(objects)
         return
 
+    if resource_type in CHILD_RESOURCES:
+        item, name, label = await _get_deleted_child(db, actor.tenant_id, resource_type, item_id)
+        await db.delete(item)
+        await record_audit(
+            db, actor, f"purge_{resource_type}", resource_type, item_id, f"永久删除{label}「{name}」"
+        )
+        await db.commit()
+        if resource_type == "file":
+            await cleanup_storage_objects([(item.storage_backend, item.storage_key)])
+        return
+
     raise HTTPException(status_code=400, detail="不支持的资源类型")
 
 
 async def empty_trash(db: AsyncSession, actor: ActorContext) -> int:
+    # Children first, so records removed along with their parent are not handled twice.
+    objects: list[tuple[str, str]] = []
+    child_count = 0
+    for model, _, _ in CHILD_RESOURCES.values():
+        rows = await db.scalars(
+            select(model).where(model.tenant_id == actor.tenant_id, model.deleted_at.is_not(None))
+        )
+        for row in rows.all():
+            if isinstance(row, FileAsset):
+                objects.append((row.storage_backend, row.storage_key))
+            await db.delete(row)
+            child_count += 1
+    await db.flush()
+
     notes_res = await db.execute(
         select(Note.id).where(Note.tenant_id == actor.tenant_id, Note.deleted_at.is_not(None))
     )
@@ -458,7 +563,7 @@ async def empty_trash(db: AsyncSession, actor: ActorContext) -> int:
     )
     task_project_ids = list(task_projects_res.scalars().all())
 
-    objects = await delete_files_for_resources(db, actor.tenant_id, "note", note_ids)
+    objects += await delete_files_for_resources(db, actor.tenant_id, "note", note_ids)
     objects += await delete_files_for_resources(db, actor.tenant_id, "todo", todo_ids)
     objects += await delete_files_for_resources(db, actor.tenant_id, "task", task_ids)
 
@@ -501,6 +606,7 @@ async def empty_trash(db: AsyncSession, actor: ActorContext) -> int:
         + len(todo_list_ids)
         + len(task_ids)
         + len(task_project_ids)
+        + child_count
     )
     await record_audit(db, actor, "empty_trash", "trash", None, f"清空回收站（共 {total} 项）")
     await db.commit()

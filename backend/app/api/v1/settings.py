@@ -38,17 +38,7 @@ async def update_embedding_settings(
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> EmbeddingConfigOut:
-    result = await embedding_service.upsert_embedding_config(db, actor.tenant_id, payload)
-    await audit_service.record_audit(
-        db,
-        actor,
-        "update_embedding_config",
-        "embedding_config",
-        actor.tenant_id,
-        f"更新 Embedding 配置 ({payload.model}, enabled={payload.is_enabled})",
-    )
-    await db.commit()
-    return result
+    return await embedding_service.save_embedding_config(db, actor, payload)
 
 
 @router.post("/settings/embedding/test", response_model=EmbeddingTestResponse)

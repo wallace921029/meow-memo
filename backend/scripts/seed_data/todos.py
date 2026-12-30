@@ -55,7 +55,7 @@ TODO_SPECS: list[TodoSpec] = [
         tags=["mcp", "todo"],
         subtasks=[
             ("验证 list_todos 分页与 counts 字段", True),
-            ("验证 manage_todo_subtask 增删改", True),
+            ("验证 manage_subtask 增删改", True),
             ("在 Cursor 客户端跑通真实对话创建待办", False),
         ],
         linked_title_contains="MCP",

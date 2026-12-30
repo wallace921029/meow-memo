@@ -6,8 +6,23 @@ from typing import Literal
 from pydantic import BaseModel
 
 
+TrashResourceType = Literal[
+    "note",
+    "note_group",
+    "memory",
+    "todo",
+    "todo_list",
+    "todo_subtask",
+    "task",
+    "task_project",
+    "task_column",
+    "task_subtask",
+    "file",
+]
+
+
 class TrashItemOut(BaseModel):
-    resource_type: Literal["note", "memory", "note_group", "todo", "todo_list", "task", "task_project"]
+    resource_type: TrashResourceType
     id: str
     title: str
     preview: str

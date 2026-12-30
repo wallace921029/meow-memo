@@ -545,7 +545,18 @@ export interface SearchResponse {
 }
 
 export interface TrashItem {
-  resource_type: "note" | "memory" | "note_group" | "todo" | "todo_list" | "task" | "task_project";
+  resource_type:
+    | "note"
+    | "note_group"
+    | "memory"
+    | "todo"
+    | "todo_list"
+    | "todo_subtask"
+    | "task"
+    | "task_project"
+    | "task_column"
+    | "task_subtask"
+    | "file";
   id: string;
   title: string;
   preview: string;
@@ -588,7 +599,11 @@ export type McpScope =
   | "tasks:read"
   | "tasks:write"
   | "memories:read"
-  | "memories:write";
+  | "memories:write"
+  | "friends:read"
+  | "friends:write"
+  | "account:read"
+  | "account:write";
 
 export interface McpApiKey {
   id: string;

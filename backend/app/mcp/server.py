@@ -1,29 +1,43 @@
 from __future__ import annotations
 
 import json
+from base64 import b64decode
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import date
-from typing import Any, Literal
+from datetime import date, timedelta
+from io import BytesIO
+from typing import Annotated, Any, Literal
 
-from fastapi import HTTPException
+from fastapi import HTTPException, UploadFile
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import Resource as MCPResource
 from mcp.types import Tool as MCPTool
 from mcp.types import ToolAnnotations
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core import database
-from app.schemas.memories import MemoryCreate, MemoryPromoteRequest, MemoryUpdate
+from app.core.security import VALID_MCP_SCOPES, create_upload_ticket
+from app.models.models import FileAsset, User
+from app.schemas.auth import AdminUserLevelUpdate, PasswordChangeRequest, ProfileUpdateRequest
+from app.schemas.files import FileAssetOut, FileCategory, FileResourceType
+from app.schemas.friends import (
+    CollaboratorRole,
+    FriendRemarkUpdate,
+    FriendRequestCreate,
+    ShareableResourceType,
+)
+from app.schemas.memories import MemoryCreate, MemoryOut, MemoryPromoteRequest, MemoryUpdate
 from app.schemas.note_shares import NoteShareUpdate
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteGroupUpdate, NoteUpdate
 from app.schemas.search import SearchRequest
+from app.schemas.settings import EmbeddingConfigUpdate, McpApiKeyCreate, McpScope
 from app.schemas.tasks import (
     TaskColumnInput,
     TaskColumnUpdate,
@@ -31,7 +45,6 @@ from app.schemas.tasks import (
     TaskMoveRequest,
     TaskProjectCreate,
     TaskProjectUpdate,
-    TaskSubtaskCreate,
     TaskSubtaskUpdate,
     TaskUpdate,
 )
@@ -39,10 +52,16 @@ from app.schemas.todos import (
     TodoCreate,
     TodoListCreate,
     TodoListUpdate,
-    TodoSubtaskCreate,
     TodoSubtaskUpdate,
     TodoUpdate,
 )
+from app.schemas.trash import TrashItemOut, TrashResourceType
+from app.services import account as account_service
+from app.services import admin as admin_service
+from app.services import audit as audit_service
+from app.services import embedding as embedding_service
+from app.services import files as files_service
+from app.services import friends as friends_service
 from app.services import mcp_keys as mcp_keys_service
 from app.services import memories as memories_service
 from app.services import note_shares as note_shares_service
@@ -50,20 +69,17 @@ from app.services import notes as notes_service
 from app.services import search as search_service
 from app.services import tasks as tasks_service
 from app.services import todos as todos_service
+from app.services import trash as trash_service
 from app.services.audit import ActorContext
 
 current_mcp_actor: ContextVar[ActorContext | None] = ContextVar("current_mcp_actor", default=None)
+# Public origin of the current request, so file links handed to agents are absolute.
+current_mcp_origin: ContextVar[str] = ContextVar("current_mcp_origin", default="")
 
 READ_ONLY_ANNOTATIONS = ToolAnnotations(
     read_only_hint=True,
     destructive_hint=False,
     idempotent_hint=True,
-    open_world_hint=False,
-)
-CREATE_ANNOTATIONS = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=False,
-    idempotent_hint=False,
     open_world_hint=False,
 )
 WRITE_MUTATION_ANNOTATIONS = ToolAnnotations(
@@ -74,9 +90,10 @@ WRITE_MUTATION_ANNOTATIONS = ToolAnnotations(
 )
 
 # Scope requirements used to dynamically filter tools/list and resources/list per API Key.
-# A tuple means "any of these scopes" (e.g. unified_search requires at least one read scope).
+# A tuple means "any of these scopes": the tool itself then checks the scope of the module it touches.
+CONTENT_READ_SCOPES = ("notes:read", "todos:read", "tasks:read")
 TOOL_REQUIRED_SCOPES: dict[str, str | tuple[str, ...]] = {
-    "unified_search": ("notes:read", "todos:read", "tasks:read", "memories:read"),
+    "unified_search": (*CONTENT_READ_SCOPES, "memories:read"),
     "list_notes": "notes:read",
     "get_note": "notes:read",
     "manage_note": "notes:write",
@@ -84,16 +101,21 @@ TOOL_REQUIRED_SCOPES: dict[str, str | tuple[str, ...]] = {
     "list_todos": "todos:read",
     "manage_todo": "todos:write",
     "manage_todo_list": "todos:write",
-    "manage_todo_subtask": "todos:write",
     "query_tasks": "tasks:read",
     "manage_task": "tasks:write",
     "manage_task_project": "tasks:write",
-    "manage_task_column": "tasks:write",
-    "manage_task_subtask": "tasks:write",
+    "manage_subtask": ("todos:write", "tasks:write"),
     "get_memory_context": "memories:read",
     "list_memories": "memories:read",
     "manage_memory": "memories:write",
-    "promote_memory": "memories:write",
+    "list_files": CONTENT_READ_SCOPES,
+    "manage_file": ("notes:write", "todos:write", "tasks:write"),
+    "list_trash": (*CONTENT_READ_SCOPES, "memories:read"),
+    "list_people": (*CONTENT_READ_SCOPES, "friends:read"),
+    "manage_friend": "friends:write",
+    "manage_collaborator": "friends:write",
+    "query_account": "account:read",
+    "manage_account": "account:write",
 }
 
 RESOURCE_REQUIRED_SCOPES: dict[str, str] = {
@@ -113,16 +135,38 @@ def _actor_can_access(actor: ActorContext | None, req: str | tuple[str, ...] | N
     return actor.has_scope(req)
 
 
+def _compact_schema(node: Any) -> Any:
+    """Turn `anyOf: [X, null], default: null` into plain X; optional already means "may be omitted"."""
+    if isinstance(node, list):
+        return [_compact_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    result = {key: _compact_schema(value) for key, value in node.items()}
+    options = result.get("anyOf")
+    if isinstance(options, list) and len(options) == 2 and {"type": "null"} in options:
+        inner = next(option for option in options if option != {"type": "null"})
+        del result["anyOf"]
+        if result.get("default", ...) is None:
+            del result["default"]
+        result = {**inner, **result}
+    return result
+
+
+def _compact_tool(tool: MCPTool) -> MCPTool:
+    # Every tool returns a free-form object, so its output schema says nothing useful to an agent.
+    return tool.model_copy(
+        update={"input_schema": _compact_schema(tool.input_schema), "output_schema": None}
+    )
+
+
 class ScopedMCPServer(MCPServer):
-    """MCPServer subclass that dynamically filters tools/list and resources/list by API Key scopes."""
+    """MCPServer that filters tools and resources by API Key scopes and keeps tools/list small."""
 
     async def list_tools(self) -> list[MCPTool]:
         actor = current_mcp_actor.get()
         all_tools = await super().list_tools()
-        if actor is None:
-            return all_tools
         return [
-            tool
+            _compact_tool(tool)
             for tool in all_tools
             if _actor_can_access(actor, TOOL_REQUIRED_SCOPES.get(tool.name))
         ]
@@ -181,60 +225,148 @@ async def _mcp_session() -> AsyncIterator[AsyncSession]:
 mcp_server = ScopedMCPServer(
     name="Meow Memo",
     instructions=(
-        "Meow Memo 是一个多租户个人知识与效率工作台，包含 4 大模块：笔记（Notes）、待办（Todos）、类 Jira 项目看板（Tasks）与分层记忆（Memories）。"
-        "工具按「只读 / 写入」严格分离，并按当前 API Key 权限动态暴露：\n"
-        "- 对话开场：优先调用 get_memory_context 拉取长期偏好与近期上下文；调用 list_todos(view='today', today='YYYY-MM-DD') 查看今日待办；调用 query_tasks(mode='projects'|'board') 查看项目看板。\n"
-        "- 全局检索：unified_search 统一覆盖 notes / todos / tasks / memories（自动语义或关键词检索，并支持 note_group_id / memory_tier / tag 过滤）。\n"
-        "- 笔记：list_notes（可传 include_groups=True 获取分组树）/ get_note（附带公开分享状态 share）/ manage_note（create|update|delete|share|unshare）/ manage_note_group。\n"
-        "- 待办：list_todos（传 todo_id 查单条，传 include_lists=True 附带清单）/ manage_todo / manage_todo_list / manage_todo_subtask（支持 titles 批量加子任务）。\n"
-        "- 任务看板：query_tasks（mode=projects|board|list|detail）/ manage_task（create|update|move|delete）/ manage_task_project / manage_task_column / manage_task_subtask；所有项目/任务/泳道参数均同时支持 UUID 与可读标识（如项目 Key 'MEOW'、任务编号 'MEOW-3'、泳道名 '评审中'）。\n"
-        "- 记忆：get_memory_context / list_memories（传 memory_id 查单条）/ manage_memory（add|update|delete）/ promote_memory（提炼升级并保留溯源）。\n"
-        "- 好友协作：笔记、待办清单与任务看板默认包含好友共享内容（返回 is_shared_with_me / my_role / owner / assignee），严格遵守权限（viewer 只读、editor 可维护内容、owner 独有成员管理与容器删除）；记忆始终为个人私密不可共享。\n"
-        "- 清空关联字段约定：在 update 操作中传入空字符串 \"\" 可清空分组、清单、截止日期或解除关联笔记。"
+        "Meow Memo 是个人知识与效率工作台：笔记 notes、待办 todos、项目看板 tasks、分层记忆 memories，外加附件、回收站与好友协作。"
+        "工具列表按当前 API Key 的 Scope 过滤，某项能力没有对应工具即表示该 Key 未获授权。\n"
+        "按意图选工具：\n"
+        "- 对话开场 → get_memory_context；今天要做什么 → list_todos(view='today', today=用户本地日期)\n"
+        "- 只知道关键词、不确定在哪个模块 → unified_search，再用对应读取工具按 id 取全文\n"
+        "- 日常琐事、提醒 → 待办 todo；有项目 / 泳道 / 编号（如 MEOW-3）的工作 → 任务 task\n"
+        "- 子任务（检查项）→ manage_subtask，待办和任务通用\n"
+        "- 用户希望以后记住的偏好、事实 → manage_memory；成篇的内容 → manage_note\n"
+        "- 误删恢复 → list_trash 取 id，再用对应 manage_* 的 action='restore'\n"
+        "- 好友、协作成员、可指派的负责人 → list_people\n"
+        "- 用户信息、存储用量、操作日志、语义检索配置、API Key、平台管理 → query_account / manage_account\n"
+        "通用约定：\n"
+        "- manage_* 用 action 选择操作；update 只改传入的字段，可清空的字段传空字符串 \"\"。\n"
+        "- 所有内容的删除（含附件、子任务、泳道）都先进回收站，可用 restore 恢复。彻底删除与清空回收站只能由用户在网页端操作。\n"
+        "- 结果含好友共享内容（is_shared_with_me / my_role / owner）：viewer 只读，editor 可改内容，owner 才能管理成员和删除容器。记忆始终私密。\n"
+        "- 任务相关的 id 参数也接受可读标识：项目 Key（MEOW）、任务编号（MEOW-3）、泳道名（评审中）。"
     ),
 )
 
 
 # ---------------------------------------------------------------------------
-# Global Unified Search (1 tool)
+# Shared parameter types & helpers
+# ---------------------------------------------------------------------------
+
+# Which scope family guards each resource type (used by files, trash and collaboration tools).
+# Files are absent: they follow the record they belong to, see _file_scopes.
+RESOURCE_SCOPE_FAMILY: dict[str, str] = {
+    "note": "notes",
+    "note_group": "notes",
+    "todo": "todos",
+    "todo_list": "todos",
+    "task": "tasks",
+    "task_project": "tasks",
+    "task_column": "tasks",
+    "todo_subtask": "todos",
+    "task_subtask": "tasks",
+    "memory": "memories",
+}
+
+Limit = Annotated[int, Field(description="每页条数，最大 200")]
+Offset = Annotated[int, Field(description="分页偏移；has_more 为真时加上 limit 继续取")]
+Tag = Annotated[str | None, Field(description="按单个标签精确过滤")]
+Tags = Annotated[list[str] | None, Field(description="标签；更新时整体替换")]
+Today = Annotated[
+    str | None, Field(description="用户本地日期 YYYY-MM-DD，用于判定今日 / 逾期，建议总是传入")
+]
+DueFrom = Annotated[str | None, Field(description="截止日期下限 YYYY-MM-DD（含）")]
+DueTo = Annotated[str | None, Field(description="截止日期上限 YYYY-MM-DD（含）")]
+DueDate = Annotated[str | None, Field(description="截止日期 YYYY-MM-DD；\"\" 清空")]
+LinkedNoteId = Annotated[str | None, Field(description="关联笔记 id；\"\" 解除关联")]
+AssigneeFilter = Annotated[
+    str | None, Field(description="按负责人过滤：用户 id，或 \"me\" 表示当前用户")
+]
+Assignee = Annotated[
+    str | None,
+    Field(description="负责人：成员用户 id（见 list_people）或 \"me\"；\"\" 取消指派"),
+]
+InitialSubtasks = Annotated[
+    list[str] | None, Field(description="仅 create：初始子任务标题；之后用 manage_subtask")
+]
+Color = Annotated[
+    str | None, Field(description="预设色名（如 red/amber/emerald/sky/violet/slate）或 #RRGGBB")
+]
+ProjectRef = Annotated[str | None, Field(description="项目 UUID 或 Key，如 MEOW")]
+TaskRef = Annotated[str | None, Field(description="任务 UUID 或编号，如 MEOW-3")]
+
+
+def _clean(value: str | None) -> str | None:
+    """Blank strings mean "clear this field" / "not provided"."""
+    return (value.strip() or None) if value is not None else None
+
+
+def _given(**fields: Any) -> dict[str, Any]:
+    """Keep only the arguments the caller actually passed, so updates stay partial."""
+    return {name: value for name, value in fields.items() if value is not None}
+
+
+def _need(value: str | None, message: str) -> str:
+    cleaned = _clean(value)
+    if cleaned is None:
+        raise ToolError(message)
+    return cleaned
+
+
+def _assignee(actor: ActorContext, value: str | None) -> str | None:
+    cleaned = _clean(value)
+    return actor.tenant_id if cleaned == "me" else cleaned
+
+
+def _page_args(limit: int, offset: int) -> dict[str, int]:
+    return {"limit": max(1, min(limit, 200)), "offset": max(0, offset)}
+
+
+def _dump(model: BaseModel) -> dict[str, Any]:
+    return model.model_dump(mode="json")
+
+
+def _reject_subtasks_on_update(subtasks: list[str] | None) -> None:
+    if subtasks is not None:
+        raise ToolError("subtasks 仅用于 action='create'；增改已有子任务请使用 manage_subtask")
+
+
+async def _restore(
+    db: AsyncSession, actor: ActorContext, resource_type: TrashResourceType, item_id: str
+) -> dict[str, Any]:
+    await trash_service.restore_trash_item(db, actor, resource_type, item_id)
+    return {"status": "restored", "resource_type": resource_type, "id": item_id}
+
+
+# ---------------------------------------------------------------------------
+# Search
 # ---------------------------------------------------------------------------
 
 
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def unified_search(
-    query: str,
-    scope: Literal["all", "notes", "todos", "tasks", "memories"] = "all",
-    tag: str | None = None,
-    note_group_id: str | None = None,
-    memory_tier: Literal["short", "mid", "long"] | None = None,
-    limit: int = 20,
+    query: Annotated[str, Field(description="关键词或自然语言问题")],
+    scope: Annotated[
+        Literal["all", "notes", "todos", "tasks", "memories"], Field(description="限定模块")
+    ] = "all",
+    tag: Tag = None,
+    note_group_id: Annotated[str | None, Field(description="仅搜索该笔记分组")] = None,
+    memory_tier: Annotated[
+        Literal["short", "mid", "long"] | None, Field(description="仅搜索该层级记忆")
+    ] = None,
+    limit: Annotated[int, Field(description="最多返回条数，最大 50")] = 20,
 ) -> dict[str, Any]:
-    """跨笔记、待办、任务与记忆统一检索（自动启用混合语义检索或降级关键词检索）；支持按 scope、tag、note_group_id、memory_tier 精准过滤，并自动累计命中记忆的访问次数。"""
-    allowed_scopes: set[str] | None = None
-    if scope == "notes":
-        actor = _require_actor("notes:read")
-    elif scope == "todos":
-        actor = _require_actor("todos:read")
-    elif scope == "tasks":
-        actor = _require_actor("tasks:read")
-    elif scope == "memories":
-        actor = _require_actor("memories:read")
-    else:
+    """全局搜索 search：按关键词或语义跨笔记、待办、任务、记忆查找。不确定内容在哪里时首选。返回摘要片段与 id；全文用 get_note，或 list_todos / query_tasks / list_memories 传 id 获取。"""
+    if scope == "all":
         actor = _require_actor()
         allowed_scopes = {
             name
-            for name, req_scope in (
-                ("notes", "notes:read"),
-                ("todos", "todos:read"),
-                ("tasks", "tasks:read"),
-                ("memories", "memories:read"),
-            )
-            if actor.has_scope(req_scope)
+            for name in ("notes", "todos", "tasks", "memories")
+            if actor.has_scope(f"{name}:read")
         }
         if not allowed_scopes:
             raise ToolError(
                 "当前 API Key 缺少读取权限（至少需要 notes:read / todos:read / tasks:read / memories:read 之一）"
             )
+    else:
+        actor = _require_actor(f"{scope}:read")
+        allowed_scopes = None
 
     async with _mcp_session() as db:
         res = await search_service.unified_search(
@@ -253,45 +385,57 @@ async def unified_search(
         mem_hit_ids = [h.id for h in res.hits if h.resource_type == "memory"]
         if mem_hit_ids:
             await memories_service.bump_memory_access(db, actor.tenant_id, mem_hit_ids)
-        return res.model_dump(mode="json")
+        return _dump(res)
 
 
 # ---------------------------------------------------------------------------
-# Notes & Groups Tools (4 tools)
+# Notes
 # ---------------------------------------------------------------------------
 
 
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def list_notes(
-    group_id: str | None = None,
-    tag: str | None = None,
-    q: str | None = None,
-    include_groups: bool = False,
-    limit: int = 50,
-    offset: int = 0,
+    view: Annotated[
+        Literal["all", "ungrouped", "public_shares"],
+        Field(description="ungrouped 仅未分组；public_shares 改为返回全部公开分享链接及访问量"),
+    ] = "all",
+    group_id: Annotated[str | None, Field(description="仅该分组内的笔记（不含子分组）")] = None,
+    tag: Tag = None,
+    q: Annotated[str | None, Field(description="标题 / 正文 / 标签包含的文字")] = None,
+    include_groups: Annotated[
+        bool, Field(description="附带完整的多级分组树 groups（查找分组 id 时使用）")
+    ] = False,
+    limit: Limit = 50,
+    offset: Offset = 0,
 ) -> dict[str, Any]:
-    """分页列出笔记摘要（返回 items / total / limit / offset / has_more）；传 include_groups=True 可一并返回完整多级分组树 groups。"""
+    """浏览笔记 notes 列表与分组 folder 树，或查看已公开分享的笔记。只返回摘要，正文用 get_note。"""
     actor = _require_actor("notes:read")
     async with _mcp_session() as db:
+        if view == "public_shares":
+            shares = await note_shares_service.list_my_shares(db, actor.tenant_id)
+            return {"shares": [_dump(s) for s in shares], "total": len(shares)}
+
         page = await notes_service.list_notes_page(
             db,
             tenant_id=actor.tenant_id,
-            group_id=group_id,
+            group_id=_clean(group_id),
+            ungrouped_only=view == "ungrouped",
             tag=tag,
             q=q,
-            limit=max(1, min(limit, 200)),
-            offset=max(0, offset),
+            **_page_args(limit, offset),
         )
-        payload = page.model_dump(mode="json")
+        payload = _dump(page)
         if include_groups:
             groups = await notes_service.list_group_tree(db, actor.tenant_id)
-            payload["groups"] = [g.model_dump(mode="json") for g in groups]
+            payload["groups"] = [_dump(g) for g in groups]
         return payload
 
 
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
-async def get_note(note_id: str) -> dict[str, Any]:
-    """按 ID 获取指定笔记的完整 Markdown 正文、元数据及公开分享配置 share（仅所有者可见公开分享配置）。"""
+async def get_note(
+    note_id: Annotated[str, Field(description="笔记 id")],
+) -> dict[str, Any]:
+    """读取一篇笔记的完整 Markdown 正文、标签、version 及公开分享状态 share。附件用 list_files 查看。"""
     actor = _require_actor("notes:read")
     async with _mcp_session() as db:
         note = await notes_service.get_note(db, actor.tenant_id, note_id)
@@ -300,84 +444,91 @@ async def get_note(note_id: str) -> dict[str, Any]:
             if note.my_role == "owner"
             else None
         )
-        payload = note.model_dump(mode="json")
-        payload["share"] = share.model_dump(mode="json") if share else None
-        return payload
+        return {**_dump(note), "share": _dump(share) if share else None}
 
 
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
 async def manage_note(
-    action: Literal["create", "update", "delete", "share", "unshare"],
-    note_id: str | None = None,
-    title: str | None = None,
-    content: str | None = None,
-    append_content: str | None = None,
-    group_id: str | None = None,
-    tags: list[str] | None = None,
-    is_pinned: bool | None = None,
-    expires_in_days: int | None = None,
-    password: str | None = None,
-    show_author: bool | None = None,
-    regenerate_token: bool = False,
+    action: Annotated[
+        Literal["create", "update", "delete", "restore", "share", "unshare"],
+        Field(description="create 需 title；其余需 note_id"),
+    ],
+    note_id: Annotated[str | None, Field(description="笔记 id")] = None,
+    title: Annotated[str | None, Field(description="标题")] = None,
+    content: Annotated[
+        str | None, Field(description="完整 Markdown 正文；update 时会覆盖全文")
+    ] = None,
+    append_content: Annotated[
+        str | None, Field(description="仅 update：追加到正文末尾，无需重传全文")
+    ] = None,
+    group_id: Annotated[str | None, Field(description="所属分组 id；\"\" 移回根目录")] = None,
+    tags: Tags = None,
+    is_pinned: Annotated[bool | None, Field(description="是否置顶")] = None,
+    expected_version: Annotated[
+        int | None,
+        Field(description="仅 update：get_note 返回的 version；他人已改动时报冲突而不覆盖"),
+    ] = None,
+    expires_in_days: Annotated[
+        int | None, Field(description="仅 share：链接有效天数；0 为永久")
+    ] = None,
+    password: Annotated[str | None, Field(description="仅 share：访问密码；\"\" 取消")] = None,
+    show_author: Annotated[bool | None, Field(description="仅 share：是否显示作者")] = None,
+    regenerate_token: Annotated[
+        bool, Field(description="仅 share：更换链接，旧链接失效")
+    ] = False,
 ) -> dict[str, Any]:
-    """创建、更新、软删除或公开分享笔记：action='create' 新建（需 title）；'update' 更新（需 note_id，支持 append_content 追加，传 group_id=\"\" 移回根目录）；'delete' 软删除入回收站；'share' 开启或更新免登录公开只读分享链接（返回 share_path，可选 expires_in_days/password/show_author/regenerate_token）；'unshare' 关闭公开分享。"""
+    """新建、编辑、追加、移动、删除、恢复笔记 note，或开启 / 关闭公开分享链接（share 对任何持链接者公开，返回 share_path）。只与指定好友共享请用 manage_collaborator。"""
     actor = _require_actor("notes:write")
     async with _mcp_session() as db:
         if action == "create":
-            if not title or not title.strip():
-                raise ToolError("创建笔记必须提供 title")
             note = await notes_service.create_note(
                 db,
                 actor,
                 NoteCreate(
-                    title=title,
+                    title=_need(title, "创建笔记必须提供 title"),
                     content=content or "",
-                    note_type="md",
-                    group_id=group_id.strip() or None if group_id is not None else None,
+                    group_id=_clean(group_id),
                     tags=tags or [],
                     is_pinned=bool(is_pinned),
                 ),
             )
-            return note.model_dump(mode="json")
+            return _dump(note)
 
-        if not note_id:
-            raise ToolError(f"action='{action}' 必须提供 note_id")
+        note_id = _need(note_id, f"action='{action}' 必须提供 note_id")
 
-        if action == "share":
-            share_fields: dict[str, Any] = {"is_enabled": True, "regenerate_token": regenerate_token}
-            if expires_in_days is not None:
-                share_fields["expires_in_days"] = expires_in_days
-            if password is not None:
-                share_fields["password"] = password
-            if show_author is not None:
-                share_fields["show_author"] = show_author
-            share = await note_shares_service.upsert_note_share(
-                db, actor, note_id, NoteShareUpdate(**share_fields)
+        if action in ("share", "unshare"):
+            data = (
+                NoteShareUpdate(
+                    is_enabled=True,
+                    regenerate_token=regenerate_token,
+                    **_given(
+                        expires_in_days=expires_in_days,
+                        password=password,
+                        show_author=show_author,
+                    ),
+                )
+                if action == "share"
+                else NoteShareUpdate(is_enabled=False)
             )
-            return share.model_dump(mode="json")
-
-        if action == "unshare":
-            share = await note_shares_service.upsert_note_share(
-                db, actor, note_id, NoteShareUpdate(is_enabled=False)
-            )
-            return share.model_dump(mode="json")
+            return _dump(await note_shares_service.upsert_note_share(db, actor, note_id, data))
 
         if action == "update":
-            fields: dict[str, Any] = {}
-            if title is not None:
-                fields["title"] = title
-            if content is not None:
-                fields["content"] = content
+            fields = _given(
+                title=title,
+                content=content,
+                tags=tags,
+                is_pinned=is_pinned,
+                expected_version=expected_version,
+            )
             if group_id is not None:
-                fields["group_id"] = group_id.strip() or None
-            if tags is not None:
-                fields["tags"] = tags
-            if is_pinned is not None:
-                fields["is_pinned"] = is_pinned
+                fields["group_id"] = _clean(group_id)
             note = await notes_service.update_note(
                 db, actor, note_id, NoteUpdate(**fields), append_content=append_content
             )
-            return note.model_dump(mode="json")
+            return _dump(note)
+
+        if action == "restore":
+            return await _restore(db, actor, "note", note_id)
 
         await notes_service.soft_delete_note(db, actor, note_id)
         return {"status": "soft_deleted", "note_id": note_id}
@@ -385,85 +536,96 @@ async def manage_note(
 
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
 async def manage_note_group(
-    action: Literal["create", "update", "delete"],
-    group_id: str | None = None,
-    name: str | None = None,
-    parent_id: str | None = None,
-    sort_order: int | None = None,
+    action: Annotated[
+        Literal["create", "update", "delete", "restore"],
+        Field(description="create 需 name；其余需 group_id"),
+    ],
+    group_id: Annotated[str | None, Field(description="分组 id")] = None,
+    name: Annotated[str | None, Field(description="分组名称")] = None,
+    parent_id: Annotated[str | None, Field(description="上级分组 id；\"\" 移回根目录")] = None,
+    sort_order: Annotated[int | None, Field(description="同级排序，小的在前")] = None,
+    delete_notes: Annotated[
+        bool, Field(description="仅 delete：组内笔记一并移入回收站；默认保留并移回根目录")
+    ] = False,
 ) -> dict[str, Any]:
-    """管理笔记分组文件夹：action='create' 新建（需 name，可选 parent_id）；'update' 重命名/移动/排序（需 group_id，传 parent_id=\"\" 移回根目录）；'delete' 软删除（需 group_id，组内笔记移回根目录）。"""
+    """新建、重命名、移动、删除、恢复笔记分组（文件夹 folder）。查看分组树用 list_notes(include_groups=true)。"""
     actor = _require_actor("notes:write")
     async with _mcp_session() as db:
         if action == "create":
-            if not name or not name.strip():
-                raise ToolError("创建分组必须提供 name")
             group = await notes_service.create_group(
                 db,
                 actor,
                 NoteGroupCreate(
-                    name=name,
-                    parent_id=parent_id.strip() or None if parent_id is not None else None,
+                    name=_need(name, "创建分组必须提供 name"),
+                    parent_id=_clean(parent_id),
                     sort_order=sort_order or 0,
                 ),
             )
-            return group.model_dump(mode="json")
+            return _dump(group)
 
-        if not group_id:
-            raise ToolError(f"action='{action}' 必须提供 group_id")
+        group_id = _need(group_id, f"action='{action}' 必须提供 group_id")
 
         if action == "update":
-            fields: dict[str, Any] = {}
-            if name is not None:
-                fields["name"] = name
+            fields = _given(name=name, sort_order=sort_order)
             if parent_id is not None:
-                fields["parent_id"] = parent_id.strip() or None
-            if sort_order is not None:
-                fields["sort_order"] = sort_order
-            group = await notes_service.update_group(db, actor, group_id, NoteGroupUpdate(**fields))
-            return group.model_dump(mode="json")
+                fields["parent_id"] = _clean(parent_id)
+            return _dump(
+                await notes_service.update_group(db, actor, group_id, NoteGroupUpdate(**fields))
+            )
 
-        await notes_service.delete_group(db, actor, group_id)
-        return {"status": "soft_deleted", "group_id": group_id}
+        if action == "restore":
+            return await _restore(db, actor, "note_group", group_id)
+
+        await notes_service.delete_group(db, actor, group_id, delete_notes=delete_notes)
+        return {"status": "soft_deleted", "group_id": group_id, "delete_notes": delete_notes}
 
 
 # ---------------------------------------------------------------------------
-# Todos & Lists Tools (4 tools)
+# Todos
 # ---------------------------------------------------------------------------
 
 
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def list_todos(
-    todo_id: str | None = None,
-    view: Literal["inbox", "today", "upcoming", "all", "completed"] = "all",
-    list_id: str | None = None,
-    priority: Literal["low", "medium", "high"] | None = None,
-    tag: str | None = None,
-    q: str | None = None,
-    include_completed: bool = False,
-    overdue_only: bool = False,
-    due_from: str | None = None,
-    due_to: str | None = None,
-    today: str | None = None,
-    include_lists: bool = False,
-    limit: int = 50,
-    offset: int = 0,
+    todo_id: Annotated[str | None, Field(description="传入则只返回该条详情，忽略其他条件")] = None,
+    view: Annotated[
+        Literal["inbox", "today", "upcoming", "all", "completed"],
+        Field(description="inbox 未归类；today 今日到期及逾期；upcoming 今日之后；completed 已完成"),
+    ] = "all",
+    list_id: Annotated[str | None, Field(description="仅该清单")] = None,
+    priority: Annotated[
+        Literal["low", "medium", "high"] | None, Field(description="优先级")
+    ] = None,
+    assignee_user_id: AssigneeFilter = None,
+    tag: Tag = None,
+    q: Annotated[str | None, Field(description="标题 / 描述 / 标签 / 子任务包含的文字")] = None,
+    include_completed: Annotated[bool, Field(description="view='all' 时包含已完成")] = False,
+    overdue_only: Annotated[bool, Field(description="仅逾期未完成")] = False,
+    due_from: DueFrom = None,
+    due_to: DueTo = None,
+    today: Today = None,
+    include_lists: Annotated[
+        bool, Field(description="附带全部清单 lists（查找清单 id 时使用）")
+    ] = False,
+    limit: Limit = 50,
+    offset: Offset = 0,
 ) -> dict[str, Any]:
-    """查询待办事项：传 todo_id 直接返回单条完整详情；不传则分页返回列表（含 list_name、子任务与 counts）。view='inbox' 对应「未归类」；list_id 可与 view / overdue_only / due_from / due_to 组合；传 include_lists=True 一并返回全部自定义清单 lists；建议传用户本地日期 today（YYYY-MM-DD）。"""
+    """查询个人待办 todos（含子任务、清单名、各视图计数 counts），例如今日待办、逾期、某清单或指派给我的事项。项目看板任务用 query_tasks。"""
     actor = _require_actor("todos:read")
     parsed_today = _parse_optional_date(today)
     async with _mcp_session() as db:
-        if todo_id and todo_id.strip():
-            item = await todos_service.get_todo(
-                db, actor.tenant_id, todo_id.strip(), today=parsed_today
+        if single_id := _clean(todo_id):
+            return _dump(
+                await todos_service.get_todo(db, actor.tenant_id, single_id, today=parsed_today)
             )
-            return item.model_dump(mode="json")
 
         page = await todos_service.list_todos_page(
             db,
             tenant_id=actor.tenant_id,
             view=view,
-            list_id=list_id.strip() or None if list_id is not None else None,
+            list_id=_clean(list_id),
             priority=priority,
+            assignee_user_id=_assignee(actor, assignee_user_id),
             tag=tag,
             q=q,
             include_completed=include_completed,
@@ -471,75 +633,81 @@ async def list_todos(
             due_from=_parse_optional_date(due_from),
             due_to=_parse_optional_date(due_to),
             today=parsed_today,
-            limit=max(1, min(limit, 200)),
-            offset=max(0, offset),
+            **_page_args(limit, offset),
         )
-        payload = page.model_dump(mode="json")
+        payload = _dump(page)
         if include_lists:
             lists = await todos_service.list_todo_lists(db, actor.tenant_id)
-            payload["lists"] = [lst.model_dump(mode="json") for lst in lists]
+            payload["lists"] = [_dump(lst) for lst in lists]
         return payload
 
 
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
 async def manage_todo(
-    action: Literal["create", "update", "delete"],
-    todo_id: str | None = None,
-    title: str | None = None,
-    description: str | None = None,
-    is_completed: bool | None = None,
-    priority: Literal["low", "medium", "high"] | None = None,
-    due_date: str | None = None,
-    list_id: str | None = None,
-    tags: list[str] | None = None,
-    subtasks: list[str] | None = None,
-    linked_note_id: str | None = None,
+    action: Annotated[
+        Literal["create", "update", "delete", "restore"],
+        Field(description="create 需 title；其余需 todo_id"),
+    ],
+    todo_id: Annotated[str | None, Field(description="待办 id")] = None,
+    title: Annotated[str | None, Field(description="标题")] = None,
+    description: Annotated[str | None, Field(description="详细描述")] = None,
+    is_completed: Annotated[
+        bool | None, Field(description="仅 update：true 完成，false 重新打开")
+    ] = None,
+    priority: Annotated[
+        Literal["low", "medium", "high"] | None, Field(description="优先级，默认 medium")
+    ] = None,
+    due_date: DueDate = None,
+    list_id: Annotated[str | None, Field(description="所属清单 id；\"\" 移到未归类")] = None,
+    tags: Tags = None,
+    subtasks: InitialSubtasks = None,
+    linked_note_id: LinkedNoteId = None,
+    assignee_user_id: Assignee = None,
 ) -> dict[str, Any]:
-    """创建、更新或软删除待办：action='create' 新建（需 title，可一次传 subtasks/due_date/list_id/linked_note_id）；'update' 更新或勾选完成（需 todo_id，传 \"\" 可清空 due_date/list_id/linked_note_id）；'delete' 软删除入回收站（需 todo_id）。"""
+    """新建、完成（勾选）、编辑、指派、删除、恢复个人待办 todo / 提醒事项。"""
     actor = _require_actor("todos:write")
     async with _mcp_session() as db:
         if action == "create":
-            if not title or not title.strip():
-                raise ToolError("创建待办必须提供 title")
             item = await todos_service.create_todo(
                 db,
                 actor,
                 TodoCreate(
-                    title=title,
+                    title=_need(title, "创建待办必须提供 title"),
                     description=description or "",
                     priority=priority or "medium",
                     due_date=_parse_optional_date(due_date),
-                    list_id=list_id.strip() or None if list_id is not None else None,
+                    list_id=_clean(list_id),
                     tags=tags or [],
                     subtasks=subtasks or [],
-                    linked_note_id=linked_note_id.strip() or None if linked_note_id is not None else None,
+                    linked_note_id=_clean(linked_note_id),
+                    assignee_user_id=_assignee(actor, assignee_user_id),
                 ),
             )
-            return item.model_dump(mode="json")
+            return _dump(item)
 
-        if not todo_id:
-            raise ToolError(f"action='{action}' 必须提供 todo_id")
+        todo_id = _need(todo_id, f"action='{action}' 必须提供 todo_id")
 
         if action == "update":
-            fields: dict[str, Any] = {}
-            if title is not None:
-                fields["title"] = title
-            if description is not None:
-                fields["description"] = description
-            if is_completed is not None:
-                fields["is_completed"] = is_completed
-            if priority is not None:
-                fields["priority"] = priority
+            _reject_subtasks_on_update(subtasks)
+            fields = _given(
+                title=title,
+                description=description,
+                is_completed=is_completed,
+                priority=priority,
+                tags=tags,
+            )
             if due_date is not None:
                 fields["due_date"] = _parse_optional_date(due_date)
             if list_id is not None:
-                fields["list_id"] = list_id.strip() or None
-            if tags is not None:
-                fields["tags"] = tags
+                fields["list_id"] = _clean(list_id)
             if linked_note_id is not None:
-                fields["linked_note_id"] = linked_note_id.strip() or None
-            item = await todos_service.update_todo(db, actor, todo_id, TodoUpdate(**fields))
-            return item.model_dump(mode="json")
+                fields["linked_note_id"] = _clean(linked_note_id)
+            if assignee_user_id is not None:
+                fields["assignee_user_id"] = _assignee(actor, assignee_user_id)
+            return _dump(await todos_service.update_todo(db, actor, todo_id, TodoUpdate(**fields)))
+
+        if action == "restore":
+            return await _restore(db, actor, "todo", todo_id)
 
         await todos_service.soft_delete_todo(db, actor, todo_id)
         return {"status": "soft_deleted", "todo_id": todo_id}
@@ -547,243 +715,219 @@ async def manage_todo(
 
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
 async def manage_todo_list(
-    action: Literal["create", "update", "delete"],
-    list_id: str | None = None,
-    name: str | None = None,
-    color: str | None = None,
-    sort_order: int | None = None,
-    delete_todos: bool = False,
+    action: Annotated[
+        Literal["create", "update", "delete", "restore"],
+        Field(description="create 需 name；其余需 list_id"),
+    ],
+    list_id: Annotated[str | None, Field(description="清单 id")] = None,
+    name: Annotated[str | None, Field(description="清单名称")] = None,
+    color: Color = None,
+    sort_order: Annotated[int | None, Field(description="排序，小的在前")] = None,
+    delete_todos: Annotated[
+        bool, Field(description="仅 delete：清单内待办一并移入回收站；默认保留到未归类")
+    ] = False,
 ) -> dict[str, Any]:
-    """管理自定义待办清单：action='create' 新建（需 name，color 支持 18 种预设色名或 #RRGGBB）；'update' 修改名称/颜色/排序（需 list_id）；'delete' 软删除（需 list_id，delete_todos=False 时待办保留在「未归类」）。"""
+    """新建、重命名、改色、删除、恢复待办清单（待办的分类容器）。查看清单用 list_todos(include_lists=true)。"""
     actor = _require_actor("todos:write")
     async with _mcp_session() as db:
         if action == "create":
-            if not name or not name.strip():
-                raise ToolError("创建清单必须提供 name")
             lst = await todos_service.create_todo_list(
                 db,
                 actor,
-                TodoListCreate(name=name, color=color, sort_order=sort_order or 0),
+                TodoListCreate(
+                    name=_need(name, "创建清单必须提供 name"),
+                    color=color,
+                    sort_order=sort_order or 0,
+                ),
             )
-            return lst.model_dump(mode="json")
+            return _dump(lst)
 
-        if not list_id:
-            raise ToolError(f"action='{action}' 必须提供 list_id")
+        list_id = _need(list_id, f"action='{action}' 必须提供 list_id")
 
         if action == "update":
-            fields: dict[str, Any] = {}
-            if name is not None:
-                fields["name"] = name
+            fields = _given(name=name, sort_order=sort_order)
             if color is not None:
-                fields["color"] = color.strip() or None
-            if sort_order is not None:
-                fields["sort_order"] = sort_order
-            lst = await todos_service.update_todo_list(db, actor, list_id, TodoListUpdate(**fields))
-            return lst.model_dump(mode="json")
+                fields["color"] = _clean(color)
+            return _dump(
+                await todos_service.update_todo_list(db, actor, list_id, TodoListUpdate(**fields))
+            )
+
+        if action == "restore":
+            return await _restore(db, actor, "todo_list", list_id)
 
         await todos_service.delete_todo_list(db, actor, list_id, delete_todos=delete_todos)
         return {"status": "soft_deleted", "list_id": list_id, "delete_todos": delete_todos}
 
 
-@mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
-async def manage_todo_subtask(
-    todo_id: str,
-    action: Literal["add", "update", "delete"],
-    subtask_id: str | None = None,
-    title: str | None = None,
-    titles: list[str] | None = None,
-    is_completed: bool | None = None,
-) -> dict[str, Any]:
-    """管理指定待办的子任务：action='add' 支持单条（title）或批量（titles）新增；'update' 更新名称或勾选状态（需 subtask_id）；'delete' 永久删除子任务（需 subtask_id）。"""
-    actor = _require_actor("todos:write")
-    async with _mcp_session() as db:
-        if action == "add":
-            if titles is not None:
-                batch_titles = list(titles)
-                if title and title.strip():
-                    batch_titles.insert(0, title.strip())
-                created = await todos_service.create_subtasks_batch(
-                    db, actor, todo_id, batch_titles
-                )
-                return {
-                    "todo_id": todo_id,
-                    "created": [s.model_dump(mode="json") for s in created],
-                    "count": len(created),
-                }
-            if not title or not title.strip():
-                raise ToolError("新增子任务必须提供 title 或 titles")
-            sub = await todos_service.create_subtask(
-                db, actor, todo_id, TodoSubtaskCreate(title=title.strip())
-            )
-            return sub.model_dump(mode="json")
-        if not subtask_id:
-            raise ToolError(f"action='{action}' 必须提供 subtask_id")
-        if action == "update":
-            fields: dict[str, Any] = {}
-            if title is not None:
-                fields["title"] = title
-            if is_completed is not None:
-                fields["is_completed"] = is_completed
-            sub = await todos_service.update_subtask(
-                db, actor, todo_id, subtask_id, TodoSubtaskUpdate(**fields)
-            )
-            return sub.model_dump(mode="json")
-        await todos_service.delete_subtask(db, actor, todo_id, subtask_id)
-        return {"status": "deleted", "todo_id": todo_id, "subtask_id": subtask_id}
-
-
 # ---------------------------------------------------------------------------
-# Jira-Style Task Projects, Swimlanes, Tasks & Subtasks Tools (5 tools)
+# Task boards
 # ---------------------------------------------------------------------------
 
 
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def query_tasks(
-    mode: Literal["projects", "board", "list", "detail"] = "list",
-    project_id: str | None = None,
-    task_id: str | None = None,
-    column_id: str | None = None,
-    category: Literal["todo", "in_progress", "done"] | None = None,
-    issue_type: Literal["task", "story", "bug", "epic"] | None = None,
-    priority: Literal["low", "medium", "high", "urgent"] | None = None,
-    tag: str | None = None,
-    q: str | None = None,
-    overdue_only: bool = False,
-    due_from: str | None = None,
-    due_to: str | None = None,
-    today: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    mode: Annotated[
+        Literal["projects", "board", "list", "detail"],
+        Field(
+            description="projects 全部项目及泳道；board 单个项目看板（需 project_id）；list 按条件跨项目分页；detail 单条任务（需 task_id）"
+        ),
+    ] = "list",
+    project_id: ProjectRef = None,
+    task_id: TaskRef = None,
+    column_id: Annotated[str | None, Field(description="仅 list：泳道 UUID 或名称")] = None,
+    category: Annotated[
+        Literal["todo", "in_progress", "done"] | None,
+        Field(description="仅 list：泳道状态分类；查未完成时分别查 todo 与 in_progress"),
+    ] = None,
+    issue_type: Annotated[
+        Literal["task", "story", "bug", "epic"] | None, Field(description="任务类型")
+    ] = None,
+    priority: Annotated[
+        Literal["low", "medium", "high", "urgent"] | None, Field(description="优先级")
+    ] = None,
+    assignee_user_id: AssigneeFilter = None,
+    tag: Tag = None,
+    q: Annotated[str | None, Field(description="标题 / 描述 / 标签 / 编号包含的文字")] = None,
+    overdue_only: Annotated[bool, Field(description="仅 list：仅逾期未完成")] = False,
+    due_from: DueFrom = None,
+    due_to: DueTo = None,
+    today: Today = None,
+    limit: Limit = 50,
+    offset: Offset = 0,
 ) -> dict[str, Any]:
-    """统一只读查询任务模块：mode='projects' 列出全部项目与泳道；mode='board' 获取指定项目看板（需 project_id，支持 UUID 或项目 Key 如 MEOW）；mode='detail' 查单条任务详情（需 task_id，支持 UUID 或编号如 MEOW-3）；mode='list' 跨项目/按条件分页查询（column_id 支持 UUID 或泳道名）。"""
+    """查询项目看板任务 tasks（Jira 风格 issue / kanban）：项目列表、看板进度、按条件筛选、单条详情。日常个人待办用 list_todos。"""
     actor = _require_actor("tasks:read")
     parsed_today = _parse_optional_date(today)
     async with _mcp_session() as db:
         if mode == "projects":
             projects = await tasks_service.list_projects(db, actor.tenant_id)
-            return {"projects": [p.model_dump(mode="json") for p in projects]}
+            return {"projects": [_dump(p) for p in projects]}
 
-        if mode == "detail" or (task_id and task_id.strip()):
-            if not task_id or not task_id.strip():
-                raise ToolError("mode='detail' 必须提供 task_id（UUID 或编号如 MEOW-3）")
-            item = await tasks_service.get_task(
-                db, actor.tenant_id, task_id.strip(), today=parsed_today
+        if mode == "detail" or _clean(task_id):
+            ref = _need(task_id, "mode='detail' 必须提供 task_id（UUID 或编号如 MEOW-3）")
+            return _dump(
+                await tasks_service.get_task(db, actor.tenant_id, ref, today=parsed_today)
             )
-            return item.model_dump(mode="json")
 
+        filters: dict[str, Any] = {
+            "issue_type": issue_type,
+            "priority": priority,
+            "assignee_user_id": _assignee(actor, assignee_user_id),
+            "tag": tag,
+            "q": q,
+            "today": parsed_today,
+        }
         if mode == "board":
-            if not project_id or not project_id.strip():
-                raise ToolError("mode='board' 必须提供 project_id（UUID 或项目 Key 如 MEOW）")
             board = await tasks_service.get_project_board(
                 db,
                 tenant_id=actor.tenant_id,
-                project_id=project_id.strip(),
-                issue_type=issue_type,
-                priority=priority,
-                tag=tag,
-                q=q,
-                today=parsed_today,
+                project_id=_need(
+                    project_id, "mode='board' 必须提供 project_id（UUID 或项目 Key 如 MEOW）"
+                ),
+                **filters,
             )
-            return board.model_dump(mode="json")
+            return _dump(board)
 
         page = await tasks_service.list_tasks_page(
             db,
             tenant_id=actor.tenant_id,
-            project_id=project_id.strip() or None if project_id is not None else None,
-            column_id=column_id.strip() or None if column_id is not None else None,
+            project_id=_clean(project_id),
+            column_id=_clean(column_id),
             category=category,
-            issue_type=issue_type,
-            priority=priority,
-            tag=tag,
-            q=q,
             overdue_only=overdue_only,
             due_from=_parse_optional_date(due_from),
             due_to=_parse_optional_date(due_to),
-            today=parsed_today,
-            limit=max(1, min(limit, 200)),
-            offset=max(0, offset),
+            **filters,
+            **_page_args(limit, offset),
         )
-        return page.model_dump(mode="json")
+        return _dump(page)
 
 
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
 async def manage_task(
-    action: Literal["create", "update", "move", "delete"],
-    project_id: str | None = None,
-    task_id: str | None = None,
-    column_id: str | None = None,
-    target_column_id: str | None = None,
-    target_index: int | None = None,
-    issue_type: Literal["task", "story", "bug", "epic"] | None = None,
-    title: str | None = None,
-    description: str | None = None,
-    priority: Literal["low", "medium", "high", "urgent"] | None = None,
-    due_date: str | None = None,
-    tags: list[str] | None = None,
-    subtasks: list[str] | None = None,
-    linked_note_id: str | None = None,
+    action: Annotated[
+        Literal["create", "update", "move", "delete", "restore"],
+        Field(description="create 需 project_id + title；move 需 task_id + column_id；其余需 task_id"),
+    ],
+    task_id: Annotated[
+        str | None, Field(description="任务 UUID 或编号，如 MEOW-3；restore 仅支持 UUID")
+    ] = None,
+    project_id: ProjectRef = None,
+    column_id: Annotated[
+        str | None, Field(description="所在 / 目标泳道的 UUID 或名称；create 默认首个泳道")
+    ] = None,
+    target_index: Annotated[
+        int | None, Field(description="move / update：在泳道内的位置，0 为最前；默认排到末尾")
+    ] = None,
+    issue_type: Annotated[
+        Literal["task", "story", "bug", "epic"] | None, Field(description="任务类型，默认 task")
+    ] = None,
+    title: Annotated[str | None, Field(description="标题")] = None,
+    description: Annotated[str | None, Field(description="详细描述")] = None,
+    priority: Annotated[
+        Literal["low", "medium", "high", "urgent"] | None,
+        Field(description="优先级，默认 medium"),
+    ] = None,
+    due_date: DueDate = None,
+    tags: Tags = None,
+    subtasks: InitialSubtasks = None,
+    linked_note_id: LinkedNoteId = None,
+    assignee_user_id: Assignee = None,
 ) -> dict[str, Any]:
-    """创建、更新、跨泳道移动或软删除任务（project_id 支持 UUID/项目 Key 如 MEOW；task_id 支持 UUID/编号如 MEOW-3；column_id/target_column_id 支持 UUID/泳道名如 评审中）：action='create' 新建（需 project_id、title）；'update' 修改字段（需 task_id，传 \"\" 清空 due_date/linked_note_id）；'move' 移动到泳道并排序（需 task_id、target_column_id 或 column_id，可选 target_index）；'delete' 软删除（需 task_id）。"""
+    """新建、编辑、指派、移动泳道（变更状态）、删除、恢复项目看板任务 task / issue / bug。标记完成即 move 到 done 类泳道。"""
     actor = _require_actor("tasks:write")
     async with _mcp_session() as db:
         if action == "create":
-            if not project_id or not project_id.strip():
-                raise ToolError("创建任务必须提供 project_id（UUID 或项目 Key 如 MEOW）")
-            if not title or not title.strip():
-                raise ToolError("创建任务必须提供 title")
             item = await tasks_service.create_task(
                 db,
                 actor,
                 TaskCreate(
-                    project_id=project_id.strip(),
-                    column_id=column_id.strip() or None if column_id is not None else None,
+                    project_id=_need(
+                        project_id, "创建任务必须提供 project_id（UUID 或项目 Key 如 MEOW）"
+                    ),
+                    column_id=_clean(column_id),
                     issue_type=issue_type or "task",
-                    title=title,
+                    title=_need(title, "创建任务必须提供 title"),
                     description=description or "",
                     priority=priority or "medium",
                     due_date=_parse_optional_date(due_date),
                     tags=tags or [],
                     subtasks=subtasks or [],
-                    linked_note_id=linked_note_id.strip() or None if linked_note_id is not None else None,
+                    linked_note_id=_clean(linked_note_id),
+                    assignee_user_id=_assignee(actor, assignee_user_id),
                 ),
             )
-            return item.model_dump(mode="json")
+            return _dump(item)
 
-        if not task_id or not task_id.strip():
-            raise ToolError(f"action='{action}' 必须提供 task_id（UUID 或编号如 MEOW-3）")
+        task_id = _need(task_id, f"action='{action}' 必须提供 task_id（UUID 或编号如 MEOW-3）")
 
         if action == "move":
-            dest_col = (target_column_id or column_id or "").strip()
-            if not dest_col:
-                raise ToolError("action='move' 必须提供 target_column_id（UUID 或泳道名称）")
+            dest = _need(column_id, "action='move' 必须提供 column_id（目标泳道 UUID 或名称）")
             item = await tasks_service.move_task(
                 db,
                 actor,
-                task_id.strip(),
-                TaskMoveRequest(target_column_id=dest_col, target_index=target_index),
+                task_id,
+                TaskMoveRequest(target_column_id=dest, target_index=target_index),
             )
-            return item.model_dump(mode="json")
+            return _dump(item)
 
         if action == "update":
-            fields: dict[str, Any] = {}
-            dest_col = target_column_id if target_column_id is not None else column_id
-            if dest_col is not None and dest_col.strip():
-                fields["column_id"] = dest_col.strip()
-            if issue_type is not None:
-                fields["issue_type"] = issue_type
-            if title is not None:
-                fields["title"] = title
-            if description is not None:
-                fields["description"] = description
-            if priority is not None:
-                fields["priority"] = priority
+            _reject_subtasks_on_update(subtasks)
+            fields = _given(
+                column_id=_clean(column_id),
+                issue_type=issue_type,
+                title=title,
+                description=description,
+                priority=priority,
+                tags=tags,
+            )
             if due_date is not None:
                 fields["due_date"] = _parse_optional_date(due_date)
-            if tags is not None:
-                fields["tags"] = tags
             if linked_note_id is not None:
-                fields["linked_note_id"] = linked_note_id.strip() or None
-            item = await tasks_service.update_task(db, actor, task_id.strip(), TaskUpdate(**fields))
+                fields["linked_note_id"] = _clean(linked_note_id)
+            if assignee_user_id is not None:
+                fields["assignee_user_id"] = _assignee(actor, assignee_user_id)
+            item = await tasks_service.update_task(db, actor, task_id, TaskUpdate(**fields))
             if target_index is not None:
                 item = await tasks_service.move_task(
                     db,
@@ -791,244 +935,262 @@ async def manage_task(
                     item.id,
                     TaskMoveRequest(target_column_id=item.column_id, target_index=target_index),
                 )
-            return item.model_dump(mode="json")
+            return _dump(item)
 
-        await tasks_service.soft_delete_task(db, actor, task_id.strip())
-        return {"status": "soft_deleted", "task_id": task_id.strip()}
+        if action == "restore":
+            return await _restore(db, actor, "task", task_id)
+
+        await tasks_service.soft_delete_task(db, actor, task_id)
+        return {"status": "soft_deleted", "task_id": task_id}
 
 
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
 async def manage_task_project(
-    action: Literal["create", "update", "delete"],
-    project_id: str | None = None,
-    name: str | None = None,
-    key: str | None = None,
-    description: str | None = None,
-    color: str | None = None,
-    columns: list[dict[str, Any]] | None = None,
+    action: Annotated[
+        Literal[
+            "create",
+            "update",
+            "delete",
+            "restore",
+            "create_column",
+            "update_column",
+            "delete_column",
+            "restore_column",
+            "reorder_columns",
+        ],
+        Field(description="create 需 name；其余需 project_id；*_column 操作泳道"),
+    ],
+    project_id: Annotated[
+        str | None, Field(description="项目 UUID 或 Key，如 MEOW；restore 仅支持 UUID")
+    ] = None,
+    name: Annotated[
+        str | None, Field(description="项目名称；create_column / update_column 时为泳道名称")
+    ] = None,
+    key: Annotated[
+        str | None, Field(description="项目 Key，2~10 位大写字母或数字；create 可省略自动生成")
+    ] = None,
+    description: Annotated[str | None, Field(description="项目简介")] = None,
+    color: Color = None,
+    columns: Annotated[
+        list[TaskColumnInput] | None,
+        Field(description="仅 create：自定义泳道；省略则建 待规划 / 进行中 / 评审中 / 已完成"),
+    ] = None,
+    column_id: Annotated[
+        str | None, Field(description="update_column / delete_column：泳道 UUID 或名称；restore_column 仅支持 UUID")
+    ] = None,
+    category: Annotated[
+        Literal["todo", "in_progress", "done"] | None,
+        Field(description="泳道状态分类；done 类泳道中的任务视为已完成"),
+    ] = None,
+    wip_limit: Annotated[int | None, Field(description="泳道在制品上限；0 清除")] = None,
+    target_column_id: Annotated[
+        str | None, Field(description="仅 delete_column：原有任务迁入的泳道 UUID 或名称")
+    ] = None,
+    column_ids: Annotated[
+        list[str] | None, Field(description="仅 reorder_columns：按新顺序排列的全部泳道")
+    ] = None,
 ) -> dict[str, Any]:
-    """管理任务看板项目（project_id 支持 UUID 或项目 Key 如 MEOW）：action='create' 新建（需 name，不传 columns 默认建 4 条泳道，也可自定义 columns 列表）；'update' 更新名称/Key/简介/标识色（需 project_id）；'delete' 软删除项目及任务入回收站（需 project_id）。"""
+    """新建、编辑、删除、恢复看板项目 project，以及增删改、恢复、重排其泳道 column / 状态列。查看项目与泳道用 query_tasks(mode='projects')。"""
     actor = _require_actor("tasks:write")
     async with _mcp_session() as db:
         if action == "create":
-            if not name or not name.strip():
-                raise ToolError("创建项目必须提供 name")
-            parsed_cols = [TaskColumnInput(**c) for c in columns] if columns is not None else None
             proj = await tasks_service.create_project(
                 db,
                 actor,
                 TaskProjectCreate(
-                    name=name,
+                    name=_need(name, "创建项目必须提供 name"),
                     key=key,
                     description=description or "",
                     color=color if color is not None else "violet",
-                    columns=parsed_cols,
+                    columns=columns,
                 ),
             )
-            return proj.model_dump(mode="json")
+            return _dump(proj)
 
-        if not project_id or not project_id.strip():
-            raise ToolError(f"action='{action}' 必须提供 project_id（UUID 或项目 Key）")
+        project_id = _need(project_id, f"action='{action}' 必须提供 project_id（UUID 或项目 Key）")
 
         if action == "update":
-            fields: dict[str, Any] = {}
-            if name is not None:
-                fields["name"] = name
-            if key is not None:
-                fields["key"] = key
-            if description is not None:
-                fields["description"] = description
+            fields = _given(name=name, key=key, description=description)
             if color is not None:
-                fields["color"] = color.strip() or None
-            proj = await tasks_service.update_project(
-                db, actor, project_id.strip(), TaskProjectUpdate(**fields)
+                fields["color"] = _clean(color)
+            return _dump(
+                await tasks_service.update_project(
+                    db, actor, project_id, TaskProjectUpdate(**fields)
+                )
             )
-            return proj.model_dump(mode="json")
 
-        await tasks_service.delete_project(db, actor, project_id.strip())
-        return {"status": "soft_deleted", "project_id": project_id.strip()}
+        if action == "delete":
+            await tasks_service.delete_project(db, actor, project_id)
+            return {"status": "soft_deleted", "project_id": project_id}
 
+        if action == "restore":
+            return await _restore(db, actor, "task_project", project_id)
 
-@mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
-async def manage_task_column(
-    project_id: str,
-    action: Literal["add", "update", "reorder", "delete"],
-    column_id: str | None = None,
-    name: str | None = None,
-    category: Literal["todo", "in_progress", "done"] | None = None,
-    color: str | None = None,
-    wip_limit: int | None = None,
-    column_ids: list[str] | None = None,
-    target_column_id: str | None = None,
-) -> dict[str, Any]:
-    """管理项目状态泳道（project_id 支持 UUID/项目 Key；column_id/target_column_id 支持 UUID/泳道名）：action='add' 新增；'update' 修改名称/分类/颜色/WIP上限（传 wip_limit=0 清除上限）；'reorder' 按 column_ids 重排；'delete' 删除并将任务迁移至 target_column_id。"""
-    actor = _require_actor("tasks:write")
-    async with _mcp_session() as db:
-        if action == "add":
-            if not name or not name.strip():
-                raise ToolError("新增泳道必须提供 name")
+        if action == "create_column":
             col = await tasks_service.create_column(
                 db,
                 actor,
                 project_id,
                 TaskColumnInput(
-                    name=name,
+                    name=_need(name, "新增泳道必须提供 name"),
                     category=category or "todo",
                     color=color,
-                    wip_limit=wip_limit,
+                    wip_limit=wip_limit or None,
                 ),
             )
-            return col.model_dump(mode="json")
-        if action == "reorder":
+            return _dump(col)
+
+        if action == "reorder_columns":
             if not column_ids:
-                raise ToolError("action='reorder' 必须提供 column_ids 列表")
+                raise ToolError("action='reorder_columns' 必须提供 column_ids 列表")
             cols = await tasks_service.reorder_columns(db, actor, project_id, column_ids)
-            return {"columns": [c.model_dump(mode="json") for c in cols]}
-        if not column_id:
-            raise ToolError(f"action='{action}' 必须提供 column_id")
-        if action == "update":
-            fields: dict[str, Any] = {}
-            if name is not None:
-                fields["name"] = name
-            if category is not None:
-                fields["category"] = category
+            return {"columns": [_dump(c) for c in cols]}
+
+        column_id = _need(column_id, f"action='{action}' 必须提供 column_id")
+
+        if action == "update_column":
+            fields = _given(name=name, category=category)
             if color is not None:
-                fields["color"] = color.strip() or None
+                fields["color"] = _clean(color)
             if wip_limit is not None:
-                fields["wip_limit"] = wip_limit if wip_limit > 0 else None
-            col = await tasks_service.update_column(
-                db, actor, project_id, column_id, TaskColumnUpdate(**fields)
+                fields["wip_limit"] = wip_limit or None
+            return _dump(
+                await tasks_service.update_column(
+                    db, actor, project_id, column_id, TaskColumnUpdate(**fields)
+                )
             )
-            return col.model_dump(mode="json")
+
+        if action == "restore_column":
+            return await _restore(db, actor, "task_column", column_id)
+
         await tasks_service.delete_column(
             db, actor, project_id, column_id, target_column_id=target_column_id
         )
-        return {"status": "deleted", "project_id": project_id, "column_id": column_id}
-
-
-@mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
-async def manage_task_subtask(
-    task_id: str,
-    action: Literal["add", "update", "delete"],
-    subtask_id: str | None = None,
-    title: str | None = None,
-    titles: list[str] | None = None,
-    status: Literal["todo", "in_progress", "done"] | None = None,
-    is_completed: bool | None = None,
-    priority: Literal["low", "medium", "high"] | None = None,
-) -> dict[str, Any]:
-    """管理指定任务的子任务（task_id 支持 UUID 或编号如 MEOW-3）：action='add' 支持单条（title）或批量（titles）新增；'update' 更新名称、三态状态（todo/in_progress/done）或优先级（需 subtask_id）；'delete' 永久删除子任务（需 subtask_id）。"""
-    actor = _require_actor("tasks:write")
-    async with _mcp_session() as db:
-        if action == "add":
-            if titles is not None:
-                batch_titles = list(titles)
-                if title and title.strip():
-                    batch_titles.insert(0, title.strip())
-                created = await tasks_service.create_subtasks_batch(db, actor, task_id, batch_titles)
-                return {
-                    "task_id": task_id,
-                    "created": [s.model_dump(mode="json") for s in created],
-                    "count": len(created),
-                }
-            if not title or not title.strip():
-                raise ToolError("新增子任务必须提供 title 或 titles")
-            sub = await tasks_service.create_subtask(
-                db,
-                actor,
-                task_id,
-                TaskSubtaskCreate(
-                    title=title.strip(),
-                    status=status or ("done" if is_completed else "todo"),
-                    priority=priority or "medium",
-                ),
-            )
-            return sub.model_dump(mode="json")
-        if not subtask_id:
-            raise ToolError(f"action='{action}' 必须提供 subtask_id")
-        if action == "update":
-            fields: dict[str, Any] = {}
-            if title is not None:
-                fields["title"] = title
-            if status is not None:
-                fields["status"] = status
-            if is_completed is not None:
-                fields["is_completed"] = is_completed
-            if priority is not None:
-                fields["priority"] = priority
-            sub = await tasks_service.update_subtask(
-                db, actor, task_id, subtask_id, TaskSubtaskUpdate(**fields)
-            )
-            return sub.model_dump(mode="json")
-        await tasks_service.delete_subtask(db, actor, task_id, subtask_id)
-        return {"status": "deleted", "task_id": task_id, "subtask_id": subtask_id}
+        return {"status": "soft_deleted", "project_id": project_id, "column_id": column_id}
 
 
 # ---------------------------------------------------------------------------
-# Memories Tools (4 tools)
+# Subtasks (shared by todos and tasks)
+# ---------------------------------------------------------------------------
+
+
+@mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
+async def manage_subtask(
+    parent_type: Annotated[
+        Literal["todo", "task"], Field(description="所属对象：todo 待办，task 看板任务")
+    ],
+    parent_id: Annotated[str, Field(description="待办 id，或任务 UUID / 编号如 MEOW-3")],
+    action: Annotated[
+        Literal["create", "update", "delete", "restore"],
+        Field(description="create 需 titles；其余需 subtask_id"),
+    ],
+    titles: Annotated[list[str] | None, Field(description="仅 create：一条或多条标题")] = None,
+    subtask_id: Annotated[str | None, Field(description="子任务 id，见父项详情 subtasks")] = None,
+    title: Annotated[str | None, Field(description="仅 update：新标题")] = None,
+    is_completed: Annotated[bool | None, Field(description="仅 update：勾选 / 取消勾选")] = None,
+    status: Annotated[
+        Literal["todo", "in_progress", "done"] | None,
+        Field(description="仅 update 且 parent_type='task'：三态状态"),
+    ] = None,
+    priority: Annotated[
+        Literal["low", "medium", "high"] | None,
+        Field(description="仅 update 且 parent_type='task'：优先级"),
+    ] = None,
+) -> dict[str, Any]:
+    """为待办 todo 或看板任务 task 批量添加、勾选完成、修改、删除、恢复子任务 subtask / 检查项 checklist。"""
+    actor = _require_actor(f"{parent_type}s:write")
+    is_todo = parent_type == "todo"
+    parent_id = _need(parent_id, "必须提供 parent_id")
+    if is_todo and (status is not None or priority is not None):
+        raise ToolError("待办子任务没有 status / priority，请使用 is_completed")
+
+    async with _mcp_session() as db:
+        if action == "create":
+            if status is not None or priority is not None or is_completed is not None:
+                raise ToolError("新建子任务仅支持 titles；状态与优先级请在创建后用 update 设置")
+            batch = [*(titles or []), *([title] if title else [])]
+            service = todos_service if is_todo else tasks_service
+            created = await service.create_subtasks_batch(db, actor, parent_id, batch)
+            return {"created": [_dump(s) for s in created], "count": len(created)}
+
+        subtask_id = _need(subtask_id, f"action='{action}' 必须提供 subtask_id")
+
+        if action == "update":
+            fields = _given(
+                title=title, is_completed=is_completed, status=status, priority=priority
+            )
+            if is_todo:
+                return _dump(
+                    await todos_service.update_subtask(
+                        db, actor, parent_id, subtask_id, TodoSubtaskUpdate(**fields)
+                    )
+                )
+            return _dump(
+                await tasks_service.update_subtask(
+                    db, actor, parent_id, subtask_id, TaskSubtaskUpdate(**fields)
+                )
+            )
+
+        if action == "restore":
+            return await _restore(db, actor, f"{parent_type}_subtask", subtask_id)
+
+        service = todos_service if is_todo else tasks_service
+        await service.delete_subtask(db, actor, parent_id, subtask_id)
+        return {"status": "soft_deleted", "subtask_id": subtask_id}
+
+
+# ---------------------------------------------------------------------------
+# Memories
 # ---------------------------------------------------------------------------
 
 
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_memory_context(
-    query: str | None = None,
-    limit_long: int = 15,
-    limit_mid: int = 10,
-    limit_short: int = 10,
+    query: Annotated[
+        str | None, Field(description="当前话题；额外召回相关记忆到 recalled")
+    ] = None,
+    limit_long: Annotated[int, Field(description="长期记忆条数，0~50")] = 15,
+    limit_mid: Annotated[int, Field(description="中期记忆条数，0~50")] = 10,
+    limit_short: Annotated[int, Field(description="短期记忆条数，0~50")] = 10,
 ) -> dict[str, Any]:
-    """AI Agent 对话开场专用：一次性拉取长期核心记忆、活跃中期记忆、近期短期记忆及去重后的 query 相关召回，并累计命中次数。"""
+    """每次对话开始时调用：一次取回用户的长期偏好、中期与近期记忆，并可按话题召回相关记忆。"""
     actor = _require_actor("memories:read")
-    clamped_long = max(0, min(limit_long, 50))
-    clamped_mid = max(0, min(limit_mid, 50))
-    clamped_short = max(0, min(limit_short, 50))
-
     async with _mcp_session() as db:
-        long_items = (
-            await memories_service.list_memories(
-                db, actor.tenant_id, tier="long", status_filter="active", limit=clamped_long
+        by_tier: dict[str, list[MemoryOut]] = {}
+        for tier, limit in (("long", limit_long), ("mid", limit_mid), ("short", limit_short)):
+            clamped = max(0, min(limit, 50))
+            by_tier[tier] = (
+                await memories_service.list_memories(
+                    db, actor.tenant_id, tier=tier, status_filter="active", limit=clamped
+                )
+                if clamped
+                else []
             )
-            if clamped_long > 0
-            else []
-        )
-        mid_items = (
-            await memories_service.list_memories(
-                db, actor.tenant_id, tier="mid", status_filter="active", limit=clamped_mid
-            )
-            if clamped_mid > 0
-            else []
-        )
-        short_items = (
-            await memories_service.list_memories(
-                db, actor.tenant_id, tier="short", status_filter="active", limit=clamped_short
-            )
-            if clamped_short > 0
-            else []
-        )
 
-        returned_ids = {m.id for m in long_items + mid_items + short_items}
+        accessed_ids = [m.id for items in by_tier.values() for m in items]
+        returned_ids = set(accessed_ids)
         recalled_hits: list[dict[str, Any]] = []
         search_mode = None
-        accessed_ids = list(returned_ids)
 
-        if query and query.strip():
+        if topic := _clean(query):
             search_res = await search_service.unified_search(
                 db,
                 actor.tenant_id,
-                SearchRequest(query=query.strip(), scope="memories", limit=10),
+                SearchRequest(query=topic, scope="memories", limit=10),
             )
             search_mode = search_res.search_mode
             for h in search_res.hits:
                 if h.id not in returned_ids:
-                    recalled_hits.append(h.model_dump(mode="json"))
+                    recalled_hits.append(_dump(h))
                     accessed_ids.append(h.id)
 
         if accessed_ids:
             await memories_service.bump_memory_access(db, actor.tenant_id, accessed_ids)
 
         return {
-            "long_term": [m.model_dump(mode="json") for m in long_items],
-            "mid_term": [m.model_dump(mode="json") for m in mid_items],
-            "short_term": [m.model_dump(mode="json") for m in short_items],
+            "long_term": [_dump(m) for m in by_tier["long"]],
+            "mid_term": [_dump(m) for m in by_tier["mid"]],
+            "short_term": [_dump(m) for m in by_tier["short"]],
             "recalled": recalled_hits,
             "search_mode": search_mode,
         }
@@ -1036,129 +1198,698 @@ async def get_memory_context(
 
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def list_memories(
-    memory_id: str | None = None,
-    tier: Literal["short", "mid", "long"] | None = None,
-    status: Literal["active", "promoted", "archived"] = "active",
-    tag: str | None = None,
-    q: str | None = None,
-    include_expired: bool = False,
-    expired_only: bool = False,
-    limit: int = 50,
-    offset: int = 0,
+    memory_id: Annotated[
+        str | None, Field(description="传入则只返回该条详情，忽略其他条件")
+    ] = None,
+    tier: Annotated[
+        Literal["short", "mid", "long"] | None, Field(description="记忆层级")
+    ] = None,
+    status: Annotated[
+        Literal["active", "promoted", "archived"],
+        Field(description="active 有效；promoted 已被提炼；archived 已归档"),
+    ] = "active",
+    min_importance: Annotated[int | None, Field(description="最低重要度 1~5")] = None,
+    tag: Tag = None,
+    q: Annotated[str | None, Field(description="内容 / 摘要 / 标签包含的文字")] = None,
+    include_expired: Annotated[bool, Field(description="包含已过期")] = False,
+    expired_only: Annotated[bool, Field(description="仅已过期（用于整理）")] = False,
+    limit: Limit = 50,
+    offset: Offset = 0,
 ) -> dict[str, Any]:
-    """查询记忆条目：传 memory_id 直接获取单条完整详情（含关联笔记与溯源）；不传则分页列出过滤结果（items / total / limit / offset / has_more）。"""
+    """浏览、筛选记忆 memories 或查看单条详情与提炼溯源，用于整理记忆。对话开场用 get_memory_context，按语义找记忆用 unified_search。"""
     actor = _require_actor("memories:read")
     async with _mcp_session() as db:
-        if memory_id and memory_id.strip():
-            mem = await memories_service.get_memory(db, actor.tenant_id, memory_id.strip())
-            return mem.model_dump(mode="json")
+        if single_id := _clean(memory_id):
+            return _dump(await memories_service.get_memory(db, actor.tenant_id, single_id))
 
         page = await memories_service.list_memories_page(
             db,
             tenant_id=actor.tenant_id,
             tier=tier,
             status_filter=status,
+            min_importance=min_importance,
             tag=tag,
             q=q,
             include_expired=include_expired,
             expired_only=expired_only,
-            limit=max(1, min(limit, 200)),
-            offset=max(0, offset),
+            **_page_args(limit, offset),
         )
-        return page.model_dump(mode="json")
+        return _dump(page)
 
 
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
 async def manage_memory(
-    action: Literal["add", "update", "delete"],
-    memory_id: str | None = None,
-    content: str | None = None,
-    summary: str | None = None,
-    tier: Literal["short", "mid", "long"] | None = None,
-    importance: int | None = None,
-    tags: list[str] | None = None,
-    status: Literal["active", "promoted", "archived"] | None = None,
-    ttl_days: int | None = None,
-    linked_note_id: str | None = None,
+    action: Annotated[
+        Literal["create", "update", "promote", "delete", "restore"],
+        Field(description="create 需 content；promote 需 source_memory_ids + tier；其余需 memory_id"),
+    ],
+    memory_id: Annotated[str | None, Field(description="记忆 id")] = None,
+    source_memory_ids: Annotated[
+        list[str] | None, Field(description="仅 promote：被提炼的记忆 id，一条或多条")
+    ] = None,
+    content: Annotated[
+        str | None, Field(description="一条独立的事实或偏好；promote 合并多条时必填提炼后的内容")
+    ] = None,
+    summary: Annotated[str | None, Field(description="简短摘要")] = None,
+    tier: Annotated[
+        Literal["short", "mid", "long"] | None,
+        Field(description="short 临时上下文（默认，7 天过期）；mid 阶段性；long 长期偏好与事实。promote 时为目标层级 mid / long"),
+    ] = None,
+    importance: Annotated[int | None, Field(description="重要度 1~5，默认 3")] = None,
+    tags: Tags = None,
+    status: Annotated[
+        Literal["active", "promoted", "archived"] | None,
+        Field(description="仅 update：archived 归档，active 重新启用"),
+    ] = None,
+    ttl_days: Annotated[int | None, Field(description="有效天数；0 不过期")] = None,
+    linked_note_id: LinkedNoteId = None,
 ) -> dict[str, Any]:
-    """新增、更新或软删除记忆：action='add' 写入新记忆（需 content；short 默认 7 天过期，mid 默认不过期，long 永不过期）；'update' 修改字段/归档/绑定或解除笔记（需 memory_id，传 linked_note_id=\"\" 解除关联）；'delete' 软删除入回收站（需 memory_id）。"""
+    """记住 remember 用户的偏好、事实或上下文；也可更新、归档、删除、恢复记忆 memory，或将多条低层级记忆提炼合并升级（promote，保留溯源）。"""
     actor = _require_actor("memories:write")
+    clamped = max(1, min(importance, 5)) if importance is not None else None
     async with _mcp_session() as db:
-        if action == "add":
-            if not content or not content.strip():
-                raise ToolError("新增记忆必须提供 content")
+        if action == "create":
             mem = await memories_service.create_memory(
                 db,
                 actor,
                 MemoryCreate(
                     tier=tier or "short",
                     summary=summary,
-                    content=content,
-                    importance=max(1, min(importance if importance is not None else 3, 5)),
+                    content=_need(content, "新增记忆必须提供 content"),
+                    importance=clamped or 3,
                     tags=tags or [],
                     ttl_days=ttl_days,
-                    linked_note_id=linked_note_id.strip() or None if linked_note_id is not None else None,
+                    linked_note_id=_clean(linked_note_id),
                 ),
             )
-            return mem.model_dump(mode="json")
+            return _dump(mem)
 
-        if not memory_id:
-            raise ToolError(f"action='{action}' 必须提供 memory_id")
+        if action == "promote":
+            if not source_memory_ids:
+                raise ToolError("action='promote' 必须提供 source_memory_ids")
+            if tier not in ("mid", "long"):
+                raise ToolError("action='promote' 必须提供目标层级 tier（mid 或 long）")
+            result = await memories_service.promote_memories(
+                db,
+                actor,
+                MemoryPromoteRequest(
+                    source_memory_ids=source_memory_ids,
+                    target_tier=tier,
+                    content=content,
+                    summary=summary,
+                    importance=clamped,
+                    tags=tags,
+                    ttl_days=ttl_days,
+                    linked_note_id=_clean(linked_note_id),
+                ),
+            )
+            return _dump(result)
+
+        memory_id = _need(memory_id, f"action='{action}' 必须提供 memory_id")
 
         if action == "update":
-            fields: dict[str, Any] = {}
-            if content is not None:
-                fields["content"] = content
-            if summary is not None:
-                fields["summary"] = summary
-            if tier is not None:
-                fields["tier"] = tier
-            if importance is not None:
-                fields["importance"] = max(1, min(importance, 5))
-            if tags is not None:
-                fields["tags"] = tags
-            if status is not None:
-                fields["status"] = status
-            if ttl_days is not None:
-                fields["ttl_days"] = ttl_days
+            fields = _given(
+                content=content,
+                summary=summary,
+                tier=tier,
+                importance=clamped,
+                tags=tags,
+                status=status,
+                ttl_days=ttl_days,
+            )
             if linked_note_id is not None:
-                fields["linked_note_id"] = linked_note_id.strip() or None
-            mem = await memories_service.update_memory(db, actor, memory_id, MemoryUpdate(**fields))
-            return mem.model_dump(mode="json")
+                fields["linked_note_id"] = _clean(linked_note_id)
+            return _dump(
+                await memories_service.update_memory(db, actor, memory_id, MemoryUpdate(**fields))
+            )
+
+        if action == "restore":
+            return await _restore(db, actor, "memory", memory_id)
 
         await memories_service.soft_delete_memory(db, actor, memory_id)
         return {"status": "soft_deleted", "memory_id": memory_id}
 
 
-@mcp_server.tool(annotations=CREATE_ANNOTATIONS)
-async def promote_memory(
-    source_memory_ids: list[str],
-    target_tier: Literal["mid", "long"],
-    content: str | None = None,
-    summary: str | None = None,
-    importance: int | None = None,
-    tags: list[str] | None = None,
-    ttl_days: int | None = None,
-    linked_note_id: str | None = None,
+# ---------------------------------------------------------------------------
+# Files, trash & collaboration (cross-module, guarded by each resource's own scope)
+# ---------------------------------------------------------------------------
+
+FILE_RESOURCES: tuple[FileResourceType, ...] = ("note", "todo", "task")
+# Internal bookkeeping an agent has no use for.
+FILE_HIDDEN_FIELDS = {
+    "tenant_id",
+    "uploaded_by_user_id",
+    "sha256",
+    "storage_backend",
+    "signed_url",
+    "extension",
+    "can_delete",
+}
+
+
+INLINE_UPLOAD_HINT = "小文件可直接传 text 或 base64；约 3 MB 以上或本地已有的文件用 create_upload_url"
+UPLOAD_URL_TTL = timedelta(minutes=15)
+
+
+def _file_scopes(module: str | None, access: Literal["read", "write"]) -> tuple[str, ...]:
+    """A file follows the record it belongs to; an unattached one needs access to every module."""
+    modules = (module,) if module else FILE_RESOURCES
+    return tuple(f"{RESOURCE_SCOPE_FAMILY[m]}:{access}" for m in modules)
+
+
+def _dump_file(file: FileAssetOut) -> dict[str, Any]:
+    payload = file.model_dump(mode="json", exclude=FILE_HIDDEN_FIELDS)
+    payload["download_url"] = f"{current_mcp_origin.get()}{file.download_url}"
+    return payload
+
+
+async def _file_resource_id(
+    db: AsyncSession, actor: ActorContext, resource_type: FileResourceType, resource_id: str
+) -> str:
+    """Files are keyed by UUID, while agents may refer to tasks as MEOW-3."""
+    if resource_type != "task":
+        return resource_id
+    return (await tasks_service.get_task(db, actor.tenant_id, resource_id)).id
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def list_files(
+    file_id: Annotated[
+        str | None, Field(description="传入则只返回该文件；小型文本文件附带内容 text_content")
+    ] = None,
+    resource_type: Annotated[
+        FileResourceType | None, Field(description="仅该模块的文件；传 resource_id 时必填")
+    ] = None,
+    resource_id: Annotated[
+        str | None, Field(description="列出该笔记 / 待办 / 任务的附件；任务可用编号如 MEOW-3")
+    ] = None,
+    category: Annotated[
+        FileCategory | None, Field(description="文件类型（未传 resource_id 时有效）")
+    ] = None,
+    q: Annotated[str | None, Field(description="文件名包含的文字（未传 resource_id 时有效）")] = None,
+    limit: Annotated[int, Field(description="每页条数，最大 100")] = 20,
+    offset: Offset = 0,
 ) -> dict[str, Any]:
-    """将一条或多条低层级记忆提炼/合并升级为中期（mid）或长期（long）记忆，并保留溯源链路与可选关联笔记。"""
-    actor = _require_actor("memories:write")
+    """查看附件 attachments、图片与文件：某条笔记 / 待办 / 任务的附件，或全部文件及占用空间；也可读取文本附件内容。download_url 可直接下载，15 分钟内有效。"""
+    actor = _require_actor()
+    readable = [
+        r for r in FILE_RESOURCES if actor.has_scope(f"{RESOURCE_SCOPE_FAMILY[r]}:read")
+    ]
+    if not readable:
+        raise ToolError("当前 API Key 缺少读取权限（需要 notes:read / todos:read / tasks:read 之一）")
+    if resource_type is not None:
+        _require_actor(f"{RESOURCE_SCOPE_FAMILY[resource_type]}:read")
+    full_access = len(readable) == len(FILE_RESOURCES)
+
     async with _mcp_session() as db:
-        result = await memories_service.promote_memories(
+        if single_id := _clean(file_id):
+            asset = await files_service.get_file_asset(db, actor, single_id)
+            _require_actor(*_file_scopes(asset.resource_type, "read"))
+            payload = _dump_file(asset)
+            text = await files_service.read_small_text_file(db, single_id)
+            if text is not None:
+                payload["text_content"] = text
+            return payload
+
+        target_id = _clean(resource_id)
+        if target_id is not None:
+            if resource_type is None:
+                raise ToolError("传 resource_id 时必须同时提供 resource_type")
+            target_id = await _file_resource_id(db, actor, resource_type, target_id)
+        page = await files_service.list_file_assets(
             db,
             actor,
-            MemoryPromoteRequest(
-                source_memory_ids=source_memory_ids,
-                target_tier=target_tier,
-                content=content,
-                summary=summary,
-                importance=max(1, min(importance, 5)) if importance is not None else None,
-                tags=tags,
-                ttl_days=ttl_days,
-                linked_note_id=linked_note_id.strip() or None if linked_note_id is not None else None,
-            ),
+            resource_type=resource_type,
+            resource_id=target_id,
+            category=category,
+            q=q,
+            limit=max(1, min(limit, 100)),
+            offset=max(0, offset),
+            visible_types=None if full_access else readable,
         )
-        return result.model_dump(mode="json")
+        return {
+            **page.model_dump(mode="json", exclude={"items", "inline_images"}),
+            "items": [_dump_file(f) for f in page.items],
+            "inline_images": [_dump_file(f) for f in page.inline_images],
+        }
+
+
+def _decode_upload(text: str | None, base64: str | None) -> bytes:
+    if (text is None) == (base64 is None):
+        raise ToolError("text 与 base64 必须且只能提供一个")
+    if text is not None:
+        return text.encode("utf-8")
+    encoded = "".join((base64 or "").split())
+    if encoded.startswith("data:"):
+        encoded = encoded.partition(",")[2]
+    try:
+        return b64decode(encoded, validate=True)
+    except ValueError as exc:
+        raise ToolError("base64 内容无效") from exc
+
+
+@mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
+async def manage_file(
+    action: Annotated[
+        Literal["upload", "create_upload_url", "delete", "restore"],
+        Field(
+            description="upload / create_upload_url 需 resource_type + resource_id；delete / restore 需 file_id。"
+            + INLINE_UPLOAD_HINT
+        ),
+    ],
+    file_id: Annotated[str | None, Field(description="文件 id，见 list_files / list_trash")] = None,
+    resource_type: Annotated[
+        FileResourceType | None, Field(description="上传时：附加到哪类对象")
+    ] = None,
+    resource_id: Annotated[
+        str | None, Field(description="上传时：笔记 / 待办 id，或任务 UUID / 编号如 MEOW-3")
+    ] = None,
+    filename: Annotated[
+        str | None, Field(description="仅 upload：含扩展名的文件名，如 report.csv")
+    ] = None,
+    text: Annotated[str | None, Field(description="仅 upload：文本文件内容")] = None,
+    base64: Annotated[str | None, Field(description="仅 upload：二进制文件的 Base64")] = None,
+) -> dict[str, Any]:
+    """给笔记、待办或任务上传附件 attachment / 图片，删除或恢复文件。create_upload_url 返回 15 分钟内有效的直传链接与 curl 命令，适合大文件。要在笔记正文显示图片，上传后用 manage_note 将 ![](content_url) 写入正文。"""
+    async with _mcp_session() as db:
+        if action in ("delete", "restore"):
+            actor = _require_actor()
+            ref = _need(file_id, f"action='{action}' 必须提供 file_id")
+            if action == "restore":
+                asset = await db.get(FileAsset, ref)
+                if asset is not None and asset.tenant_id == actor.tenant_id:
+                    _require_actor(*_file_scopes(asset.resource_type, "write"))
+                return await _restore(db, actor, "file", ref)
+            file = await files_service.get_file_asset(db, actor, ref)
+            _require_actor(*_file_scopes(file.resource_type, "write"))
+            await files_service.soft_delete_file_asset(db, actor, ref)
+            return {"status": "soft_deleted", "file_id": ref}
+
+        if resource_type is None:
+            raise ToolError(f"action='{action}' 必须提供 resource_type")
+        actor = _require_actor(*_file_scopes(resource_type, "write"))
+        target_id = await _file_resource_id(
+            db,
+            actor,
+            resource_type,
+            _need(resource_id, f"action='{action}' 必须提供 resource_id"),
+        )
+
+        if action == "create_upload_url":
+            page = await files_service.list_file_assets(
+                db, actor, resource_type=resource_type, resource_id=target_id
+            )
+            ticket = create_upload_ticket(
+                actor.api_key_id or "", resource_type, target_id, UPLOAD_URL_TTL
+            )
+            url = f"{current_mcp_origin.get()}/api/v1/files/upload-by-ticket?ticket={ticket}"
+            return {
+                "upload_url": url,
+                "curl": f"curl -F 'file=@<本地文件路径>' '{url}'",
+                "expires_in_seconds": int(UPLOAD_URL_TTL.total_seconds()),
+                "max_file_mb": page.summary.max_file_mb,
+            }
+
+        raw = _decode_upload(text, base64)
+        asset_out = await files_service.upload_file_asset(
+            db,
+            actor,
+            UploadFile(
+                BytesIO(raw),
+                size=len(raw),
+                filename=_need(filename, "action='upload' 必须提供 filename"),
+            ),
+            resource_type=resource_type,
+            resource_id=target_id,
+        )
+        return _dump_file(asset_out)
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def list_trash(
+    resource_type: Annotated[TrashResourceType | None, Field(description="仅该类型")] = None,
+    q: Annotated[str | None, Field(description="标题包含的文字")] = None,
+    limit: Limit = 50,
+    offset: Offset = 0,
+) -> dict[str, Any]:
+    """查看回收站 trash 中已删除的内容（笔记、待办、任务、记忆、附件、子任务、泳道及各类容器），最近删除的在前。恢复时将 id 传给对应 manage_* 工具的 restore 操作。"""
+    actor = _require_actor()
+
+    def scopes_of(kind: TrashResourceType, module: str | None = None) -> tuple[str, ...]:
+        if kind == "file":
+            return _file_scopes(module, "read")
+        return (f"{RESOURCE_SCOPE_FAMILY[kind]}:read",)
+
+    def visible(item: TrashItemOut) -> bool:
+        module = item.extra.get("module")
+        scopes = scopes_of(item.resource_type, str(module) if module else None)
+        return all(actor.has_scope(scope) for scope in scopes)
+
+    if not any(actor.has_scope(f"{family}:read") for family in RESOURCE_SCOPE_FAMILY.values()):
+        raise ToolError("当前 API Key 缺少读取权限")
+    if resource_type is not None and resource_type != "file":
+        _require_actor(*scopes_of(resource_type))
+    needle = (_clean(q) or "").lower()
+    async with _mcp_session() as db:
+        items = [
+            item
+            for item in await trash_service.list_trash(db, actor.tenant_id)
+            if resource_type in (None, item.resource_type)
+            and visible(item)
+            and needle in item.title.lower()
+        ]
+    page = _page_args(limit, offset)
+    end = page["offset"] + page["limit"]
+    return {
+        "items": [_dump(item) for item in items[page["offset"] : end]],
+        "total": len(items),
+        **page,
+        "has_more": end < len(items),
+    }
+
+
+async def _collab_resource_id(
+    db: AsyncSession, actor: ActorContext, resource_type: ShareableResourceType, resource_id: str
+) -> str:
+    """Collaborators are keyed by UUID, while agents may refer to projects by key."""
+    if resource_type != "task_project":
+        return resource_id
+    project, _ = await friends_service.resolve_task_project_access(
+        db, actor.tenant_id, resource_id
+    )
+    return project.id
+
+
+async def _find_user_id(db: AsyncSession, actor: ActorContext, ref: str | None) -> str:
+    """Accept a user id, "me", an 8-digit public id or an exact email."""
+    cleaned = _need(ref, "必须提供 user")
+    if cleaned == "me":
+        return actor.tenant_id
+    if "@" not in cleaned and not (cleaned.isdigit() and len(cleaned) == 8):
+        return cleaned
+    found = await friends_service.search_user_for_friend(db, actor.tenant_id, cleaned)
+    if found.user is None:
+        raise ToolError(f"未找到用户「{cleaned}」")
+    return found.user.id
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def list_people(
+    resource_type: Annotated[
+        ShareableResourceType | None, Field(description="查看该类对象的成员；与 resource_id 同传")
+    ] = None,
+    resource_id: Annotated[
+        str | None, Field(description="笔记 / 分组 / 清单 id，或项目 UUID / Key 如 MEOW")
+    ] = None,
+    lookup: Annotated[
+        str | None, Field(description="按 8 位用户 ID 或完整邮箱精确查找用户及好友关系")
+    ] = None,
+) -> dict[str, Any]:
+    """查人：不传参数列出好友 friends 与好友申请；传 resource_type + resource_id 列出该对象的所有者与协作成员 collaborators（即可指派的负责人 assignee）及角色。"""
+    actor = _require_actor()
+    target_id = _clean(resource_id)
+    if (resource_type is None) != (target_id is None):
+        raise ToolError("resource_type 与 resource_id 必须同时提供")
+    async with _mcp_session() as db:
+        if resource_type is not None and target_id is not None:
+            _require_actor(f"{RESOURCE_SCOPE_FAMILY[resource_type]}:read")
+            target_id = await _collab_resource_id(db, actor, resource_type, target_id)
+            return _dump(
+                await friends_service.list_resource_collaborators(
+                    db, actor.tenant_id, resource_type, target_id
+                )
+            )
+
+        _require_actor("friends:read")
+        if needle := _clean(lookup):
+            return _dump(await friends_service.search_user_for_friend(db, actor.tenant_id, needle))
+        friends = await friends_service.list_friends(db, actor.tenant_id)
+        requests = await friends_service.list_friend_requests(db, actor.tenant_id)
+        return {
+            "friends": [_dump(f) for f in friends],
+            "pending_requests": [_dump(r) for r in requests if r.status == "pending"],
+        }
+
+
+@mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
+async def manage_friend(
+    action: Annotated[
+        Literal["request", "accept", "reject", "cancel", "set_remark", "remove"],
+        Field(
+            description="request / set_remark / remove 需 user；accept / reject 收到的申请、cancel 发出的申请需 request_id"
+        ),
+    ],
+    user: Annotated[str | None, Field(description="用户 id、8 位用户 ID 或完整邮箱")] = None,
+    request_id: Annotated[str | None, Field(description="好友申请 id，见 list_people")] = None,
+    message: Annotated[str | None, Field(description="仅 request：附言")] = None,
+    remark: Annotated[str | None, Field(description="仅 set_remark：备注名；\"\" 清除")] = None,
+) -> dict[str, Any]:
+    """管理好友关系 friend：发送、同意、拒绝、撤回好友申请，修改备注，解除好友（会同时取消双方全部共享与指派）。"""
+    actor = _require_actor("friends:write")
+    async with _mcp_session() as db:
+        if action in ("accept", "reject", "cancel"):
+            ref = _need(request_id, f"action='{action}' 必须提供 request_id")
+            return _dump(await friends_service.respond_friend_request(db, actor, ref, action))
+
+        user_id = await _find_user_id(db, actor, user)
+        if action == "request":
+            data = FriendRequestCreate(target_user_id=user_id, message=message)
+            return _dump(
+                await friends_service.send_friend_request(
+                    db, actor, data.target_user_id, data.message
+                )
+            )
+        if action == "set_remark":
+            if remark is None:
+                raise ToolError("action='set_remark' 必须提供 remark")
+            return _dump(
+                await friends_service.update_friend_remark(
+                    db, actor, user_id, FriendRemarkUpdate(remark=remark).remark
+                )
+            )
+        await friends_service.remove_friend(db, actor, user_id)
+        return {"status": "removed", "user_id": user_id}
+
+
+@mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
+async def manage_collaborator(
+    action: Annotated[
+        Literal["set", "remove"],
+        Field(description="set 邀请或修改角色；remove 移除成员，user=\"me\" 则退出他人的共享"),
+    ],
+    resource_type: Annotated[ShareableResourceType, Field(description="共享对象类型")],
+    resource_id: Annotated[
+        str, Field(description="笔记 / 分组 / 清单 id，或项目 UUID / Key 如 MEOW")
+    ],
+    user: Annotated[str, Field(description="好友的用户 id、8 位用户 ID 或邮箱；\"me\" 为自己")],
+    role: Annotated[
+        CollaboratorRole, Field(description="仅 set：editor 可编辑，viewer 只读")
+    ] = "editor",
+) -> dict[str, Any]:
+    """与好友共享 share 笔记、笔记分组、待办清单或看板项目：邀请协作者 collaborator、调整权限、移除成员或退出协作。单条待办 / 任务通过其清单 / 项目共享。"""
+    actor = _require_actor("friends:write", f"{RESOURCE_SCOPE_FAMILY[resource_type]}:write")
+    async with _mcp_session() as db:
+        target_id = await _collab_resource_id(
+            db, actor, resource_type, _need(resource_id, "必须提供 resource_id")
+        )
+        user_id = await _find_user_id(db, actor, user)
+        if action == "set":
+            return _dump(
+                await friends_service.upsert_resource_collaborator(
+                    db, actor, resource_type, target_id, user_id, role
+                )
+            )
+        await friends_service.remove_resource_collaborator(
+            db, actor, resource_type, target_id, user_id
+        )
+        return {"status": "removed", "resource_id": target_id, "user_id": user_id}
+
+
+# ---------------------------------------------------------------------------
+# Account & platform administration
+# ---------------------------------------------------------------------------
+
+
+async def _load_user(db: AsyncSession, actor: ActorContext) -> User:
+    user = await db.get(User, actor.tenant_id)
+    if user is None:
+        raise ToolError("用户不存在")
+    return user
+
+
+async def _require_superadmin(db: AsyncSession, actor: ActorContext) -> None:
+    if not (await _load_user(db, actor)).is_superadmin:
+        raise ToolError("仅超级管理员可执行此操作")
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def query_account(
+    section: Annotated[
+        Literal["profile", "audit_logs", "embedding", "mcp_keys", "users", "invite_code"],
+        Field(
+            description="profile 用户信息与存储用量；audit_logs 操作日志；embedding 语义检索配置；mcp_keys 已签发的 API Key；users 平台用户、invite_code 注册邀请码（仅超级管理员）"
+        ),
+    ] = "profile",
+    actor_type: Annotated[
+        Literal["user", "mcp"] | None,
+        Field(description="仅 audit_logs：user 人工操作，mcp AI 操作"),
+    ] = None,
+    q: Annotated[
+        str | None, Field(description="仅 users：用户名 / 昵称 / 邮箱 / 用户 ID 包含的文字")
+    ] = None,
+    level: Annotated[int | None, Field(description="仅 users：用户等级 1~6")] = None,
+    limit: Annotated[int, Field(description="audit_logs / users 每页条数，最大 100")] = 20,
+    offset: Offset = 0,
+) -> dict[str, Any]:
+    """查看账户 account：个人资料、存储空间 storage、操作审计日志 audit log、语义检索 embedding 配置、API Key 列表；超级管理员还可查看平台用户与邀请码。"""
+    actor = _require_actor("account:read")
+    page = {"limit": max(1, min(limit, 100)), "offset": max(0, offset)}
+    async with _mcp_session() as db:
+        if section == "profile":
+            user = await _load_user(db, actor)
+            return {
+                **_dump(await account_service.build_user_out(db, user)),
+                "storage": _dump(await account_service.get_user_storage(db, user)),
+            }
+        if section == "audit_logs":
+            return _dump(
+                await audit_service.list_audit_logs_page(
+                    db, actor.tenant_id, actor_type=actor_type, **page
+                )
+            )
+        if section == "embedding":
+            return _dump(await embedding_service.get_embedding_config_out(db, actor.tenant_id))
+        if section == "mcp_keys":
+            keys = await mcp_keys_service.list_mcp_keys(db, actor.tenant_id)
+            # Raw keys stay out: reading one would hand over scopes this key does not have.
+            return {"keys": [k.model_dump(mode="json", exclude={"raw_key"}) for k in keys]}
+
+        await _require_superadmin(db, actor)
+        if section == "users":
+            return _dump(await admin_service.list_platform_users(db, q=q, level=level, **page))
+        return _dump(await admin_service.get_invite_code(db, actor))
+
+
+@mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
+async def manage_account(
+    action: Annotated[
+        Literal[
+            "update_profile",
+            "change_password",
+            "update_embedding",
+            "test_embedding",
+            "reindex_embedding",
+            "create_mcp_key",
+            "delete_mcp_key",
+            "refresh_invite_code",
+            "set_user_level",
+        ],
+        Field(description="refresh_invite_code 与 set_user_level 仅超级管理员"),
+    ],
+    nickname: Annotated[str | None, Field(description="update_profile：昵称；\"\" 清除")] = None,
+    avatar: Annotated[
+        str | None, Field(description="update_profile：头像预设名，如 lilac / ginger / panda")
+    ] = None,
+    current_password: Annotated[str | None, Field(description="change_password：当前密码")] = None,
+    new_password: Annotated[
+        str | None, Field(description="change_password：新密码，至少 6 位")
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        Field(description="*_embedding：OpenAI 兼容接口地址；更换时须同时提供 embedding_api_key"),
+    ] = None,
+    embedding_api_key: Annotated[
+        str | None, Field(description="*_embedding：接口密钥；省略则沿用已保存的，\"\" 清除")
+    ] = None,
+    model: Annotated[str | None, Field(description="*_embedding：模型名")] = None,
+    dimensions: Annotated[
+        int | None, Field(description="*_embedding：向量维度；0 使用模型默认")
+    ] = None,
+    is_enabled: Annotated[
+        bool | None, Field(description="update_embedding：是否启用语义检索")
+    ] = None,
+    key_name: Annotated[str | None, Field(description="create_mcp_key：名称")] = None,
+    scopes: Annotated[
+        list[McpScope] | None,
+        Field(description="create_mcp_key：权限，不能超出当前 Key；省略则与当前 Key 相同"),
+    ] = None,
+    expires_in_days: Annotated[
+        int | None, Field(description="create_mcp_key：有效天数，不能晚于当前 Key；省略为永久")
+    ] = None,
+    key_id: Annotated[str | None, Field(description="delete_mcp_key：API Key 的 id")] = None,
+    user_id: Annotated[str | None, Field(description="set_user_level：目标用户 id")] = None,
+    level: Annotated[int | None, Field(description="set_user_level：等级 1~6")] = None,
+) -> dict[str, Any]:
+    """修改账户 account 设置：昵称头像、登录密码 password、语义检索 embedding（配置 / 测试 / 重建索引）、签发或删除 API Key（删除后立即失效且不可恢复）；超级管理员还可刷新邀请码、调整用户等级。"""
+    actor = _require_actor("account:write")
+    async with _mcp_session() as db:
+        if action == "update_profile":
+            user = await _load_user(db, actor)
+            data = ProfileUpdateRequest(
+                nickname=_clean(nickname) if nickname is not None else user.nickname,
+                avatar=avatar or user.avatar,  # type: ignore[arg-type]
+            )
+            return _dump(await account_service.update_profile(db, actor, user, data))
+
+        if action == "change_password":
+            passwords = PasswordChangeRequest(
+                current_password=current_password or "", new_password=new_password or ""
+            )
+            await account_service.change_password(
+                db, actor, await _load_user(db, actor), passwords
+            )
+            return {"status": "password_changed"}
+
+        if action in ("update_embedding", "test_embedding"):
+            current = await embedding_service.get_embedding_config_out(db, actor.tenant_id)
+            new_url = _clean(base_url) or current.base_url
+            if current.has_api_key and new_url != current.base_url and embedding_api_key is None:
+                raise ToolError("更换 base_url 时必须同时提供 embedding_api_key，避免把已保存的密钥发往新地址")
+            config = EmbeddingConfigUpdate(
+                base_url=new_url,
+                api_key=embedding_api_key,
+                model=_clean(model) or current.model,
+                dimensions=(dimensions or None) if dimensions is not None else current.dimensions,
+                is_enabled=is_enabled if is_enabled is not None else current.is_enabled,
+            )
+            if action == "test_embedding":
+                return _dump(
+                    await embedding_service.test_embedding_config(
+                        db, actor.tenant_id, override=config
+                    )
+                )
+            return _dump(await embedding_service.save_embedding_config(db, actor, config))
+
+        if action == "reindex_embedding":
+            return _dump(await embedding_service.reindex_tenant_embeddings(db, actor.tenant_id))
+
+        if action == "create_mcp_key":
+            requested = scopes or [s for s in VALID_MCP_SCOPES if actor.has_scope(s)]
+            key = McpApiKeyCreate(
+                name=_need(key_name, "action='create_mcp_key' 必须提供 key_name"),
+                scopes=requested,  # type: ignore[arg-type]
+                expires_in_days=expires_in_days,
+            )
+            return _dump(await mcp_keys_service.create_mcp_key(db, actor, key))
+
+        if action == "delete_mcp_key":
+            ref = _need(key_id, "action='delete_mcp_key' 必须提供 key_id")
+            await mcp_keys_service.revoke_mcp_key(db, actor, ref)
+            return {"status": "deleted", "key_id": ref}
+
+        await _require_superadmin(db, actor)
+        if action == "refresh_invite_code":
+            return _dump(await admin_service.refresh_invite_code(db, actor))
+        if level is None:
+            raise ToolError("action='set_user_level' 必须提供 level")
+        return _dump(
+            await admin_service.update_user_level(
+                db,
+                actor,
+                _need(user_id, "action='set_user_level' 必须提供 user_id"),
+                AdminUserLevelUpdate(level=level),
+            )
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1234,6 +1965,13 @@ async def resource_active_memories() -> str:
 # ---------------------------------------------------------------------------
 
 
+def _request_origin(request: Request) -> str:
+    """Origin the caller used, honouring a reverse proxy. Only echoed back to that same caller."""
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
+    host = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+    return f"{proto or request.url.scheme}://{host or request.url.netloc}"
+
+
 class McpBearerAuthASGI:
     """Authenticates Authorization: Bearer mm_live_... per request and sets ActorContext."""
 
@@ -1279,9 +2017,11 @@ class McpBearerAuthASGI:
             return
 
         token = current_mcp_actor.set(actor)
+        origin_token = current_mcp_origin.set(_request_origin(Request(scope)))
         try:
             await self.inner_app(scope, receive, send)
         finally:
+            current_mcp_origin.reset(origin_token)
             current_mcp_actor.reset(token)
 
 

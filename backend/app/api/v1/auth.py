@@ -27,34 +27,14 @@ from app.schemas.auth import (
     RefreshRequest,
     RegisterRequest,
     RegistrationStatusOut,
-    StorageBreakdownOut,
-    UserLevelTierOut,
     UserOut,
     UserStorageOut,
 )
+from app.services import account as account_service
+from app.services.audit import ActorContext
 from app.services.platform import get_or_create_platform_settings
-from app.services.storage import (
-    USER_LEVEL_SPECS,
-    compute_storage_breakdown,
-    get_level_spec,
-)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-
-
-async def _build_user_out(db: AsyncSession, user: User) -> UserOut:
-    spec = get_level_spec(user.level)
-    breakdown = await compute_storage_breakdown(db, user.id)
-    base = UserOut.model_validate(user)
-    return base.model_copy(
-        update={
-            "level": spec.level,
-            "storage_used_bytes": breakdown.total_bytes,
-            "storage_quota_bytes": spec.quota_bytes,
-            "is_storage_unlimited": spec.is_unlimited,
-            "max_file_bytes": spec.max_file_bytes,
-        }
-    )
 
 
 async def _derive_unique_username(db: AsyncSession, email: str) -> str:
@@ -140,7 +120,7 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
     return AuthTokenResponse(
         access_token=create_access_token(user.id),
         refresh_token=create_refresh_token(user.id),
-        user=await _build_user_out(db, user),
+        user=await account_service.build_user_out(db, user),
     )
 
 
@@ -160,7 +140,7 @@ async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> Au
     return AuthTokenResponse(
         access_token=create_access_token(user.id),
         refresh_token=create_refresh_token(user.id),
-        user=await _build_user_out(db, user),
+        user=await account_service.build_user_out(db, user),
     )
 
 
@@ -180,7 +160,7 @@ async def refresh_token(
     return AuthTokenResponse(
         access_token=create_access_token(user.id),
         refresh_token=create_refresh_token(user.id),
-        user=await _build_user_out(db, user),
+        user=await account_service.build_user_out(db, user),
     )
 
 
@@ -189,7 +169,7 @@ async def me(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserOut:
-    return await _build_user_out(db, user)
+    return await account_service.build_user_out(db, user)
 
 
 @router.get("/storage", response_model=UserStorageOut)
@@ -197,52 +177,7 @@ async def get_my_storage(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserStorageOut:
-    spec = get_level_spec(user.level)
-    breakdown = await compute_storage_breakdown(db, user.id)
-    used = breakdown.total_bytes
-    pct = (
-        round(min(100.0, (used / spec.quota_bytes) * 100.0), 2)
-        if spec.quota_bytes and spec.quota_bytes > 0
-        else 0.0
-    )
-    return UserStorageOut(
-        level=spec.level,
-        level_code=spec.code,
-        level_name_zh=spec.name_zh,
-        level_name_en=spec.name_en,
-        quota_gb=spec.quota_gb,
-        quota_bytes=spec.quota_bytes,
-        max_file_mb=spec.max_file_mb,
-        max_file_bytes=spec.max_file_bytes,
-        is_unlimited=spec.is_unlimited,
-        is_hidden_tier=spec.is_hidden,
-        used_bytes=used,
-        usage_percent=pct,
-        breakdown=StorageBreakdownOut(
-            notes_bytes=breakdown.notes_bytes,
-            todos_bytes=breakdown.todos_bytes,
-            tasks_bytes=breakdown.tasks_bytes,
-            memories_bytes=breakdown.memories_bytes,
-            files_bytes=breakdown.files_bytes,
-            embeddings_bytes=breakdown.embeddings_bytes,
-        ),
-        tiers=[
-            UserLevelTierOut(
-                level=s.level,
-                code=s.code,
-                name_zh=s.name_zh,
-                name_en=s.name_en,
-                quota_gb=s.quota_gb,
-                quota_bytes=s.quota_bytes,
-                max_file_mb=s.max_file_mb,
-                max_file_bytes=s.max_file_bytes,
-                is_hidden=s.is_hidden,
-                is_unlimited=s.is_unlimited,
-            )
-            for s in USER_LEVEL_SPECS.values()
-            if not s.is_hidden
-        ],
-    )
+    return await account_service.get_user_storage(db, user)
 
 
 @router.put("/me", response_model=UserOut)
@@ -251,10 +186,8 @@ async def update_profile(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserOut:
-    user.nickname = payload.nickname
-    user.avatar = payload.avatar
-    await db.commit()
-    return await _build_user_out(db, user)
+    actor = ActorContext(tenant_id=user.id)
+    return await account_service.update_profile(db, actor, user, payload)
 
 
 @router.put("/password")
@@ -263,8 +196,5 @@ async def change_password(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
-    if not verify_password(payload.current_password, user.password_hash):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="当前密码不正确")
-    user.password_hash = hash_password(payload.new_password)
-    await db.commit()
+    await account_service.change_password(db, ActorContext(tenant_id=user.id), user, payload)
     return {"message": "密码已更新"}

@@ -182,11 +182,13 @@ async def test_files_upload_stream_filter_delete_and_trash_cleanup(client, tmp_p
         assert by_query.json()["total"] == 1
         assert by_query.json()["items"][0]["id"] == pdf_file["id"]
 
-        # 8. Delete one file directly -> frees storage and removes disk file
+        # 8. Delete one file -> links stop working at once, purging it frees the storage
         del_res = await client.delete(f"/api/v1/files/{zip_file['id']}", headers=headers)
         assert del_res.status_code == 204
         gone = await client.get(zip_file["signed_url"])
         assert gone.status_code == 404
+        purged = await client.delete(f"/api/v1/trash/file/{zip_file['id']}", headers=headers)
+        assert purged.status_code == 204
 
         # 9. Trash + permanent purge of note automatically deletes attached files
         soft_del = await client.delete(f"/api/v1/notes/{note_id}", headers=headers)

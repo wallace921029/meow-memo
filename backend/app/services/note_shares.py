@@ -288,6 +288,7 @@ async def _load_public_note_files(
                     FileAsset.resource_type == "note",
                     FileAsset.resource_id == note.id,
                     FileAsset.placement.in_(("attachment", "inline")),
+                    FileAsset.deleted_at.is_(None),
                 )
                 .order_by(desc(FileAsset.created_at), FileAsset.id)
             )

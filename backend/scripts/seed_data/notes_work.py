@@ -192,23 +192,18 @@ NOTES: list[NoteSpec] = [
 
             | 工具 | Scope | 说明 |
             | --- | --- | --- |
-            | `list_note_groups` | `notes:read` | 分组树 |
-            | `list_notes` | `notes:read` | 分页列出元数据（不含正文） |
+            | `list_notes` | `notes:read` | 分页列出元数据（不含正文），可附带分组树 |
             | `get_note` | `notes:read` | 单篇正文 |
-            | `search_notes` | `notes:read` | 搜索笔记 |
-            | `create_note` / `update_note` | `notes:write` | 创建 / 更新 |
-            | `delete_note` | `notes:write` | 软删除到回收站 |
+            | `manage_note` | `notes:write` | 创建 / 更新 / 软删除 / 恢复 / 公开分享 |
+            | `manage_note_group` | `notes:write` | 管理分组 |
 
             ## Memories
 
             | 工具 | Scope | 说明 |
             | --- | --- | --- |
             | `list_memories` | `memories:read` | 按层级 / 状态 / 标签列出 |
-            | `search_memories` | `memories:read` | 检索并更新命中计数 |
             | `get_memory_context` | `memories:read` | Agent 开场上下文聚合包 |
-            | `add_memory` / `update_memory` | `memories:write` | 新增 / 更新 |
-            | `promote_memory` | `memories:write` | 提炼升级 |
-            | `delete_memory` | `memories:write` | 软删除 |
+            | `manage_memory` | `memories:write` | 新增 / 更新 / 提炼升级 / 软删除 / 恢复 |
 
             ## 调用示例
 
@@ -321,7 +316,7 @@ NOTES: list[NoteSpec] = [
             ],
             planned=[
                 "导出 ZIP 中文文件名回归测试",
-                "promote_memory 多条合并测试",
+                "manage_memory(promote) 多条合并测试",
                 "整理 v1 发布清单",
             ],
             risks=["Embedding 服务连通性不稳定，需要准备 Ollama 回退方案。"],
@@ -353,7 +348,7 @@ NOTES: list[NoteSpec] = [
 
             ## Action Items
 
-            - [ ] 我：补 `promote_memory` 的审计摘要格式（12-22 前）
+            - [ ] 我：补 `manage_memory(promote)` 的审计摘要格式（12-22 前）
             - [x] 产品：更新设置页文案
             - [ ] 后端：评估 Key 过期时间的选择范围
         """),

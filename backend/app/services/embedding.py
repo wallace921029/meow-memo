@@ -19,6 +19,7 @@ from app.schemas.settings import (
     EmbeddingTestResponse,
     ReindexResponse,
 )
+from app.services.audit import ActorContext, record_audit
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +190,22 @@ async def upsert_embedding_config(
 
     await db.commit()
     return await get_embedding_config_out(db, tenant_id)
+
+
+async def save_embedding_config(
+    db: AsyncSession, actor: ActorContext, data: EmbeddingConfigUpdate
+) -> EmbeddingConfigOut:
+    result = await upsert_embedding_config(db, actor.tenant_id, data)
+    await record_audit(
+        db,
+        actor,
+        "update_embedding_config",
+        "embedding_config",
+        actor.tenant_id,
+        f"更新 Embedding 配置 ({data.model}, enabled={data.is_enabled})",
+    )
+    await db.commit()
+    return result
 
 
 async def get_active_embedding_credentials(

@@ -174,6 +174,7 @@ async def unified_search(
             sub_res = await db.execute(
                 select(TodoSubtask.todo_id, TodoSubtask.title).where(
                     TodoSubtask.todo_id.in_([t.id for t in todos]),
+                    TodoSubtask.deleted_at.is_(None),
                 )
             )
             grouped_subs: dict[str, list[str]] = {}
@@ -213,6 +214,7 @@ async def unified_search(
                     await db.execute(
                         select(TaskColumn).where(
                             TaskColumn.project_id.in_(list(task_proj_map.keys())),
+                            TaskColumn.deleted_at.is_(None),
                         )
                     )
                 )
@@ -235,6 +237,7 @@ async def unified_search(
                 sub_res = await db.execute(
                     select(TaskSubtask.task_id, TaskSubtask.title).where(
                         TaskSubtask.task_id.in_([t.id for t in tasks]),
+                        TaskSubtask.deleted_at.is_(None),
                     )
                 )
                 grouped_tsubs: dict[str, list[str]] = {}

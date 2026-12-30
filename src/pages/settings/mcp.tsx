@@ -38,6 +38,10 @@ export default function McpPage() {
     { value: "tasks:write", label: "tasks:write", desc: t("settings.scopeTasksWrite") },
     { value: "memories:read", label: "memories:read", desc: t("settings.scopeMemoriesRead") },
     { value: "memories:write", label: "memories:write", desc: t("settings.scopeMemoriesWrite") },
+    { value: "friends:read", label: "friends:read", desc: t("settings.scopeFriendsRead") },
+    { value: "friends:write", label: "friends:write", desc: t("settings.scopeFriendsWrite") },
+    { value: "account:read", label: "account:read", desc: t("settings.scopeAccountRead") },
+    { value: "account:write", label: "account:write", desc: t("settings.scopeAccountWrite") },
   ];
 
   const [mcpKeys, setMcpKeys] = useState<McpApiKey[]>([]);
@@ -52,6 +56,8 @@ export default function McpPage() {
     "tasks:write",
     "memories:read",
     "memories:write",
+    "friends:read",
+    // friends:write affects other people and account:* the account itself, so they stay opt-in.
   ]);
   const [newKeyExpiry, setNewKeyExpiry] = useState("");
   const [expandedKeyIds, setExpandedKeyIds] = useState<Set<string>>(() => new Set());

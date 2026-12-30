@@ -81,7 +81,7 @@ SPECS: list[MemorySpec] = [
         summary="当前迭代（12 月下旬）：MCP 鉴权与审计日志联调",
         content=(
             "12 月迭代重点：MCP Streamable HTTP 鉴权、精细权限 Scope 校验、审计日志页面联调。"
-            "剩余事项：导出 ZIP 中文文件名回归测试、promote_memory 多条合并测试。"
+            "剩余事项：导出 ZIP 中文文件名回归测试、manage_memory(promote) 多条合并测试。"
         ),
         tags=["project:meow-memo", "sprint"],
         linked="weekly-1221",

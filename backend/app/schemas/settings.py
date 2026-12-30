@@ -15,6 +15,10 @@ McpScope = Literal[
     "tasks:write",
     "memories:read",
     "memories:write",
+    "friends:read",
+    "friends:write",
+    "account:read",
+    "account:write",
 ]
 
 

@@ -72,7 +72,7 @@ async def test_mcp_streamable_http_auth_scopes_tools_resources_and_audit(client)
         "get_memory_context",
         "list_memories",
         "manage_memory",
-        "promote_memory",
+        "list_trash",
         "unified_search",
     }
     assert tools_by_name["list_memories"]["annotations"]["readOnlyHint"] is True
@@ -84,7 +84,7 @@ async def test_mcp_streamable_http_auth_scopes_tools_resources_and_audit(client)
     res_uris = {r["uri"] for r in res_list_resp.json()["result"]["resources"]}
     assert res_uris == {"meow://memories/long", "meow://memories/active"}
 
-    # Add a short memory via manage_memory(action="add")
+    # Add a short memory via manage_memory(action="create")
     created_mem = _tool_json(
         await _mcp_rpc(
             client,
@@ -93,7 +93,7 @@ async def test_mcp_streamable_http_auth_scopes_tools_resources_and_audit(client)
             {
                 "name": "manage_memory",
                 "arguments": {
-                    "action": "add",
+                    "action": "create",
                     "content": "User is building Meow Memo v1 with FastAPI",
                     "tier": "short",
                     "summary": "Current project",
@@ -147,10 +147,11 @@ async def test_mcp_streamable_http_auth_scopes_tools_resources_and_audit(client)
             mem_raw_key,
             "tools/call",
             {
-                "name": "promote_memory",
+                "name": "manage_memory",
                 "arguments": {
+                    "action": "promote",
                     "source_memory_ids": [created_mem["id"]],
-                    "target_tier": "long",
+                    "tier": "long",
                     "summary": "Core stack",
                     "content": "Meow Memo uses FastAPI + React + MCP.",
                 },
@@ -234,7 +235,7 @@ async def test_mcp_streamable_http_auth_scopes_tools_resources_and_audit(client)
     long_list = json.loads(res_resp.json()["result"]["contents"][0]["text"])
     assert len(long_list) == 1
 
-    # 3. Full-scope key: verify exact 18 tools total & full Notes/Groups/Memory workflows
+    # 3. Full-scope key: verify exact tool total & full Notes/Groups/Memory workflows
     all_scopes_key = (
         await client.post(
             "/api/v1/mcp-keys",
@@ -249,6 +250,10 @@ async def test_mcp_streamable_http_auth_scopes_tools_resources_and_audit(client)
                     "tasks:write",
                     "memories:read",
                     "memories:write",
+                    "friends:read",
+                    "friends:write",
+                    "account:read",
+                    "account:write",
                 ],
             },
             headers=headers,
@@ -256,7 +261,7 @@ async def test_mcp_streamable_http_auth_scopes_tools_resources_and_audit(client)
     ).json()["raw_key"]
     all_tools_resp = await _mcp_rpc(client, all_scopes_key, "tools/list", {})
     all_tools = {t["name"]: t for t in all_tools_resp.json()["result"]["tools"]}
-    assert len(all_tools) == 18
+    assert len(all_tools) == 23
     assert "note_type" not in all_tools["manage_note"]["inputSchema"].get("properties", {})
 
     full_key = (

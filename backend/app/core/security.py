@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import secrets
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import bcrypt
 import jwt
@@ -23,6 +23,10 @@ VALID_MCP_SCOPES = (
     "tasks:write",
     "memories:read",
     "memories:write",
+    "friends:read",
+    "friends:write",
+    "account:read",
+    "account:write",
 )
 
 
@@ -78,6 +82,26 @@ def decode_token(token: str, expected_type: str = "access") -> str | None:
         return None
     sub = payload.get("sub")
     return str(sub) if sub else None
+
+
+def create_upload_ticket(key_id: str, resource_type: str, resource_id: str, ttl: timedelta) -> str:
+    """Lets the holder upload to one record on behalf of an MCP key, without exposing the key."""
+    payload = {
+        "type": "file_upload",
+        "key_id": key_id,
+        "resource_type": resource_type,
+        "resource_id": resource_id,
+        "exp": int((datetime.now(timezone.utc) + ttl).timestamp()),
+    }
+    return jwt.encode(payload, get_settings().app_secret_key, algorithm=JWT_ALGORITHM)
+
+
+def decode_upload_ticket(ticket: str) -> dict[str, str] | None:
+    try:
+        payload = jwt.decode(ticket, get_settings().app_secret_key, algorithms=[JWT_ALGORITHM])
+    except jwt.PyJWTError:
+        return None
+    return payload if payload.get("type") == "file_upload" else None
 
 
 def _get_fernet() -> Fernet:

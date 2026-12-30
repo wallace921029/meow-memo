@@ -86,7 +86,8 @@ flowchart TB
   - 支持上传单个或多个 `.md` / `.txt` 文件导入为笔记（保留文件名作为标题，按扩展名自动识别类型）。
   - 支持单篇导出为 `.md` / `.txt`，以及按分组或全量导出为 `.zip`。
 - **软删除与回收站**：
-  - 删除笔记仅写入 `deleted_at`，进入回收站；支持一键恢复或彻底清除。
+  - 所有内容（笔记、待办、任务、记忆、各类容器，以及附件、子任务、泳道）删除时仅写入 `deleted_at`，进入回收站；支持一键恢复或彻底清除。
+  - 分享链接、好友与协作关系、API Key 不是内容，移除后直接失效，不进回收站。
 
 ### 3.3 记忆模块（Memories）
 
@@ -150,7 +151,7 @@ flowchart TB
   - `memories:read`：读取与搜索各层级记忆、获取上下文聚合包
   - `memories:write`：新增/更新/提炼升级/归档/软删除记忆
 - **防误操作与可审计**：
-  - MCP 删除操作全部走**软删除**，不暴露永久物理删除工具；
+  - MCP 删除操作全部走**软删除**，不暴露彻底删除与清空回收站；
   - 所有 MCP 写操作写入 `audit_logs`（记录时间、使用的 API Key 名称、动作、目标资源 ID 与变更摘要），前端设置页可直接查看 AI 操作历史。
 
 ---
@@ -191,28 +192,34 @@ flowchart TB
 
 ### 6.1 MCP Tools
 
-| Tool 名称 | 所需 Scope | 功能说明 |
+`tools/list` 只返回当前 Key 有权使用的工具，参数说明见各工具的 schema。
+
+| 模块 | 读取 | 写入（`action`） |
 | --- | --- | --- |
-| `list_note_groups` | `notes:read` | 获取笔记分组树结构 |
-| `create_note_group` | `notes:write` | 创建分组（支持指定 `parent_id`） |
-| `list_notes` | `notes:read` | 按分组/标签/类型分页列出笔记元数据（不含长正文，省 Token） |
-| `get_note` | `notes:read` | 获取单篇笔记完整正文与元数据 |
-| `create_note` | `notes:write` | 创建 `.md` 或 `.txt` 笔记 |
-| `update_note` | `notes:write` | 更新笔记标题、正文、分组、标签（支持追加或覆盖） |
-| `delete_note` | `notes:write` | 软删除笔记到回收站 |
-| `search_notes` | `notes:read` | 搜索笔记（自动按租户配置走混合或关键词检索） |
-| `list_memories` | `memories:read` | 按层级（`short`/`mid`/`long`）、状态、标签列出记忆 |
-| `add_memory` | `memories:write` | 写入新记忆条目（可指定层级、重要度、标签、TTL、关联笔记） |
-| `update_memory` | `memories:write` | 更新记忆正文、重要度、标签或过期时间 |
-| `promote_memory` | `memories:write` | 将一条或多条低层记忆提炼合并升级到 `mid` 或 `long` |
-| `delete_memory` | `memories:write` | 软删除记忆到回收站 |
-| `search_memories` | `memories:read` | 检索相关记忆（并自动更新命中计数与最近访问时间） |
-| `get_memory_context` | `memories:read` | **Agent 开场专用**：一次返回长期核心记忆 + 活跃中期记忆 + 最近短期记忆 + 可选 query 召回 |
-| `unified_search` | `notes:read` + `memories:read` | 跨笔记与记忆统一搜索 |
+| 全局 | `unified_search` | |
+| 笔记 `notes:*` | `list_notes`、`get_note` | `manage_note`（create / update / delete / restore / share / unshare）、`manage_note_group` |
+| 待办 `todos:*` | `list_todos` | `manage_todo`、`manage_todo_list` |
+| 任务 `tasks:*` | `query_tasks`（projects / board / list / detail） | `manage_task`（含 move）、`manage_task_project`（含泳道增删改、恢复与重排） |
+| 子任务 | 随父项返回 | `manage_subtask`（待办与任务通用） |
+| 记忆 `memories:*` | `get_memory_context`、`list_memories` | `manage_memory`（含 promote 提炼升级） |
+| 附件 | `list_files` | `manage_file`（upload / create_upload_url / delete / restore） |
+| 回收站 | `list_trash` | 各 `manage_*` 的 `restore` |
+| 好友协作 `friends:*` | `list_people` | `manage_friend`、`manage_collaborator` |
+| 账户与平台 `account:*` | `query_account`（用户信息 / 审计日志 / Embedding / API Key / 平台用户 / 邀请码） | `manage_account` |
+
+- 附件与回收站没有独立 Scope，按所属对象的模块校验：只有 `notes:read` 的 Key 只能看到笔记的附件和已删除笔记。
+- `manage_collaborator` 需要 `friends:write` 加上对应模块的写权限；`list_people` 查看某对象的成员只需该模块的读权限。
+- 除彻底删除与清空回收站外，MCP 与账户所有者权限对等。另外不提供登录注册和整库 ZIP 导出（笔记可逐篇读取）。
+- `account:*` 在网页端创建 Key 时默认不勾选，已有 Key 不会自动获得。平台管理操作还要求 Key 的所有者是超级管理员。
+- `create_mcp_key` 只能签发权限和有效期都不超过自身的 Key；`query_account` 不返回已有 Key 的明文；改密码需要当前密码；更换 Embedding 地址需要重新提供密钥。
+- 上传：`upload` 把内容放在工具参数里，受 MCP SDK 默认 4 MB 请求体限制，Base64 后约合 3 MB 原文件。更大的文件用 `create_upload_url` 取得 15 分钟有效的直传链接（`POST /files/upload-by-ticket`），上限与网页端相同；Key 被删除或过期后链接立即失效。
+- 新增 REST 接口时，需在 `backend/tests/test_mcp_alignment.py` 中登记对应工具或不开放的原因，否则测试失败。
 
 ### 6.2 MCP Resources
 
 - `meow://notes/tree`（需 `notes:read`）：当前租户的分组与笔记目录树摘要
+- `meow://todos/today`（需 `todos:read`）：今日到期与逾期未完成待办
+- `meow://tasks/board`（需 `tasks:read`）：全部任务项目及首个项目的看板
 - `meow://memories/long`（需 `memories:read`）：所有活跃长期记忆列表
 - `meow://memories/active`（需 `memories:read`）：近期活跃记忆概览（长期 + 中期 + 未过期短期）
 

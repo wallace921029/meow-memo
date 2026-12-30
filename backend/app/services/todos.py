@@ -117,7 +117,7 @@ async def _load_subtasks_map(
         return {}
     res = await db.execute(
         select(TodoSubtask)
-        .where(TodoSubtask.todo_id.in_(todo_ids))
+        .where(TodoSubtask.todo_id.in_(todo_ids), TodoSubtask.deleted_at.is_(None))
         .order_by(asc(TodoSubtask.sort_order), asc(TodoSubtask.created_at), TodoSubtask.id)
     )
     grouped: dict[str, list[TodoSubtask]] = defaultdict(list)
@@ -867,6 +867,7 @@ async def update_subtask(
         select(TodoSubtask).where(
             TodoSubtask.id == subtask_id,
             TodoSubtask.todo_id == todo.id,
+            TodoSubtask.deleted_at.is_(None),
         )
     )
     sub = res.scalar_one_or_none()
@@ -903,13 +904,14 @@ async def delete_subtask(
         select(TodoSubtask).where(
             TodoSubtask.id == subtask_id,
             TodoSubtask.todo_id == todo.id,
+            TodoSubtask.deleted_at.is_(None),
         )
     )
     sub = res.scalar_one_or_none()
     if sub is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="子任务不存在")
     sub_title = sub.title
-    await db.delete(sub)
+    sub.deleted_at = utcnow()
     todo.updated_by_user_id = actor.tenant_id
     todo.updated_at = utcnow()
     await record_audit(

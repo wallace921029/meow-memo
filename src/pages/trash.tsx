@@ -5,15 +5,19 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   Brain,
   CheckSquare,
+  Columns3,
   FileText,
   Folder,
   FolderKanban,
   Kanban,
   Layers,
+  ListChecks,
   ListTodo,
+  Paperclip,
   RotateCcw,
   Trash2,
 } from "lucide-react";
+import { useAuth } from "@/context/auth-context";
 import { api, getApiError } from "@/lib/api";
 import { SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import type { TrashItem } from "@/types/api";
@@ -25,13 +29,33 @@ import { toast } from "@/components/ui/toast";
 import { TruncatedText } from "@/components/ui/truncated-tooltip";
 import { Button } from "@/components/ui/button";
 
+type TrashType = TrashItem["resource_type"];
+type TrashFilter = "all" | Exclude<TrashType, "todo_subtask" | "task_subtask"> | "subtask";
+
+const TYPE_ICONS = {
+  note: FileText,
+  todo: CheckSquare,
+  todo_list: ListTodo,
+  todo_subtask: ListChecks,
+  task: Kanban,
+  task_project: FolderKanban,
+  task_column: Columns3,
+  task_subtask: ListChecks,
+  memory: Brain,
+  note_group: Folder,
+  file: Paperclip,
+} satisfies Record<TrashType, unknown>;
+
+function filterOf(type: TrashType): TrashFilter {
+  return type === "todo_subtask" || type === "task_subtask" ? "subtask" : type;
+}
+
 export default function TrashPage() {
   const { t } = useTranslation();
+  const { refreshMe } = useAuth();
   const [items, setItems] = useState<TrashItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState<
-    "all" | "note" | "todo" | "todo_list" | "task" | "task_project" | "memory" | "note_group"
-  >("all");
+  const [filter, setFilter] = useState<TrashFilter>("all");
   const [purgeTarget, setPurgeTarget] = useState<TrashItem | null>(null);
   const [emptyConfirmOpen, setEmptyConfirmOpen] = useState(false);
 
@@ -66,6 +90,7 @@ export default function TrashPage() {
       await api.delete(`/trash/${item.resource_type}/${item.id}`);
       toast.add({ title: t("trash.purgedToast", { title: item.title }), type: "info" });
       await loadTrash();
+      void refreshMe();
     } catch (err) {
       toast.add({ title: getApiError(err, t("trash.deleteFailed")), type: "error" });
     }
@@ -79,39 +104,45 @@ export default function TrashPage() {
         type: "info",
       });
       await loadTrash();
+      void refreshMe();
     } catch (err) {
       toast.add({ title: getApiError(err, t("trash.emptyFailed")), type: "error" });
     }
   };
 
-  const counts = {
-    all: items.length,
-    note: items.filter((i) => i.resource_type === "note").length,
-    todo: items.filter((i) => i.resource_type === "todo").length,
-    todo_list: items.filter((i) => i.resource_type === "todo_list").length,
-    task: items.filter((i) => i.resource_type === "task").length,
-    task_project: items.filter((i) => i.resource_type === "task_project").length,
-    memory: items.filter((i) => i.resource_type === "memory").length,
-    note_group: items.filter((i) => i.resource_type === "note_group").length,
+  const countOf = (id: TrashFilter) =>
+    id === "all" ? items.length : items.filter((i) => filterOf(i.resource_type) === id).length;
+  const filtered =
+    filter === "all" ? items : items.filter((i) => filterOf(i.resource_type) === filter);
+
+  const filterTabs = (
+    [
+      { id: "all", label: t("trash.filterAll"), icon: Layers },
+      { id: "note", label: t("trash.filterNotes"), icon: FileText },
+      { id: "todo", label: t("trash.filterTodos"), icon: CheckSquare },
+      { id: "todo_list", label: t("trash.filterTodoLists"), icon: ListTodo },
+      { id: "task", label: t("trash.filterTasks"), icon: Kanban },
+      { id: "task_project", label: t("trash.filterTaskProjects"), icon: FolderKanban },
+      { id: "task_column", label: t("trash.filterTaskColumns"), icon: Columns3 },
+      { id: "subtask", label: t("trash.filterSubtasks"), icon: ListChecks },
+      { id: "memory", label: t("trash.filterMemories"), icon: Brain },
+      { id: "note_group", label: t("trash.filterGroups"), icon: Folder },
+      { id: "file", label: t("trash.filterFiles"), icon: Paperclip },
+    ] as const
+  ).map((tab) => ({ ...tab, count: countOf(tab.id) }));
+
+  const typeLabels: Record<Exclude<TrashType, "memory">, string> = {
+    note: t("trash.typeNote"),
+    todo: t("trash.typeTodo"),
+    todo_list: t("trash.typeTodoList"),
+    todo_subtask: t("trash.typeSubtask"),
+    task: t("trash.typeTask"),
+    task_project: t("trash.typeTaskProject"),
+    task_column: t("trash.typeTaskColumn"),
+    task_subtask: t("trash.typeSubtask"),
+    note_group: t("trash.typeGroup"),
+    file: t("trash.typeFile"),
   };
-
-  const filtered = filter === "all" ? items : items.filter((i) => i.resource_type === filter);
-
-  const filterTabs = [
-    { id: "all", label: t("trash.filterAll"), count: counts.all, icon: Layers },
-    { id: "note", label: t("trash.filterNotes"), count: counts.note, icon: FileText },
-    { id: "todo", label: t("trash.filterTodos"), count: counts.todo, icon: CheckSquare },
-    { id: "todo_list", label: t("trash.filterTodoLists"), count: counts.todo_list, icon: ListTodo },
-    { id: "task", label: t("trash.filterTasks"), count: counts.task, icon: Kanban },
-    {
-      id: "task_project",
-      label: t("trash.filterTaskProjects"),
-      count: counts.task_project,
-      icon: FolderKanban,
-    },
-    { id: "memory", label: t("trash.filterMemories"), count: counts.memory, icon: Brain },
-    { id: "note_group", label: t("trash.filterGroups"), count: counts.note_group, icon: Folder },
-  ] as const;
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-transparent">
@@ -212,7 +243,9 @@ export default function TrashPage() {
         ) : (
           <div className="mx-auto max-w-4xl space-y-2.5">
             <AnimatePresence mode="popLayout">
-            {filtered.map((item, idx) => (
+            {filtered.map((item, idx) => {
+              const TypeIcon = TYPE_ICONS[item.resource_type];
+              return (
               <motion.div
                 key={`${item.resource_type}-${item.id}`}
                 layout
@@ -226,29 +259,13 @@ export default function TrashPage() {
                 <div className="min-w-0 flex-1 space-y-1.5">
                   <div className="flex items-center gap-2">
                     <span className="flex size-7 shrink-0 items-center justify-center rounded-xl bg-accent text-accent-foreground">
-                      {item.resource_type === "note" && <FileText className="size-3.5" />}
-                      {item.resource_type === "todo" && <CheckSquare className="size-3.5" />}
-                      {item.resource_type === "todo_list" && <ListTodo className="size-3.5" />}
-                      {item.resource_type === "task" && <Kanban className="size-3.5" />}
-                      {item.resource_type === "task_project" && <FolderKanban className="size-3.5" />}
-                      {item.resource_type === "memory" && <Brain className="size-3.5" />}
-                      {item.resource_type === "note_group" && <Folder className="size-3.5" />}
+                      <TypeIcon className="size-3.5" />
                     </span>
                     <TruncatedText text={item.title} side="top" className="text-sm font-semibold" />
                     <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
-                      {item.resource_type === "note"
-                        ? t("trash.typeNote")
-                        : item.resource_type === "todo"
-                          ? t("trash.typeTodo")
-                          : item.resource_type === "todo_list"
-                            ? t("trash.typeTodoList")
-                            : item.resource_type === "task"
-                              ? t("trash.typeTask")
-                              : item.resource_type === "task_project"
-                                ? t("trash.typeTaskProject")
-                                : item.resource_type === "memory"
-                                  ? t("trash.typeMemory", { tier: String(item.extra.tier || "") })
-                                  : t("trash.typeGroup")}
+                      {item.resource_type === "memory"
+                        ? t("trash.typeMemory", { tier: String(item.extra.tier || "") })
+                        : typeLabels[item.resource_type]}
                     </span>
                   </div>
                   {item.preview && (
@@ -280,7 +297,8 @@ export default function TrashPage() {
                   </Button>
                 </div>
               </motion.div>
-            ))}
+              );
+            })}
             </AnimatePresence>
           </div>
         )}

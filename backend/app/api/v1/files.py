@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Form, Header, Query, UploadFile, status
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_actor
 from app.core.database import get_db
-from app.core.security import decode_token
+from app.core.security import decode_token, decode_upload_ticket
 from app.schemas.files import (
     FileAssetOut,
     FileCategory,
@@ -16,6 +16,7 @@ from app.schemas.files import (
     FileResourceType,
 )
 from app.services import files as file_service
+from app.services import mcp_keys as mcp_keys_service
 from app.services.audit import ActorContext
 
 router = APIRouter(prefix="/files", tags=["files"])
@@ -49,6 +50,25 @@ async def upload_file(
         from_editor=from_editor,
         resource_type=resource_type,
         resource_id=resource_id,
+    )
+
+
+@router.post(
+    "/upload-by-ticket", response_model=FileAssetOut, status_code=status.HTTP_201_CREATED
+)
+async def upload_file_by_ticket(ticket: str, db: Database, file: UploadFile) -> FileAssetOut:
+    """Upload link issued over MCP, for files too large to pass through a tool call."""
+    claims = decode_upload_ticket(ticket)
+    # Resolving the key again makes a deleted or expired key invalidate its links at once.
+    actor = await mcp_keys_service.get_key_actor(db, claims["key_id"]) if claims else None
+    if claims is None or actor is None or not actor.has_scope(f"{claims['resource_type']}s:write"):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="上传链接无效或已过期")
+    return await file_service.upload_file_asset(
+        db,
+        actor,
+        file,
+        resource_type=claims["resource_type"],  # type: ignore[arg-type]
+        resource_id=claims["resource_id"],
     )
 
 
@@ -121,4 +141,4 @@ async def delete_file(
     db: Database,
     file_id: str,
 ) -> None:
-    await file_service.delete_file_asset(db, actor, file_id)
+    await file_service.soft_delete_file_asset(db, actor, file_id)

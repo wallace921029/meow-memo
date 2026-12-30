@@ -7,6 +7,9 @@ import pytest
 
 from tests.conftest import register_and_headers
 
+# Cross-module read tools, visible to any key that can read notes, todos or tasks.
+SHARED_READ_TOOLS = {"list_files", "list_trash", "list_people"}
+
 
 async def _mcp_rpc(client, api_key: str, method: str, params: dict | None = None, req_id: int = 1):
     payload: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
@@ -230,10 +233,10 @@ async def test_mcp_todo_tools_scopes_and_today_resource(client):
         )
     ).json()["raw_key"]
 
-    # Verify dynamic scope filtering on tools/list: read-only key only sees list_todos + unified_search
+    # Verify dynamic scope filtering on tools/list: read-only key only sees read tools
     ro_tools_resp = await _mcp_rpc(client, ro_key, "tools/list", {})
     ro_tools = {t["name"]: t for t in ro_tools_resp.json()["result"]["tools"]}
-    assert set(ro_tools) == {"list_todos", "unified_search"}
+    assert set(ro_tools) == {"list_todos", "unified_search", *SHARED_READ_TOOLS}
     assert ro_tools["list_todos"]["annotations"]["readOnlyHint"] is True
 
     rw_tools_resp = await _mcp_rpc(client, rw_key, "tools/list", {})
@@ -242,8 +245,10 @@ async def test_mcp_todo_tools_scopes_and_today_resource(client):
         "list_todos",
         "manage_todo",
         "manage_todo_list",
-        "manage_todo_subtask",
+        "manage_subtask",
+        "manage_file",
         "unified_search",
+        *SHARED_READ_TOOLS,
     }
     assert rw_tools["manage_todo"]["annotations"]["destructiveHint"] is True
 
@@ -311,8 +316,8 @@ async def test_mcp_todo_tools_scopes_and_today_resource(client):
             rw_key,
             "tools/call",
             {
-                "name": "manage_todo_subtask",
-                "arguments": {"todo_id": todo["id"], "action": "add", "title": "Merge to main"},
+                "name": "manage_subtask",
+                "arguments": {"parent_type": "todo", "parent_id": todo["id"], "action": "create", "titles": ["Merge to main"]},
             },
         )
     )
@@ -322,11 +327,11 @@ async def test_mcp_todo_tools_scopes_and_today_resource(client):
             rw_key,
             "tools/call",
             {
-                "name": "manage_todo_subtask",
+                "name": "manage_subtask",
                 "arguments": {
-                    "todo_id": todo["id"],
+                    "parent_type": "todo", "parent_id": todo["id"],
                     "action": "update",
-                    "subtask_id": sub2["id"],
+                    "subtask_id": sub2["created"][0]["id"],
                     "is_completed": True,
                 },
             },
@@ -388,10 +393,10 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
         )
     ).json()["raw_key"]
 
-    # 1. Verify updated manage_todo_subtask annotations (destructive + non-idempotent)
+    # 1. Verify updated manage_subtask annotations (destructive + non-idempotent)
     tools_resp = await _mcp_rpc(client, rw_key, "tools/list", {})
     tools = {t["name"]: t for t in tools_resp.json()["result"]["tools"]}
-    sub_ann = tools["manage_todo_subtask"]["annotations"]
+    sub_ann = tools["manage_subtask"]["annotations"]
     assert sub_ann["destructiveHint"] is True
     assert sub_ann["idempotentHint"] is False
 
@@ -629,17 +634,17 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
     assert bad_range.json()["result"]["isError"] is True
     assert "due_from" in bad_range.json()["result"]["content"][0]["text"]
 
-    # 7. Batch subtask creation via manage_todo_subtask(action="add", titles=[...])
+    # 7. Batch subtask creation via manage_subtask(action="create", titles=[...])
     batch = _tool_json(
         await _mcp_rpc(
             client,
             rw_key,
             "tools/call",
             {
-                "name": "manage_todo_subtask",
+                "name": "manage_subtask",
                 "arguments": {
-                    "todo_id": t_today_a["id"],
-                    "action": "add",
+                    "parent_type": "todo", "parent_id": t_today_a["id"],
+                    "action": "create",
                     "titles": ["Step 1", "  ", "Step 2", "Step 3"],
                 },
             },

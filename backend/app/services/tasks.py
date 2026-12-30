@@ -164,7 +164,7 @@ def to_task_out(
 async def _load_project_columns(db: AsyncSession, project_id: str) -> list[TaskColumn]:
     res = await db.execute(
         select(TaskColumn)
-        .where(TaskColumn.project_id == project_id)
+        .where(TaskColumn.project_id == project_id, TaskColumn.deleted_at.is_(None))
         .order_by(asc(TaskColumn.sort_order), asc(TaskColumn.created_at), TaskColumn.id)
     )
     return list(res.scalars().all())
@@ -178,6 +178,7 @@ async def _ensure_column_exists(
         select(TaskColumn).where(
             TaskColumn.id == cleaned,
             TaskColumn.project_id == project_id,
+            TaskColumn.deleted_at.is_(None),
         )
     )
     col = res.scalar_one_or_none()
@@ -187,6 +188,7 @@ async def _ensure_column_exists(
             .where(
                 func.lower(TaskColumn.name) == cleaned.lower(),
                 TaskColumn.project_id == project_id,
+                TaskColumn.deleted_at.is_(None),
             )
             .order_by(asc(TaskColumn.sort_order), TaskColumn.id)
         )
@@ -224,7 +226,7 @@ async def _load_subtasks_map(db: AsyncSession, task_ids: list[str]) -> dict[str,
         return {}
     res = await db.execute(
         select(TaskSubtask)
-        .where(TaskSubtask.task_id.in_(task_ids))
+        .where(TaskSubtask.task_id.in_(task_ids), TaskSubtask.deleted_at.is_(None))
         .order_by(asc(TaskSubtask.sort_order), asc(TaskSubtask.created_at), TaskSubtask.id)
     )
     grouped: dict[str, list[TaskSubtask]] = defaultdict(list)
@@ -383,7 +385,7 @@ async def list_projects(db: AsyncSession, tenant_id: str) -> list[TaskProjectOut
     project_ids = [p.id for p in projects]
     cols_res = await db.execute(
         select(TaskColumn)
-        .where(TaskColumn.project_id.in_(project_ids))
+        .where(TaskColumn.project_id.in_(project_ids), TaskColumn.deleted_at.is_(None))
         .order_by(asc(TaskColumn.sort_order), asc(TaskColumn.created_at), TaskColumn.id)
     )
     cols_by_project: dict[str, list[TaskColumn]] = defaultdict(list)
@@ -812,7 +814,7 @@ async def delete_column(
             item.completed_at = None
 
     col_name = col.name
-    await db.delete(col)
+    col.deleted_at = now
     await record_audit(
         db,
         actor,
@@ -1021,7 +1023,10 @@ async def list_tasks_page(
     cols = list(
         (
             await db.execute(
-                select(TaskColumn).where(TaskColumn.project_id.in_(list(proj_map.keys())))
+                select(TaskColumn).where(
+                    TaskColumn.project_id.in_(list(proj_map.keys())),
+                    TaskColumn.deleted_at.is_(None),
+                )
             )
         )
         .scalars()
@@ -1513,6 +1518,7 @@ async def update_subtask(
         select(TaskSubtask).where(
             TaskSubtask.id == subtask_id,
             TaskSubtask.task_id == task.id,
+            TaskSubtask.deleted_at.is_(None),
         )
     )
     sub = res.scalar_one_or_none()
@@ -1560,13 +1566,14 @@ async def delete_subtask(
         select(TaskSubtask).where(
             TaskSubtask.id == subtask_id,
             TaskSubtask.task_id == task.id,
+            TaskSubtask.deleted_at.is_(None),
         )
     )
     sub = res.scalar_one_or_none()
     if sub is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="子任务不存在")
     sub_title = sub.title
-    await db.delete(sub)
+    sub.deleted_at = utcnow()
     task.updated_by_user_id = actor.tenant_id
     task.updated_at = utcnow()
     await record_audit(
