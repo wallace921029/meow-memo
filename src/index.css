@@ -135,6 +135,120 @@
   }
 }
 
+/* Page background. Registered as colors so the palette can fade when the module changes. */
+@property --aurora-base {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #f3f2f7;
+}
+@property --aurora-1-from {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #8b7cf6;
+}
+@property --aurora-1-via {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #6c5ce7;
+}
+@property --aurora-1-to {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #a855f7;
+}
+@property --aurora-2-from {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #f472b6;
+}
+@property --aurora-2-via {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #c084fc;
+}
+@property --aurora-2-to {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #818cf8;
+}
+@property --aurora-3-from {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #6366f1;
+}
+@property --aurora-3-via {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #8b5cf6;
+}
+@property --aurora-3-to {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #f59bb4;
+}
+
+.aurora {
+  background-color: var(--aurora-base);
+  /* `all` does not cover custom properties, so they are listed. */
+  transition: 0.9s ease;
+  transition-property:
+    --aurora-base,
+    --aurora-1-from,
+    --aurora-1-via,
+    --aurora-1-to,
+    --aurora-2-from,
+    --aurora-2-via,
+    --aurora-2-to,
+    --aurora-3-from,
+    --aurora-3-via,
+    --aurora-3-to;
+}
+.aurora:not([data-theme]):is(.dark *) {
+  --aurora-2-from: #a855f7;
+  --aurora-2-via: #7c3aed;
+  --aurora-2-to: #ec4899;
+  --aurora-3-to: #a855f7;
+}
+.aurora[data-theme="todos"] {
+  --aurora-base: #eff6f4;
+  --aurora-1-from: #34d399;
+  --aurora-1-via: #10b981;
+  --aurora-1-to: #2dd4bf;
+  --aurora-2-from: #a3e635;
+  --aurora-2-via: #5eead4;
+  --aurora-2-to: #67e8f9;
+  --aurora-3-from: #14b8a6;
+  --aurora-3-via: #34d399;
+  --aurora-3-to: #bef264;
+}
+.aurora[data-theme="tasks"] {
+  --aurora-base: #eff4fa;
+  --aurora-1-from: #60a5fa;
+  --aurora-1-via: #3b82f6;
+  --aurora-1-to: #38bdf8;
+  --aurora-2-from: #818cf8;
+  --aurora-2-via: #7dd3fc;
+  --aurora-2-to: #22d3ee;
+  --aurora-3-from: #3b82f6;
+  --aurora-3-via: #38bdf8;
+  --aurora-3-to: #a5b4fc;
+}
+.aurora[data-theme="memories"] {
+  --aurora-base: #f8f4ef;
+  --aurora-1-from: #fbbf24;
+  --aurora-1-via: #f59e0b;
+  --aurora-1-to: #fb923c;
+  --aurora-2-from: #fb7185;
+  --aurora-2-via: #fdba74;
+  --aurora-2-to: #fcd34d;
+  --aurora-3-from: #f97316;
+  --aurora-3-via: #fbbf24;
+  --aurora-3-to: #fda4af;
+}
+.dark .aurora {
+  --aurora-base: #09090b;
+}
+
 /* Liquid Glass & Frosted Surface System */
 .glass-sheet {
   background: linear-gradient(

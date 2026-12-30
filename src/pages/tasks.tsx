@@ -73,6 +73,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogFooter,
   DialogHeader,
@@ -1870,7 +1871,7 @@ export default function TasksPage() {
 
       {/* Desktop Task Editor Dialog */}
       <Dialog open={Boolean(editorDialog)} onOpenChange={(open) => !open && setEditorDialog(null)}>
-        <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl sm:max-w-lg">
+        <DialogContent className="rounded-2xl sm:max-w-lg">
           {editorDialog && activeProject && (
             <TaskEditor
               task={editorDialog.task}
@@ -1895,7 +1896,7 @@ export default function TasksPage() {
               {editingProject ? t("tasks.editProject") : t("tasks.newProject")}
             </DialogTitle>
           </DialogHeader>
-          <div className="space-y-4">
+          <DialogBody className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="proj-name" className="text-xs">
                 {t("tasks.projectNameLabel")}
@@ -2023,7 +2024,7 @@ export default function TasksPage() {
                 </div>
               </div>
             )}
-          </div>
+          </DialogBody>
           <DialogFooter>
             <Button
               variant="outline"
@@ -2049,7 +2050,7 @@ export default function TasksPage() {
           <DialogHeader>
             <DialogTitle>{editingLane ? t("tasks.editLane") : t("tasks.newLane")}</DialogTitle>
           </DialogHeader>
-          <div className="space-y-4">
+          <DialogBody className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="lane-name" className="text-xs">
                 {t("tasks.laneNameLabel")}
@@ -2133,7 +2134,7 @@ export default function TasksPage() {
                 })}
               </div>
             </div>
-          </div>
+          </DialogBody>
           <DialogFooter>
             <Button
               variant="outline"

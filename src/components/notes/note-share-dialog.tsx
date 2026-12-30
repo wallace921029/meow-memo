@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogHeader,
@@ -470,7 +471,7 @@ export function NoteShareDialog({
         </Sheet>
       ) : (
         <Dialog open={open} onOpenChange={onOpenChange}>
-          <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl sm:max-w-md">
+          <DialogContent className="rounded-2xl sm:max-w-md">
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2">
                 {headerIcon}
@@ -480,7 +481,7 @@ export function NoteShareDialog({
                 {headerDescText}
               </DialogDescription>
             </DialogHeader>
-            {bodyContent}
+            <DialogBody>{bodyContent}</DialogBody>
           </DialogContent>
         </Dialog>
       )}

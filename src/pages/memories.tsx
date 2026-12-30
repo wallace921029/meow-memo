@@ -51,6 +51,7 @@ import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -1170,7 +1171,7 @@ export default function MemoriesPage() {
       </Sheet>
 
       <Dialog open={!!dialog} onOpenChange={(open) => { if (!open) setDialog(null); }}>
-        <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl sm:max-w-lg">
+        <DialogContent className="rounded-2xl sm:max-w-lg">
           {dialog && (
             <MemoryEditor
               memory={dialog.memory}
@@ -1187,7 +1188,7 @@ export default function MemoriesPage() {
 
       {/* Promote / Distill Dialog */}
       <Dialog open={promoteOpen} onOpenChange={setPromoteOpen}>
-        <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl sm:max-w-lg">
+        <DialogContent className="rounded-2xl sm:max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Sparkles className="size-4 text-primary" />
@@ -1195,7 +1196,7 @@ export default function MemoriesPage() {
             </DialogTitle>
             <DialogDescription>{t("memories.promoteDialogDesc")}</DialogDescription>
           </DialogHeader>
-          <div className="space-y-3.5">
+          <DialogBody className="space-y-3.5">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label className="text-xs">{t("memories.promoteTargetLabel")}</Label>
@@ -1263,7 +1264,7 @@ export default function MemoriesPage() {
                 className="h-9.5 rounded-xl bg-secondary"
               />
             </div>
-          </div>
+          </DialogBody>
           <DialogFooter>
             <Button variant="outline" className="rounded-xl" onClick={() => setPromoteOpen(false)}>
               {t("common.cancel")}

@@ -22,6 +22,7 @@ import { CatAvatar } from "@/components/ui/cat-avatar";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -614,8 +615,8 @@ export default function FriendsPage() {
               })}
             </DialogDescription>
           </DialogHeader>
-          <form onSubmit={(e) => void handleSaveRemark(e)} className="space-y-4">
-            <div className="space-y-1.5">
+          <form onSubmit={(e) => void handleSaveRemark(e)} className="flex min-h-0 flex-col gap-4">
+            <DialogBody className="space-y-1.5">
               <Label htmlFor="friend-remark" className="text-xs">
                 {t("friends.remarkLabel")}
               </Label>
@@ -628,7 +629,7 @@ export default function FriendsPage() {
                 placeholder={t("friends.remarkPlaceholder")}
                 className="h-9.5 rounded-xl bg-secondary text-sm"
               />
-            </div>
+            </DialogBody>
             <DialogFooter>
               <Button
                 type="button"

@@ -4,6 +4,7 @@ import type { ResourceCollaborators, ShareableResourceType } from "@/types/api";
 import { useIsMobile } from "@/hooks/use-mobile";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogHeader,
@@ -83,7 +84,7 @@ export function CollaboratorsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl sm:max-w-md">
+      <DialogContent className="rounded-2xl sm:max-w-md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Users className="size-4 text-primary" />
@@ -94,7 +95,7 @@ export function CollaboratorsDialog({
           </DialogDescription>
         </DialogHeader>
 
-        {panel}
+        <DialogBody>{panel}</DialogBody>
       </DialogContent>
     </Dialog>
   );

@@ -977,7 +977,6 @@ export const zhCN = {
     lv6Desc: "隐藏专属 · 无限存储空间",
     unlimited: "无限空间",
     hiddenTierBadge: "隐藏",
-    hiddenTierBanner: "你已获得隐藏专属等级「Lv.6 喵星造物主」，享有无限存储空间配额。",
     storageLabel: "空间用量",
     sectionTitle: "等级与存储空间",
     sectionDesc: "实时统计你名下的笔记、待办、任务、记忆与向量索引占用（含回收站）",

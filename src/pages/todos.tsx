@@ -72,6 +72,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogFooter,
   DialogHeader,
@@ -1763,7 +1764,7 @@ export default function TodosPage() {
 
       {/* Desktop Todo Editor Dialog */}
       <Dialog open={Boolean(editorDialog)} onOpenChange={(open) => !open && setEditorDialog(null)}>
-        <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl sm:max-w-lg">
+        <DialogContent className="rounded-2xl sm:max-w-lg">
           {editorDialog && (
             <TodoEditor
               todo={editorDialog.todo}
@@ -1785,7 +1786,7 @@ export default function TodosPage() {
           <DialogHeader>
             <DialogTitle>{editingList ? t("todos.editList") : t("todos.newList")}</DialogTitle>
           </DialogHeader>
-          <div className="space-y-4">
+          <DialogBody className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="todo-list-name" className="text-xs">
                 {t("todos.listNameLabel")}
@@ -1895,7 +1896,7 @@ export default function TodosPage() {
                 </div>
               </div>
             )}
-          </div>
+          </DialogBody>
           <DialogFooter>
             <Button
               variant="outline"

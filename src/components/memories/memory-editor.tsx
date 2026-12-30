@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { DialogBody, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { DEFAULT_SHORT_DAYS, MemoryExpiry } from "./memory-expiry";
@@ -140,8 +140,10 @@ export function MemoryEditor({ page, memory, defaultTier, onCancel, onSaved }: M
     </div>
   );
 
+  const Body = page ? "div" : DialogBody;
+
   return (
-    <form onSubmit={save} className={page ? "flex min-h-0 flex-1 flex-col" : "space-y-4"}>
+    <form onSubmit={save} className={page ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-col gap-4"}>
       {page ? (
         <header className="relative flex h-13 shrink-0 items-center justify-center border-b border-border/60">
           <button
@@ -162,7 +164,13 @@ export function MemoryEditor({ page, memory, defaultTier, onCancel, onSaved }: M
           <DialogDescription>{t("memories.editorDialogDesc")}</DialogDescription>
         </DialogHeader>
       )}
-      <div className={page ? "min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-5 pb-[calc(2rem+env(safe-area-inset-bottom))]" : ""}>
+      <Body
+        className={
+          page
+            ? "min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-5 pb-[calc(2rem+env(safe-area-inset-bottom))]"
+            : undefined
+        }
+      >
         <div className="mx-auto max-w-xl space-y-5 md:space-y-4">
           {page ? writing : levels}
           {page ? levels : writing}
@@ -178,7 +186,7 @@ export function MemoryEditor({ page, memory, defaultTier, onCancel, onSaved }: M
           </div>
           <LinkedNotePicker value={linkedNoteId} onChange={setLinkedNoteId} />
         </div>
-      </div>
+      </Body>
       {!page && (
         <DialogFooter>
           <Button type="button" variant="outline" className="rounded-xl" onClick={onCancel}>

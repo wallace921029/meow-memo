@@ -40,8 +40,8 @@ import { useTheme, type ThemePreference } from "@/context/theme-context";
 import type { LanguagePreference } from "@/i18n";
 import { api, getApiError } from "@/lib/api";
 import type { FriendSummary, SearchHit, SearchResponse } from "@/types/api";
-import { LiquidAurora } from "@/components/ui/liquid-aurora";
-import { AccountSummary } from "@/components/settings/account-summary";
+import { LiquidAurora, type AuroraTheme } from "@/components/ui/liquid-aurora";
+import { AccountMenuSummary } from "@/components/settings/account-summary";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { MeowEmptyCat, MeowLogo } from "@/components/ui/meow-logo";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
@@ -164,6 +164,8 @@ function readInitialSidebarWidth(): number {
   }
   return DEFAULT_SIDEBAR_WIDTH;
 }
+
+const AURORA_THEMES: AuroraTheme[] = ["todos", "tasks", "memories"];
 
 export function AppShell() {
   const { t } = useTranslation();
@@ -332,6 +334,7 @@ export function AppShell() {
     }
   };
 
+  const auroraTheme = AURORA_THEMES.find((theme) => matchPath(`/${theme}/*`, location.pathname));
   const isMobileRoot = MOBILE_NAV_ITEMS.some(({ to }) => matchPath(to, location.pathname));
   const isFriendsActive = location.pathname.startsWith("/friends");
   const isTrashActive = location.pathname.startsWith("/trash");
@@ -347,7 +350,7 @@ export function AppShell() {
         setMobileDockHiddenById,
       }}
     >
-      <LiquidAurora />
+      <LiquidAurora theme={auroraTheme} />
       <div className="relative z-10 flex h-[100dvh] w-full flex-col overflow-hidden bg-transparent text-foreground md:flex-row md:p-2.5">
         {/* Mobile Compact Top Header (hidden on Desktop where Unified Left Sidebar takes over) */}
         <header className={`${isMobileRoot ? "flex" : "hidden"} h-12 shrink-0 items-center justify-between border-b border-border/70 bg-card/75 px-3.5 backdrop-blur-xl md:hidden`}>
@@ -525,7 +528,7 @@ export function AppShell() {
                 className="w-70 rounded-2xl bg-popover! p-1.5"
               >
                 <div className="rounded-xl bg-linear-to-br from-primary/10 to-accent/40 p-3">
-                  {user && <AccountSummary user={user} menu />}
+                  {user && <AccountMenuSummary user={user} />}
                 </div>
                 <DropdownMenuSeparator className="mx-2 my-1.5" />
                 <DropdownMenuItem
@@ -754,8 +757,8 @@ export function AppShell() {
 
         {/* Global Spotlight Search Modal (⌘K) */}
         <Dialog open={searchOpen} onOpenChange={setSearchOpen}>
-          <DialogContent className="max-h-[85dvh] overflow-hidden rounded-2xl p-0 sm:max-w-2xl">
-            <div className="border-b border-border/70 p-4 pb-3">
+          <DialogContent className="gap-0 rounded-2xl p-0 sm:max-w-2xl">
+            <div className="shrink-0 border-b border-border/70 p-4 pb-3">
               <DialogHeader>
                 <DialogTitle className="flex items-center gap-2 text-base">
                   <Search className="size-4 text-primary" />
@@ -813,7 +816,7 @@ export function AppShell() {
               </div>
             </div>
 
-            <div className="max-h-[55dvh] overflow-y-auto p-2">
+            <div className="max-h-[60dvh] min-h-0 flex-auto overflow-y-auto overscroll-contain p-2">
               {searching && (
                 <div className="p-10 text-center text-xs text-muted-foreground">
                   {t("shell.searching")}
@@ -850,7 +853,7 @@ export function AppShell() {
                     >
                       <div className="flex items-center gap-2">
                         <span
-                          className={`rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
+                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
                             hit.resource_type === "note"
                               ? "bg-accent text-accent-foreground"
                               : hit.resource_type === "todo"

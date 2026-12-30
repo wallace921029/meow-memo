@@ -15,6 +15,7 @@ import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -332,12 +333,12 @@ export default function McpPage() {
 
       {/* Create Key Dialog */}
       <Dialog open={keyDialogOpen} onOpenChange={setKeyDialogOpen}>
-        <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl sm:max-w-md">
+        <DialogContent className="rounded-2xl sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{t("settings.mcpDialogTitle")}</DialogTitle>
             <DialogDescription>{t("settings.mcpDialogDesc")}</DialogDescription>
           </DialogHeader>
-          <div className="space-y-4">
+          <DialogBody className="space-y-4">
             <div className="space-y-1.5">
               <Label className="text-xs">{t("settings.mcpNameLabel")}</Label>
               <Input
@@ -391,7 +392,7 @@ export default function McpPage() {
                 className="h-9.5 rounded-xl bg-secondary"
               />
             </div>
-          </div>
+          </DialogBody>
           <DialogFooter>
             <Button variant="outline" className="rounded-xl" onClick={() => setKeyDialogOpen(false)}>
               {t("common.cancel")}

@@ -4,7 +4,6 @@ import { motion } from "motion/react";
 import { Check, ChevronRight, Folder, FolderOpen, Home } from "lucide-react";
 import type { NoteGroup } from "@/types/api";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { TruncatedText } from "@/components/ui/truncated-tooltip";
 import { SPRING_SNAPPY } from "@/lib/motion";
 
@@ -149,8 +148,8 @@ export function GroupTree({
   const isRootSelected = selectedGroupId === "";
 
   return (
-    <ScrollArea
-      className={`max-h-72 rounded-2xl border border-border/70 bg-secondary/45 ${className}`}
+    <div
+      className={`rounded-2xl border border-border/70 bg-secondary/45 ${className}`}
     >
       <div role="tree" className="space-y-0.5 p-2">
         {/* Root Node */}
@@ -188,6 +187,6 @@ export function GroupTree({
           </div>
         )}
       </div>
-    </ScrollArea>
+    </div>
   );
 }

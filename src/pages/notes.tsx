@@ -71,6 +71,7 @@ import {
 } from "@/components/layout/app-shell";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -2716,12 +2717,14 @@ export default function NotesPage() {
               {t("notes.moveDialogDesc", { title: moveNoteTarget?.title || "" })}
             </DialogDescription>
           </DialogHeader>
-          <GroupTree
-            key={moveNoteTarget?.id || "move-tree"}
-            groups={groups}
-            selectedGroupId={moveDestGroupId}
-            onSelect={setMoveDestGroupId}
-          />
+          <DialogBody>
+            <GroupTree
+              key={moveNoteTarget?.id || "move-tree"}
+              groups={groups}
+              selectedGroupId={moveDestGroupId}
+              onSelect={setMoveDestGroupId}
+            />
+          </DialogBody>
           <DialogFooter>
             <Button
               variant="outline"
@@ -2747,7 +2750,7 @@ export default function NotesPage() {
             <DialogTitle>{t("notes.renameDialogTitle")}</DialogTitle>
             <DialogDescription>{t("notes.renameDialogDesc")}</DialogDescription>
           </DialogHeader>
-          <div className="space-y-2">
+          <DialogBody className="space-y-2">
             <Label htmlFor="rename-note-input">{t("notes.noteTitleLabel")}</Label>
             <Input
               id="rename-note-input"
@@ -2759,7 +2762,7 @@ export default function NotesPage() {
               }}
               className="rounded-xl"
             />
-          </div>
+          </DialogBody>
           <DialogFooter>
             <Button
               variant="outline"
@@ -2792,7 +2795,7 @@ export default function NotesPage() {
                 : t("notes.groupDialogRenameDesc")}
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-2">
+          <DialogBody className="space-y-2">
             <Label htmlFor="group-name">{t("notes.groupNameLabel")}</Label>
             <Input
               id="group-name"
@@ -2805,7 +2808,7 @@ export default function NotesPage() {
               placeholder={t("notes.groupNamePlaceholder")}
               className="rounded-xl"
             />
-          </div>
+          </DialogBody>
           <DialogFooter>
             <Button variant="outline" className="rounded-xl" onClick={() => setGroupDialogOpen(false)}>
               {t("common.cancel")}

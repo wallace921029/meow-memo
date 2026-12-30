@@ -5,7 +5,7 @@ import { ArchiveRestore, ChevronRight, LogOut, Settings, Users } from "lucide-re
 import { useAuth } from "@/context/auth-context";
 import { api } from "@/lib/api";
 import type { FriendSummary } from "@/types/api";
-import { ProfileCard } from "@/components/settings/profile-card";
+import { MobileProfileCard } from "@/components/settings/profile-card";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 
 export default function MePage() {
@@ -39,7 +39,7 @@ export default function MePage() {
       <div className="mx-auto max-w-xl space-y-5">
         <h1 className="px-1 text-2xl font-bold tracking-tight">{t("nav.me")}</h1>
 
-        {user && <ProfileCard user={user} mobile />}
+        {user && <MobileProfileCard user={user} />}
 
         <nav className="divide-y divide-border/60 overflow-hidden rounded-2xl border border-border/60 bg-card/80">
           {links.map(({ to, label, icon: Icon, badge }) => (

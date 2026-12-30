@@ -1,12 +1,16 @@
 import { motion } from "motion/react";
 
-export function LiquidAurora() {
+/** Modules with their own palette. Palettes live in index.css; everything else uses the brand violet. */
+export type AuroraTheme = "todos" | "tasks" | "memories";
+
+export function LiquidAurora({ theme }: { theme?: AuroraTheme }) {
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none fixed inset-0 z-0 overflow-hidden select-none"
+      data-theme={theme}
+      className="aurora pointer-events-none fixed inset-0 z-0 overflow-hidden select-none"
     >
-      {/* Primary flowing violet-purple orb (top-left -> center -> left) */}
+      {/* Primary flowing orb (top-left -> center -> left) */}
       <motion.div
         animate={{
           x: ["-6vw", "16vw", "4vw", "-10vw", "-6vw"],
@@ -18,10 +22,10 @@ export function LiquidAurora() {
           repeat: Infinity,
           ease: "easeInOut",
         }}
-        className="absolute -top-28 -left-24 h-[32rem] w-[32rem] rounded-full bg-gradient-to-br from-[#8b7cf6]/45 via-[#6c5ce7]/35 to-[#a855f7]/30 blur-[88px] dark:from-[#8b7cf6]/24 dark:via-[#6c5ce7]/18 dark:to-[#a855f7]/14"
+        className="absolute -top-28 -left-24 h-[32rem] w-[32rem] rounded-full bg-gradient-to-br from-(--aurora-1-from)/45 via-(--aurora-1-via)/35 to-(--aurora-1-to)/30 blur-[88px] dark:from-(--aurora-1-from)/24 dark:via-(--aurora-1-via)/18 dark:to-(--aurora-1-to)/14"
       />
 
-      {/* Secondary blush-orchid orb (top-right -> center-right -> top-right) */}
+      {/* Secondary orb (top-right -> center-right -> top-right) */}
       <motion.div
         animate={{
           x: ["4vw", "-18vw", "-6vw", "10vw", "4vw"],
@@ -33,10 +37,10 @@ export function LiquidAurora() {
           repeat: Infinity,
           ease: "easeInOut",
         }}
-        className="absolute -top-20 -right-24 h-[28rem] w-[28rem] rounded-full bg-gradient-to-bl from-[#f472b6]/32 via-[#c084fc]/32 to-[#818cf8]/28 blur-[84px] dark:from-[#a855f7]/16 dark:via-[#7c3aed]/14 dark:to-[#ec4899]/10"
+        className="absolute -top-20 -right-24 h-[28rem] w-[28rem] rounded-full bg-gradient-to-bl from-(--aurora-2-from)/32 via-(--aurora-2-via)/32 to-(--aurora-2-to)/28 blur-[84px] dark:from-(--aurora-2-from)/16 dark:via-(--aurora-2-via)/14 dark:to-(--aurora-2-to)/10"
       />
 
-      {/* Lower drifting indigo-lavender wave */}
+      {/* Lower drifting wave */}
       <motion.div
         animate={{
           x: ["-10vw", "14vw", "24vw", "0vw", "-10vw"],
@@ -48,7 +52,7 @@ export function LiquidAurora() {
           repeat: Infinity,
           ease: "easeInOut",
         }}
-        className="absolute -bottom-36 left-1/4 h-[30rem] w-[36rem] rounded-full bg-gradient-to-tr from-[#6366f1]/30 via-[#8b5cf6]/32 to-[#f59bb4]/24 blur-[92px] dark:from-[#6366f1]/15 dark:via-[#8b5cf6]/16 dark:to-[#a855f7]/10"
+        className="absolute -bottom-36 left-1/4 h-[30rem] w-[36rem] rounded-full bg-gradient-to-tr from-(--aurora-3-from)/30 via-(--aurora-3-via)/32 to-(--aurora-3-to)/24 blur-[92px] dark:from-(--aurora-3-from)/15 dark:via-(--aurora-3-via)/16 dark:to-(--aurora-3-to)/10"
       />
     </div>
   );

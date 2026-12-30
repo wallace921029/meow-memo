@@ -49,12 +49,14 @@ export function StorageUsageBar({
   level = 1,
   compact = false,
   className,
+  textClassName,
 }: {
   usedBytes?: number | null;
   quotaBytes?: number | null;
   level?: number | null;
   compact?: boolean;
   className?: string;
+  textClassName?: string;
 }) {
   const { t } = useTranslation();
   const meta = getUserLevelMeta(level);
@@ -74,12 +76,12 @@ export function StorageUsageBar({
 
   return (
     <div className={cn("space-y-1.5", className)}>
-      <div className="flex items-center justify-between gap-2 text-[11px]">
+      <div className={cn("flex items-center justify-between gap-2 text-[11px]", textClassName)}>
         <span className="inline-flex items-center gap-1 text-muted-foreground">
           <HardDrive className="size-3 shrink-0" />
           <span>{t("levels.storageLabel")}</span>
         </span>
-        <span className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-foreground tabular-nums">
+        <span className="inline-flex items-center gap-1 font-mono font-medium text-foreground tabular-nums">
           <span>{formatBytes(used)}</span>
           <span className="text-muted-foreground">/</span>
           {isUnlimited ? (
@@ -163,13 +165,6 @@ export function StorageOverviewCard() {
         </div>
         <UserLevelBadge level={info.level} size="md" />
       </div>
-
-      {info.is_hidden_tier && (
-        <div className="flex items-center gap-2.5 rounded-2xl border border-amber-400/35 bg-gradient-to-r from-amber-400/12 via-yellow-300/10 to-amber-500/12 px-4 py-2.5 text-xs text-foreground">
-          <InfinityIcon className="size-4 shrink-0 text-amber-500 dark:text-amber-300" />
-          <span>{t("levels.hiddenTierBanner")}</span>
-        </div>
-      )}
 
       <StorageUsageBar
         usedBytes={info.used_bytes}

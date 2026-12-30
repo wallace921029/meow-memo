@@ -22,7 +22,7 @@ import { getListDotClass, getListDotStyle } from "@/components/todos/todo-editor
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { DialogBody, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -310,8 +310,10 @@ export function TaskEditor({
     </Button>
   );
 
+  const Body = page ? "div" : DialogBody;
+
   return (
-    <form onSubmit={handleSubmit} className={page ? "flex min-h-0 flex-1 flex-col" : "space-y-4"}>
+    <form onSubmit={handleSubmit} className={page ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-col gap-4"}>
       {page ? (
         <header className="relative flex h-13 shrink-0 items-center justify-center border-b border-border/60">
           <button
@@ -340,11 +342,11 @@ export function TaskEditor({
         </DialogHeader>
       )}
 
-      <div
+      <Body
         className={
           page
             ? "min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-5 pb-[calc(2rem+env(safe-area-inset-bottom))]"
-            : ""
+            : undefined
         }
       >
         <div className="mx-auto max-w-xl space-y-4">
@@ -696,7 +698,7 @@ export function TaskEditor({
           {/* Linked Note Tree Picker */}
           <LinkedNotePicker value={linkedNoteId} onChange={setLinkedNoteId} />
         </div>
-      </div>
+      </Body>
 
       {!page && (
         <DialogFooter>

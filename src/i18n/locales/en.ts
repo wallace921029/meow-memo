@@ -1005,7 +1005,6 @@ export const en: TranslationSchema = {
     lv6Desc: "Hidden exclusive · Unlimited storage",
     unlimited: "Unlimited",
     hiddenTierBadge: "Hidden",
-    hiddenTierBanner: 'You hold the hidden "Lv.6 Meow Creator" tier with unlimited storage quota.',
     storageLabel: "Storage",
     sectionTitle: "Tier & Storage Quota",
     sectionDesc: "Live usage across your notes, todos, tasks, memories, and vector indexes (including trash)",

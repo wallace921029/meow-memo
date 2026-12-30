@@ -272,13 +272,13 @@ export function AttachmentList({
       <Dialog open={Boolean(preview)} onOpenChange={(open) => !open && setPreviewId(null)}>
         {preview && (
           <DialogContent
-            className="max-h-[95dvh] gap-3 overflow-y-auto rounded-3xl sm:max-w-3xl [&>button]:right-4 [&>button]:top-4.5"
+            className="max-h-[95dvh] gap-3 rounded-3xl sm:max-w-3xl [&>button]:right-4 [&>button]:top-4.5"
             onKeyDown={(e) => {
               if (e.key === "ArrowLeft") step(-1);
               if (e.key === "ArrowRight") step(1);
             }}
           >
-            <div className="flex min-w-0 items-center gap-3 pr-9">
+            <div className="flex min-w-0 shrink-0 items-center gap-3 pr-9">
               <DialogTitle
                 className="min-w-0 flex-1 truncate text-sm"
                 title={preview.original_filename}
@@ -294,14 +294,14 @@ export function AttachmentList({
                 {t("files.download")}
               </a>
             </div>
-            <div className="grid min-h-[25dvh] place-items-center overflow-hidden rounded-2xl bg-foreground/[0.045]">
+            <div className="grid min-h-[25dvh] flex-auto place-items-center overflow-hidden rounded-2xl bg-foreground/[0.045]">
               <img
                 src={previewUrl(preview)}
                 alt={preview.original_filename}
                 className="max-h-[min(65dvh,calc(95dvh-7.75rem))] max-w-full object-contain"
               />
             </div>
-            <div className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
+            <div className="flex min-w-0 shrink-0 items-center justify-between gap-2 text-xs text-muted-foreground">
               <span className="truncate">
                 {preview.mime_type.split("/")[1].toUpperCase()} · {formatBytes(preview.size_bytes)}
               </span>
