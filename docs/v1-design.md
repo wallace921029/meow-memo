@@ -69,7 +69,7 @@ flowchart TB
 
 ### 3.1 账号与多租户隔离
 
-- 支持邮箱/用户名注册、登录、登出、修改密码。
+- 支持邮箱/用户名注册、登录、登出、修改密码。首位用户为超级管理员；此后默认凭邀请码注册，超级管理员可开放注册（无需邀请码）。
 - Web 端使用 JWT（Access Token + Refresh Token）认证。
 - 后端通过统一的依赖注入获取 `current_tenant_id`，所有 Repository 查询强制附带 `WHERE tenant_id = :tenant_id`，杜绝跨租户越权。
 
@@ -205,7 +205,7 @@ flowchart TB
 | 附件 | `list_files` | `manage_file`（upload / create_upload_url / delete / restore） |
 | 回收站 | `list_trash` | 各 `manage_*` 的 `restore` |
 | 好友协作 `friends:*` | `list_people` | `manage_friend`、`manage_collaborator` |
-| 账户与平台 `account:*` | `query_account`（用户信息 / 审计日志 / Embedding / API Key / 平台用户 / 邀请码） | `manage_account`（含邀请码批量创建、修改、删除与恢复） |
+| 账户与平台 `account:*` | `query_account`（用户信息 / 审计日志 / Embedding / API Key / 平台用户 / 邀请码） | `manage_account`（含邀请码批量创建、修改、删除与恢复，开放或关闭注册） |
 
 - 附件与回收站没有独立 Scope，按所属对象的模块校验：只有 `notes:read` 的 Key 只能看到笔记的附件和已删除笔记。
 - `manage_collaborator` 需要 `friends:write` 加上对应模块的写权限；`list_people` 查看某对象的成员只需该模块的读权限。

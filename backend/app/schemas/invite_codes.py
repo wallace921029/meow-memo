@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 InviteCodeStatus = Literal["active", "used_up", "expired"]
 
 MAX_BATCH_SIZE = 100
+MAX_DELETE_SIZE = 1000
 
 
 class InviteCodeLimits(BaseModel):
@@ -29,6 +30,20 @@ class InviteCodesCreate(InviteCodeLimits):
 
 class InviteCodeUpdate(InviteCodeLimits):
     """Only the fields that were sent change; null removes the limit. Days count from now."""
+
+
+class InviteCodesDelete(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=MAX_DELETE_SIZE)
+
+
+class InviteCodesDeletedOut(BaseModel):
+    deleted: int
+
+
+class RegistrationSettings(BaseModel):
+    """While registration is open nobody needs an invite code, and codes are not counted."""
+
+    open_registration: bool
 
 
 class InviteCodeOut(BaseModel):
@@ -55,3 +70,4 @@ class InviteCodesPageOut(BaseModel):
     offset: int
     has_more: bool
     summary: InviteCodesSummaryOut
+    open_registration: bool

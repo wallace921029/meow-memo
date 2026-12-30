@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Navigate, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { motion } from "motion/react";
@@ -49,16 +49,25 @@ export default function AuthPage() {
   const [email, setEmail] = useState("");
   const [regPassword, setRegPassword] = useState("");
   const [inviteCode, setInviteCode] = useState("");
-  const [requiresInviteCode, setRequiresInviteCode] = useState<boolean | null>(null);
+  const [registration, setRegistration] = useState<RegistrationStatus | null>(null);
+  const requiresInviteCode = registration?.requires_invite_code ?? true;
+  const isFirstUser = registration?.has_users === false;
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const loadRegistration = useCallback(
+    () =>
+      api
+        .get<RegistrationStatus>("/auth/registration-status")
+        .then((res) => setRegistration(res.data))
+        // Unknown: keep asking for an invite code, the server has the last word.
+        .catch(() => undefined),
+    [],
+  );
+
   useEffect(() => {
-    api
-      .get<RegistrationStatus>("/auth/registration-status")
-      .then((res) => setRequiresInviteCode(res.data.requires_invite_code))
-      .catch(() => setRequiresInviteCode(true));
-  }, []);
+    void loadRegistration();
+  }, [loadRegistration]);
 
   if (user) {
     return <Navigate to="/notes" replace />;
@@ -87,6 +96,8 @@ export default function AuthPage() {
       navigate("/notes", { replace: true });
     } catch (err) {
       setError(getApiError(err, t("auth.registerFailed")));
+      // Registration may have been opened or closed since this page was loaded.
+      void loadRegistration();
     } finally {
       setSubmitting(false);
     }
@@ -243,7 +254,7 @@ export default function AuthPage() {
 
           <TabsContent value="register">
             <form onSubmit={handleRegister} className="space-y-4">
-              {requiresInviteCode === false && (
+              {isFirstUser && (
                 <Alert className="rounded-xl border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
                   <Crown className="size-4" />
                   <AlertDescription className="text-xs text-emerald-700 dark:text-emerald-300">
@@ -284,7 +295,7 @@ export default function AuthPage() {
                 />
               </div>
 
-              {requiresInviteCode !== false && (
+              {requiresInviteCode && (
                 <div className="space-y-1.5">
                   <Label htmlFor="reg-invite" className="text-xs font-medium">
                     {t("auth.inviteCodeLabel")}
@@ -307,7 +318,7 @@ export default function AuthPage() {
               >
                 {submitting
                   ? t("auth.registerSubmitting")
-                  : requiresInviteCode === false
+                  : isFirstUser
                     ? t("auth.registerSuperadminSubmit")
                     : t("auth.registerSubmit")}
               </Button>

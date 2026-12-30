@@ -112,6 +112,8 @@ COVERED |= {
     "POST /mcp-keys": "manage_account:create_mcp_key",
     "DELETE /mcp-keys/{key_id}": "manage_account:delete_mcp_key",
     "POST /admin/invite-codes": "manage_account:create_invite_codes",
+    "PUT /admin/registration": "manage_account:set_open_registration",
+    "POST /admin/invite-codes/delete": "manage_account:delete_invite_code",
     "PATCH /admin/invite-codes/{code_id}": "manage_account:update_invite_code",
     "DELETE /admin/invite-codes/{code_id}": "manage_account:delete_invite_code",
     "PATCH /admin/users/{user_id}/level": "manage_account:set_user_level",
@@ -638,6 +640,21 @@ async def test_account_and_platform_administration(client):
     await _ok(client, admin_key, "manage_account", action="restore_invite_code", **code)
     active = await _ok(client, admin_key, "query_account", section="invite_codes", status="active")
     assert active["total"] == 4  # including the one Bob registered with
+    assert active["open_registration"] is False
+    for value in (True, False):
+        opened = await _ok(
+            client, admin_key, "manage_account",
+            action="set_open_registration", open_registration=value,
+        )
+        assert opened == {"open_registration": value}
+    assert "open_registration" in await _err(
+        client, admin_key, "manage_account", action="set_open_registration"
+    )
+    gone = await _ok(
+        client, admin_key, "manage_account",
+        action="delete_invite_code", invite_code_ids=[c["id"] for c in made["items"]],
+    )
+    assert gone["deleted"] == 3
     leveled = await _ok(
         client, admin_key, "manage_account", action="set_user_level", user_id=bob["id"], level=3
     )
@@ -647,7 +664,7 @@ async def test_account_and_platform_administration(client):
         assert "超级管理员" in await _err(client, user_key, "query_account", section=section)
     for action in (
         "create_invite_codes", "update_invite_code", "delete_invite_code",
-        "restore_invite_code", "set_user_level",
+        "restore_invite_code", "set_open_registration", "set_user_level",
     ):
         assert "超级管理员" in await _err(
             client, user_key, "manage_account",

@@ -162,6 +162,69 @@ async def test_deleted_codes_go_to_trash_and_only_superadmins_manage_them(client
     assert (await client.get("/api/v1/auth/me", headers=user_headers)).status_code == 200
 
 
+async def test_batch_delete_moves_only_the_given_codes_to_trash(client):
+    headers, _ = await register_and_headers(client, "admin", "admin@example.com")
+    *batch, kept = await _create(client, headers, count=4)
+    user = (await _register(client, "user@example.com", kept["code"])).json()
+    ids = [c["id"] for c in batch]
+
+    async def delete(value, auth=headers):
+        return await client.post(f"{URL}/delete", json={"ids": value}, headers=auth)
+
+    user_headers = {"Authorization": f"Bearer {user['access_token']}"}
+    assert (await delete(ids, user_headers)).status_code == 403
+    assert (await delete([])).status_code == 422
+    assert (await delete(["x"] * 1001)).status_code == 422
+
+    await client.delete(f"{URL}/{ids[0]}", headers=headers)
+    # Repeated, unknown and already deleted ids do not count.
+    assert (await delete([*ids, ids[1], "missing"])).json() == {"deleted": 2}
+    assert (await delete(ids)).json() == {"deleted": 0}
+    assert [c["id"] for c in (await _list(client, headers))["items"]] == [kept["id"]]
+    refused = await _register(client, "late@example.com", batch[1]["code"])
+    assert refused.status_code == 400
+
+    trash = (await client.get("/api/v1/trash", headers=headers)).json()
+    assert {i["id"] for i in trash} == set(ids)
+    restored = await client.post(f"/api/v1/trash/invite_code/{ids[2]}/restore", headers=headers)
+    assert restored.status_code == 204
+    assert (await _list(client, headers))["total"] == 2
+
+
+async def test_open_registration_needs_no_code_until_it_is_closed_again(client):
+    async def status() -> dict:
+        return (await client.get("/api/v1/auth/registration-status")).json()
+
+    async def switch(value: bool, auth):
+        return await client.put(
+            "/api/v1/admin/registration", json={"open_registration": value}, headers=auth
+        )
+
+    headers, _ = await register_and_headers(client, "admin", "admin@example.com")
+    (code,) = await _create(client, headers, max_uses=1)
+    assert (await _list(client, headers))["open_registration"] is False
+    assert (await status())["requires_invite_code"] is True
+
+    assert (await switch(True, headers)).json() == {"open_registration": True}
+    assert (await _list(client, headers))["open_registration"] is True
+    assert await status() == {"has_users": True, "requires_invite_code": False}
+    joined = await _register(client, "open@example.com", None)
+    assert joined.status_code == 201
+    assert (joined.json()["user"]["is_superadmin"], joined.json()["user"]["level"]) == (False, 1)
+    # Codes are neither checked nor used up while they are not needed.
+    assert (await _register(client, "open2@example.com", code["code"])).status_code == 201
+    assert (await _register(client, "open3@example.com", "WRONG")).status_code == 201
+    assert (await _list(client, headers))["items"][0]["used_count"] == 0
+
+    user_headers = {"Authorization": f"Bearer {joined.json()['access_token']}"}
+    assert (await switch(False, user_headers)).status_code == 403
+
+    assert (await switch(False, headers)).json() == {"open_registration": False}
+    assert (await status())["requires_invite_code"] is True
+    assert (await _register(client, "late@example.com", None)).status_code == 400
+    assert (await _register(client, "late@example.com", code["code"])).status_code == 201
+
+
 def test_former_platform_code_becomes_a_regular_code_once():
     engine = create_engine("sqlite://")
     with engine.begin() as conn:

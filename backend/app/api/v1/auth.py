@@ -32,7 +32,11 @@ from app.schemas.auth import (
 )
 from app.services import account as account_service
 from app.services.audit import ActorContext
-from app.services.invite_codes import check_invite_code, claim_invite_code
+from app.services.invite_codes import (
+    check_invite_code,
+    claim_invite_code,
+    is_registration_open,
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -55,7 +59,7 @@ async def registration_status(db: AsyncSession = Depends(get_db)) -> Registratio
     has_users = int(count_res.scalar_one() or 0) > 0
     return RegistrationStatusOut(
         has_users=has_users,
-        requires_invite_code=has_users,
+        requires_invite_code=has_users and not await is_registration_open(db),
     )
 
 
@@ -71,9 +75,9 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
     existing_user_count = int(count_res.scalar_one() or 0)
     is_first_user = existing_user_count == 0
 
-    invite_code = (
-        None if is_first_user else await check_invite_code(db, payload.invite_code)
-    )
+    invite_code = None
+    if not is_first_user and not await is_registration_open(db):
+        invite_code = await check_invite_code(db, payload.invite_code)
 
     username = await _derive_unique_username(db, email)
     # Let the unique index arbitrate concurrent signups. Each retry generates a new public_id.

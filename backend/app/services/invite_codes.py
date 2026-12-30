@@ -10,7 +10,7 @@ from sqlalchemy import and_, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import ensure_utc, utcnow
-from app.models.models import InviteCode
+from app.models.models import InviteCode, RegistrationSettingsRecord
 from app.schemas.invite_codes import (
     InviteCodeOut,
     InviteCodesCreate,
@@ -18,6 +18,7 @@ from app.schemas.invite_codes import (
     InviteCodesSummaryOut,
     InviteCodeStatus,
     InviteCodeUpdate,
+    RegistrationSettings,
 )
 from app.services.audit import ActorContext, record_audit
 
@@ -71,6 +72,32 @@ def _describe_limits(max_uses: int | None, expires_at: datetime | None) -> str:
     return f"{uses}，{f'有效期至 {expiry:%Y-%m-%d %H:%M} UTC' if expiry else '永久有效'}"
 
 
+async def is_registration_open(db: AsyncSession) -> bool:
+    """Registration needs an invite code until a superadmin opens it."""
+    return bool(await db.scalar(select(RegistrationSettingsRecord.open_registration)))
+
+
+async def update_registration(
+    db: AsyncSession, actor: ActorContext, data: RegistrationSettings
+) -> RegistrationSettings:
+    record = await db.get(RegistrationSettingsRecord, 1)
+    if record is None:
+        record = RegistrationSettingsRecord(id=1, open_registration=False)
+        db.add(record)
+    if record.open_registration != data.open_registration:
+        record.open_registration = data.open_registration
+        await record_audit(
+            db,
+            actor,
+            "update_registration",
+            "registration_settings",
+            None,
+            "开放注册：无需邀请码即可注册" if data.open_registration else "关闭开放注册：仅限凭邀请码注册",
+        )
+    await db.commit()
+    return data
+
+
 async def list_invite_codes(
     db: AsyncSession,
     q: str | None = None,
@@ -122,6 +149,7 @@ async def list_invite_codes(
             active_codes=active_codes or 0,
             total_registrations=registrations,
         ),
+        open_registration=await is_registration_open(db),
     )
 
 
@@ -201,6 +229,32 @@ async def delete_invite_code(db: AsyncSession, actor: ActorContext, code_id: str
         db, actor, "delete_invite_code", "invite_code", record.id, f"将邀请码「{record.code}」移入回收站"
     )
     await db.commit()
+
+
+async def delete_invite_codes(db: AsyncSession, actor: ActorContext, code_ids: list[str]) -> int:
+    """Move several codes to the trash; ids that are already gone are skipped."""
+    records = (
+        await db.scalars(
+            select(InviteCode)
+            .where(InviteCode.id.in_(set(code_ids)), InviteCode.deleted_at.is_(None))
+            .order_by(InviteCode.code)
+        )
+    ).all()
+    if not records:
+        return 0
+    now = utcnow()
+    for record in records:
+        record.deleted_at = now
+    await record_audit(
+        db,
+        actor,
+        "delete_invite_code",
+        "invite_code",
+        records[0].id if len(records) == 1 else None,
+        f"将 {len(records)} 个邀请码移入回收站：{'、'.join(record.code for record in records)}",
+    )
+    await db.commit()
+    return len(records)
 
 
 async def check_invite_code(db: AsyncSession, submitted: str | None) -> InviteCode:

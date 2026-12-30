@@ -33,7 +33,13 @@ from app.schemas.friends import (
     FriendRequestCreate,
     ShareableResourceType,
 )
-from app.schemas.invite_codes import InviteCodesCreate, InviteCodeStatus, InviteCodeUpdate
+from app.schemas.invite_codes import (
+    InviteCodesCreate,
+    InviteCodesDelete,
+    InviteCodeStatus,
+    InviteCodeUpdate,
+    RegistrationSettings,
+)
 from app.schemas.memories import MemoryCreate, MemoryOut, MemoryPromoteRequest, MemoryUpdate
 from app.schemas.note_shares import NoteShareUpdate
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteGroupUpdate, NoteUpdate
@@ -1730,7 +1736,7 @@ async def query_account(
     section: Annotated[
         Literal["profile", "audit_logs", "embedding", "mcp_keys", "users", "invite_codes"],
         Field(
-            description="profile 用户信息与存储用量；audit_logs 操作日志；embedding 语义检索配置；mcp_keys 已签发的 API Key；users 平台用户、invite_codes 注册邀请码（仅超级管理员）"
+            description="profile 用户信息与存储用量；audit_logs 操作日志；embedding 语义检索配置；mcp_keys 已签发的 API Key；users 平台用户、invite_codes 注册邀请码及是否开放注册（仅超级管理员）"
         ),
     ] = "profile",
     actor_type: Annotated[
@@ -1795,9 +1801,10 @@ async def manage_account(
             "update_invite_code",
             "delete_invite_code",
             "restore_invite_code",
+            "set_open_registration",
             "set_user_level",
         ],
-        Field(description="*_invite_code(s) 与 set_user_level 仅超级管理员"),
+        Field(description="*_invite_code(s)、set_open_registration 与 set_user_level 仅超级管理员"),
     ],
     nickname: Annotated[str | None, Field(description="update_profile：昵称；\"\" 清除")] = None,
     avatar: Annotated[
@@ -1836,6 +1843,9 @@ async def manage_account(
     invite_code_id: Annotated[
         str | None, Field(description="update / delete / restore_invite_code：邀请码的 id（不是码本身）")
     ] = None,
+    invite_code_ids: Annotated[
+        list[str] | None, Field(description="delete_invite_code：批量删除时代替 invite_code_id，最多 1000 个 id")
+    ] = None,
     count: Annotated[
         int, Field(description="create_invite_codes：生成个数，最大 100；以下限制对每个码分别生效")
     ] = 1,
@@ -1845,10 +1855,14 @@ async def manage_account(
     note: Annotated[
         str | None, Field(description="*_invite_code(s)：备注，如发给谁；更新时 \"\" 清除")
     ] = None,
+    open_registration: Annotated[
+        bool | None,
+        Field(description="set_open_registration：true 任何人无需邀请码即可注册，false 只能凭邀请码注册"),
+    ] = None,
     user_id: Annotated[str | None, Field(description="set_user_level：目标用户 id")] = None,
     level: Annotated[int | None, Field(description="set_user_level：等级 1~6")] = None,
 ) -> dict[str, Any]:
-    """修改账户 account 设置：昵称头像、登录密码 password、语义检索 embedding（配置 / 测试 / 重建索引）、签发或删除 API Key（删除后立即失效且不可恢复）；超级管理员还可批量创建、修改、删除邀请码 invite code，调整用户等级。"""
+    """修改账户 account 设置：昵称头像、登录密码 password、语义检索 embedding（配置 / 测试 / 重建索引）、签发或删除 API Key（删除后立即失效且不可恢复）；超级管理员还可批量创建、修改、删除邀请码 invite code，开放或关闭注册，调整用户等级。"""
     actor = _require_actor("account:write")
     async with _mcp_session() as db:
         if action == "update_profile":
@@ -1906,6 +1920,14 @@ async def manage_account(
             return {"status": "deleted", "key_id": ref}
 
         await _require_superadmin(db, actor)
+        if action == "set_open_registration":
+            if open_registration is None:
+                raise ToolError("action='set_open_registration' 必须提供 open_registration")
+            return _dump(
+                await invite_codes_service.update_registration(
+                    db, actor, RegistrationSettings(open_registration=open_registration)
+                )
+            )
         if action == "create_invite_codes":
             created = await invite_codes_service.create_invite_codes(
                 db,
@@ -1915,6 +1937,10 @@ async def manage_account(
                 ),
             )
             return {"items": [_dump(code) for code in created]}
+        if action == "delete_invite_code" and invite_code_ids:
+            batch = InviteCodesDelete(ids=invite_code_ids)
+            deleted = await invite_codes_service.delete_invite_codes(db, actor, batch.ids)
+            return {"status": "deleted", "deleted": deleted}
         if action.endswith("_invite_code"):
             code_id = _need(invite_code_id, f"action='{action}' 必须提供 invite_code_id")
             if action == "delete_invite_code":

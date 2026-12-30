@@ -14,15 +14,29 @@ from app.schemas.auth import (
 from app.schemas.invite_codes import (
     InviteCodeOut,
     InviteCodesCreate,
+    InviteCodesDelete,
+    InviteCodesDeletedOut,
     InviteCodesPageOut,
     InviteCodeStatus,
     InviteCodeUpdate,
+    RegistrationSettings,
 )
 from app.services import admin as admin_service
 from app.services import invite_codes as invite_codes_service
 from app.services.audit import ActorContext
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+
+
+@router.put("/registration", response_model=RegistrationSettings)
+async def update_registration(
+    payload: RegistrationSettings,
+    admin: User = Depends(require_superadmin),
+    db: AsyncSession = Depends(get_db),
+) -> RegistrationSettings:
+    return await invite_codes_service.update_registration(
+        db, ActorContext(tenant_id=admin.id), payload
+    )
 
 
 @router.get("/invite-codes", response_model=InviteCodesPageOut)
@@ -50,6 +64,18 @@ async def create_invite_codes(
     return await invite_codes_service.create_invite_codes(
         db, ActorContext(tenant_id=admin.id), payload
     )
+
+
+@router.post("/invite-codes/delete", response_model=InviteCodesDeletedOut)
+async def delete_invite_codes(
+    payload: InviteCodesDelete,
+    admin: User = Depends(require_superadmin),
+    db: AsyncSession = Depends(get_db),
+) -> InviteCodesDeletedOut:
+    deleted = await invite_codes_service.delete_invite_codes(
+        db, ActorContext(tenant_id=admin.id), payload.ids
+    )
+    return InviteCodesDeletedOut(deleted=deleted)
 
 
 @router.patch("/invite-codes/{code_id}", response_model=InviteCodeOut)

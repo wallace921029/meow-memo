@@ -16,6 +16,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -68,6 +69,20 @@ class InviteCode(Base):
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RegistrationSettingsRecord(Base):
+    """Single row (id = 1), created on first change."""
+
+    __tablename__ = "registration_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    open_registration: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
 
 
 class NoteGroup(Base):

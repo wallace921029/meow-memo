@@ -129,6 +129,7 @@ export interface InviteCodesPage {
   offset: number;
   has_more: boolean;
   summary: InviteCodesSummary;
+  open_registration: boolean;
 }
 
 export interface AuthTokenResponse {
