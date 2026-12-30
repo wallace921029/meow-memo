@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import heapq
 import re
+from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,11 +33,13 @@ from app.schemas.knowledge import (
     KnowledgeDocumentPage,
     KnowledgeDocumentUpdate,
     KnowledgeFileOut,
+    KnowledgePageBreak,
     KnowledgePassageOut,
     KnowledgePassagePage,
     KnowledgeSearchHit,
     KnowledgeSearchResponse,
     KnowledgeTextCreate,
+    KnowledgeUrlCreate,
 )
 from app.services.audit import ActorContext, record_audit
 from app.services.document_text import (
@@ -55,6 +58,7 @@ from app.services.embedding import (
 from app.services.files import build_signed_file_urls, sanitize_filename, upload_file_asset
 from app.services.knowledge_queue import wake_workers
 from app.services.storage import check_storage_quota, text_bytes
+from app.services.web_page import normalize_url
 
 # Passages can be read as soon as they exist, vectors or not.
 READABLE = ("indexing", "ready")
@@ -231,6 +235,7 @@ async def _documents_out(
                 base_name=base_name,
                 title=document.title,
                 kind=document.kind,
+                source_url=document.source_url,
                 tags=list(document.tags or []),
                 status=document.status,
                 error=document.error,
@@ -334,6 +339,7 @@ async def store_passages(
         await db.execute(insert(KnowledgeChunk), rows[start : start + 500])
     document.char_count = content.char_count
     document.page_count = content.page_count
+    document.page_starts = content.page_starts
     document.passage_count = len(rows)
     document.status = "indexing"
     document.error = None
@@ -366,6 +372,54 @@ async def create_text_document(
         "knowledge_document",
         document.id,
         f"向知识库「{base.name}」添加文本「{document.title}」",
+    )
+    await db.commit()
+    wake_workers()
+    return await get_document(db, actor.tenant_id, document.id)
+
+
+def page_placeholder(url: str) -> str:
+    """What a web page is called until it has been read."""
+    return url.partition("://")[2].rstrip("/")[:255]
+
+
+async def import_web_page(
+    db: AsyncSession, actor: ActorContext, data: KnowledgeUrlCreate
+) -> KnowledgeDocumentOut:
+    base = await get_base(db, actor.tenant_id, data.base_id)
+    try:
+        url = normalize_url(data.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    existing = await db.scalar(
+        select(KnowledgeDocument.title)
+        .where(
+            KnowledgeDocument.base_id == base.id,
+            KnowledgeDocument.source_url == url,
+            KnowledgeDocument.deleted_at.is_(None),
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        raise HTTPException(status_code=409, detail=f"这个网页已在知识库中：{existing}")
+    document = KnowledgeDocument(
+        id=new_uuid(),
+        tenant_id=actor.tenant_id,
+        base_id=base.id,
+        title=page_placeholder(url),
+        kind="web",
+        source_url=url,
+        status="pending",
+        tags=_clean_tags(data.tags),
+    )
+    db.add(document)
+    await record_audit(
+        db,
+        actor,
+        "create_knowledge_document",
+        "knowledge_document",
+        document.id,
+        f"向知识库「{base.name}」导入网页「{document.title}」",
     )
     await db.commit()
     wake_workers()
@@ -464,10 +518,61 @@ async def retry_document(
     return await get_document(db, actor.tenant_id, document.id)
 
 
+async def _passage_of_page(db: AsyncSession, document: KnowledgeDocument, page: int) -> int:
+    """The passage in which the page begins."""
+    starts = document.page_starts
+    if starts:
+        position = starts[min(page, len(starts)) - 1]
+        reached = KnowledgeChunk.end_offset > position
+    else:
+        # Read before the positions of pages were kept.
+        reached = KnowledgeChunk.page >= page
+    found = await db.scalar(
+        select(func.min(KnowledgeChunk.chunk_index)).where(
+            KnowledgeChunk.document_id == document.id, reached
+        )
+    )
+    return found if found is not None else max(0, document.passage_count - 1)
+
+
+def _page_breaks(
+    document: KnowledgeDocument, previous: KnowledgeChunk | None, passage: KnowledgeChunk
+) -> list[KnowledgePageBreak]:
+    if not document.page_starts:
+        if passage.page is None or (previous is not None and previous.page == passage.page):
+            return []
+        return [KnowledgePageBreak(page=passage.page, offset=0)]
+    after = previous.end_offset if previous is not None else 0
+    # Empty pages at the end begin where the text ends.
+    is_last = passage.chunk_index == document.passage_count - 1
+    first = bisect_left(document.page_starts, after)
+    last = (
+        len(document.page_starts)
+        if is_last
+        else bisect_left(document.page_starts, passage.end_offset)
+    )
+    length = len(passage.text)
+    return [
+        KnowledgePageBreak(
+            page=index + 1,
+            offset=min(max(document.page_starts[index] - passage.start_offset, 0), length),
+        )
+        for index in range(first, last)
+    ]
+
+
 async def read_passages(
-    db: AsyncSession, tenant_id: str, document_id: str, *, start: int = 0, limit: int = 20
+    db: AsyncSession,
+    tenant_id: str,
+    document_id: str,
+    *,
+    start: int = 0,
+    page: int | None = None,
+    limit: int = 20,
 ) -> KnowledgePassagePage:
     document, _ = await get_document_row(db, tenant_id, document_id)
+    if page is not None:
+        start = await _passage_of_page(db, document, page)
     # One more before the first tells whether that continues a paragraph.
     rows = list(
         await db.scalars(
@@ -493,6 +598,7 @@ async def read_passages(
                     text=row.text,
                     follows_directly=previous is not None
                     and previous.end_offset == row.start_offset,
+                    page_breaks=_page_breaks(document, previous, row),
                 )
             )
         previous = row
@@ -506,7 +612,8 @@ async def read_passages(
     return KnowledgePassagePage(
         document_id=document.id,
         title=document.title,
-        is_markdown=filename not in (".pdf", ".txt"),
+        # A web address can also lead to a PDF.
+        is_markdown=filename not in (".pdf", ".txt") and document.page_count is None,
         items=items,
         total=document.passage_count,
     )

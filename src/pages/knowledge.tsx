@@ -6,6 +6,7 @@ import { motion } from "motion/react";
 import {
   BookOpen,
   FileText,
+  Globe,
   Layers,
   Library,
   MoreHorizontal,
@@ -192,7 +193,9 @@ export default function KnowledgePage() {
       baseId ? null : document.base_name,
       document.file
         ? `${document.file.filename.split(".").pop()?.toUpperCase()} · ${formatBytes(document.file.size_bytes)}`
-        : t("knowledge.pastedText"),
+        : document.source_url
+          ? new URL(document.source_url).hostname.replace(/^www\./, "")
+          : t("knowledge.pastedText"),
       document.page_count ? t("knowledge.pages", { count: document.page_count }) : null,
       document.char_count
         ? t("knowledge.chars", { amount: document.char_count.toLocaleString() })
@@ -406,6 +409,7 @@ export default function KnowledgePage() {
               <>
                 <ul className="glass-card divide-y divide-border/50 rounded-[18px]">
                   {documents.items.map((document) => {
+                  const Icon = document.kind === "web" ? Globe : FileText;
                     const readable = document.passage_count > 0;
                     return (
                       <li key={document.id} className="flex items-center gap-1 pr-2">
@@ -415,7 +419,7 @@ export default function KnowledgePage() {
                           onClick={() => void navigate(`/knowledge/${document.id}`)}
                           className="group flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left"
                         >
-                          <FileText className="size-4.5 shrink-0 text-primary/80" />
+                          <Icon className="size-4.5 shrink-0 text-primary/80" />
                           <span className="min-w-0 flex-1">
                             <span className="flex items-center gap-2">
                               <span className="truncate text-[13.5px] font-medium group-enabled:group-hover:text-primary">

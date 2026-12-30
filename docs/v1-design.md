@@ -93,14 +93,20 @@ flowchart TB
 ### 3.3 知识库模块（Library）
 
 - **结构**：知识库 → 文档两级，文档可加标签，不设文件夹。删除知识库时其中文档一同进入回收站，恢复时一同恢复。
-- **来源**：上传 PDF、`.docx`、Markdown、TXT，或粘贴文本。原文只读，可改标题、标签和所属知识库。
+- **来源**：上传 PDF、`.docx`、Markdown、TXT，导入网页，或粘贴文本。原文只读，可改标题、标签和所属知识库。
 - **处理**：文档入库后由后台任务依次解析、切片、计算向量，状态为 `pending` → `parsing` → `indexing` → `ready` / `failed`；进程重启后继续未完成的文档。
   - 解析在独立子进程中进行，有时间、内存和字数上限，损坏或恶意的文件不影响主进程；
   - PDF 保留页码，用目录识别章节，合并被折断的行，去掉页眉页脚；没有文字的扫描件给出明确提示，不做文字识别；
   - 切片方法与笔记相同（见 3.5），每个片段记录页码与章节路径。
+- **网页导入**：后台抓取公开网页（或 PDF 等文档链接）的正文并转为 Markdown，只保存文字，不保存图片。
+  - 只访问公网地址，每次跳转都重新检查，对超级管理员同样有效；限 30 MB、40 秒、5 次跳转；
+  - 需要登录或由脚本加载的网页无法提取，会提示改用粘贴文本；同一知识库中不重复导入同一网址；
+  - 开发机上的代理软件若把域名解析为 `198.18.x.x`，需设置 `TRUST_FAKE_IP_DNS=true`，服务器上不要开启。
+- **按页跳转**：记录每页在正文中的准确起点，阅读页显示当前页码并可跳转，没有文字的页会标出。
+- **摘录**：在阅读页选中文字，或直接用搜索命中的片段，存为新笔记、追加到已有笔记，或存为记忆；附带 `/knowledge/{id}?passage={n}` 形式的来源链接。
 - **搜索**：结果是带出处（文档、页码、章节）的原文片段，点开后在阅读页定位并高亮。未启用 Embedding 或向量缺失时按关键词匹配。
 - **全局搜索**：范围为「全部」时最多返回 5 篇知识库文档，避免大量资料淹没自己的内容。
-- **暂不包含**：网址导入、把片段摘录为笔记或记忆（下一步）；文字识别、网页端 AI 问答、整站抓取、共享。
+- **暂不包含**：文字识别、网页端 AI 问答、整站抓取、共享。
 
 ### 3.4 记忆模块（Memories）
 
@@ -194,7 +200,7 @@ flowchart TB
 | `note_groups` | `id`, `tenant_id`, `parent_id`, `name`, `sort_order`, `created_at`, `updated_at`, `deleted_at` | 多级树形分组（自引用 `parent_id`） |
 | `notes` | `id`, `tenant_id`, `group_id`, `title`, `note_type` (`md`/`txt`), `content`, `tags` (JSON), `is_pinned`, `source_type`, `source_key_id`, `created_at`, `updated_at`, `deleted_at` | 笔记主表 |
 | `knowledge_bases` | `id`, `tenant_id`, `name`, `description`, `created_at`, `updated_at`, `deleted_at` | 知识库 |
-| `knowledge_documents` | `id`, `tenant_id`, `base_id`, `title`, `kind` (`file`/`text`), `tags` (JSON), `status`, `claimed_at`, `error`, `index_error`, `char_count`, `page_count`, `passage_count`, `created_at`, `updated_at`, `deleted_at` | 知识库文档，`claimed_at` 防止重复处理 |
+| `knowledge_documents` | `id`, `tenant_id`, `base_id`, `title`, `kind` (`file`/`text`/`web`), `source_url`, `tags` (JSON), `status`, `claimed_at`, `error`, `index_error`, `char_count`, `page_count`, `page_starts` (JSON), `passage_count`, `created_at`, `updated_at`, `deleted_at` | 知识库文档，`claimed_at` 防止重复处理 |
 | `knowledge_chunks` | `id`, `tenant_id`, `document_id`, `chunk_index`, `start_offset`, `end_offset`, `page`, `headings`, `lead`, `text`, `model_signature`, `dimensions`, `vector_bytes` | 文档片段的原文、出处与向量 |
 | `memories` | `id`, `tenant_id`, `tier` (`short`/`mid`/`long`), `summary`, `content`, `importance`, `tags` (JSON), `status` (`active`/`promoted`/`archived`), `expires_at`, `linked_note_id`, `promoted_from_ids` (JSON), `source_type`, `source_key_id`, `access_count`, `last_accessed_at`, `created_at`, `updated_at`, `deleted_at` | 原子化分层记忆表 |
 | `embedding_models` | `id`, `tenant_id`, `provider`, `base_url`, `api_key_encrypted`, `model`, `dimensions`, `is_active`（每租户至多一个）, `last_indexed_at`, `deleted_at` | 每租户的 Embedding 模型 |
@@ -211,7 +217,7 @@ flowchart TB
 - **认证 `/auth`**：`POST /register`、`POST /login`、`POST /refresh`、`GET /me`、`PUT /password`
 - **笔记分组 `/note-groups`**：`GET /`（返回树）、`POST /`、`PATCH /{id}`、`DELETE /{id}`
 - **笔记 `/notes`**：`GET /`（分组/标签/类型/关键词筛选）、`GET /tree`（目录树及全部可关联笔记的 ID、标题和分组 ID）、`POST /`、`GET /{id}`、`PATCH /{id}`、`DELETE /{id}`（软删除）、`POST /import`、`GET /{id}/export`、`GET /export-all`
-- **知识库 `/knowledge`**：`GET|POST /bases`、`PATCH|DELETE /bases/{id}`、`GET /search`（返回带出处的片段）、`GET /documents`、`POST /documents/text`、`POST /documents/upload`、`POST /documents/upload-by-ticket`、`GET|PATCH|DELETE /documents/{id}`、`GET /documents/{id}/passages`、`POST /documents/{id}/retry`
+- **知识库 `/knowledge`**：`GET|POST /bases`、`PATCH|DELETE /bases/{id}`、`GET /search`（返回带出处的片段）、`GET /documents`、`POST /documents/text`、`POST /documents/url`、`POST /documents/upload`、`POST /documents/upload-by-ticket`、`GET|PATCH|DELETE /documents/{id}`、`GET /documents/{id}/passages`、`POST /documents/{id}/retry`
 - **记忆 `/memories`**：`GET /`（层级/状态/标签/过期筛选）、`POST /`、`GET /{id}`、`PATCH /{id}`、`DELETE /{id}`、`POST /promote`（单条升级或多条合并提炼）、`POST /{id}/archive`
 - **检索 `/search`**：`POST /`（支持范围 `all`/`notes`/`todos`/`tasks`/`knowledge`/`memories`，返回 `search_mode: "hybrid" | "keyword"` 与相关性分数）
 - **回收站 `/trash`**：`GET /`、`POST /{resource_type}/{id}/restore`、`DELETE /{resource_type}/{id}`（永久删除）、`DELETE /empty`
@@ -233,7 +239,7 @@ flowchart TB
 | 待办 `todos:*` | `list_todos` | `manage_todo`、`manage_todo_list` |
 | 任务 `tasks:*` | `query_tasks`（projects / board / list / detail） | `manage_task`（含 move）、`manage_task_project`（含泳道增删改、恢复与重排） |
 | 子任务 | 随父项返回 | `manage_subtask`（待办与任务通用） |
-| 知识库 `knowledge:*` | `query_knowledge`（search / bases / documents / read） | `manage_knowledge`（知识库与文档的增删改、恢复，add_text / upload / create_upload_url / retry_document） |
+| 知识库 `knowledge:*` | `query_knowledge`（search / bases / documents / read） | `manage_knowledge`（知识库与文档的增删改、恢复，add_text / add_url / upload / create_upload_url / retry_document） |
 | 记忆 `memories:*` | `get_memory_context`、`list_memories` | `manage_memory`（含 promote 提炼升级） |
 | 附件 | `list_files` | `manage_file`（upload / create_upload_url / delete / restore） |
 | 回收站 | `list_trash` | 各 `manage_*` 的 `restore` |

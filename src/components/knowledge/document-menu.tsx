@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Download, MoreHorizontal, Pencil, RotateCw, Trash2 } from "lucide-react";
+import { Download, ExternalLink, MoreHorizontal, Pencil, RotateCw, Trash2 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
 import type { KnowledgeBase, KnowledgeDocument } from "@/types/api";
 import { missingVectors } from "@/components/knowledge/document-status";
@@ -80,6 +80,14 @@ export function DocumentMenu({
             >
               <Download className="size-3.5" />
               {t("knowledge.download")}
+            </DropdownMenuItem>
+          )}
+          {document.source_url && (
+            <DropdownMenuItem
+              onClick={() => window.open(document.source_url!, "_blank", "noopener,noreferrer")}
+            >
+              <ExternalLink className="size-3.5" />
+              {t("knowledge.openSource")}
             </DropdownMenuItem>
           )}
           <DropdownMenuSeparator />

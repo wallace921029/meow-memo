@@ -18,6 +18,7 @@ from app.schemas.knowledge import (
     KnowledgePassagePage,
     KnowledgeSearchResponse,
     KnowledgeTextCreate,
+    KnowledgeUrlCreate,
 )
 from app.services import knowledge as knowledge_service
 from app.services import mcp_keys as mcp_keys_service
@@ -93,6 +94,15 @@ async def create_text_document(
 
 
 @router.post(
+    "/documents/url", response_model=KnowledgeDocumentOut, status_code=status.HTTP_201_CREATED
+)
+async def import_web_page(
+    data: KnowledgeUrlCreate, actor: CurrentActor, db: Database
+) -> KnowledgeDocumentOut:
+    return await knowledge_service.import_web_page(db, actor, data)
+
+
+@router.post(
     "/documents/upload", response_model=KnowledgeDocumentOut, status_code=status.HTTP_201_CREATED
 )
 async def upload_document(
@@ -134,10 +144,11 @@ async def read_passages(
     actor: CurrentActor,
     db: Database,
     start: Annotated[int, Query(ge=0)] = 0,
+    page: Annotated[int | None, Query(ge=1, description="Start at this page instead.")] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> KnowledgePassagePage:
     return await knowledge_service.read_passages(
-        db, actor.tenant_id, document_id, start=start, limit=limit
+        db, actor.tenant_id, document_id, start=start, page=page, limit=limit
     )
 
 

@@ -18,11 +18,14 @@ interface NoteTree {
 interface LinkedNotePickerProps {
   value: string;
   onChange: (id: string) => void;
+  label?: string;
+  /** There is no "none" to choose. */
+  required?: boolean;
 }
 
 const row = "flex min-h-10 w-full items-center gap-2 rounded-lg px-2 text-left hover:bg-accent focus-visible:bg-accent md:min-h-8";
 
-export function LinkedNotePicker({ value, onChange }: LinkedNotePickerProps) {
+export function LinkedNotePicker({ value, onChange, label, required }: LinkedNotePickerProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -142,7 +145,7 @@ export function LinkedNotePicker({ value, onChange }: LinkedNotePickerProps) {
   const folder = selected && path(selected);
   return (
     <div className="space-y-2">
-      <Label htmlFor="memory-linked-note" className="md:text-xs">{t("memories.linkedNoteLabel")}</Label>
+      <Label htmlFor="memory-linked-note" className="md:text-xs">{label ?? t("memories.linkedNoteLabel")}</Label>
       <Popover open={open} onOpenChange={(next) => {
         setOpen(next);
         if (!next) setQuery("");
@@ -162,7 +165,16 @@ export function LinkedNotePicker({ value, onChange }: LinkedNotePickerProps) {
           )}
           {folder && <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />}
           <TruncatedText
-            text={selected?.title || t(value ? "memories.linkedNoteSelected" : "memories.linkedNoteNone")}
+            text={
+              selected?.title ||
+              t(
+                value
+                  ? "memories.linkedNoteSelected"
+                  : required
+                    ? "knowledge.chooseNote"
+                    : "memories.linkedNoteNone",
+              )
+            }
             side="top"
             className="min-w-0 flex-1 text-left"
           />
@@ -171,7 +183,7 @@ export function LinkedNotePicker({ value, onChange }: LinkedNotePickerProps) {
         <PopoverContent
           align="start"
           initialFocus={false}
-          aria-label={t("memories.linkedNoteLabel")}
+          aria-label={label ?? t("memories.linkedNoteLabel")}
           className="glass-popover max-h-[min(22rem,var(--available-height))] w-(--anchor-width) gap-1 rounded-2xl p-2"
         >
           <div className="relative">
@@ -186,11 +198,13 @@ export function LinkedNotePicker({ value, onChange }: LinkedNotePickerProps) {
             />
           </div>
           <div className="min-h-0 overflow-y-auto overscroll-contain">
-            <button type="button" onClick={() => select("")} className={`${row} text-muted-foreground`}>
-              <Unlink className="size-4" />
-              {t("memories.linkedNoteNone")}
-              {!value && <Check className="ml-auto size-4 text-primary" />}
-            </button>
+            {!required && (
+              <button type="button" onClick={() => select("")} className={`${row} text-muted-foreground`}>
+                <Unlink className="size-4" />
+                {t("memories.linkedNoteNone")}
+                {!value && <Check className="ml-auto size-4 text-primary" />}
+              </button>
+            )}
             {failed ? (
               <div className="p-3 text-center text-xs text-muted-foreground">
                 {t("notes.loadListFailed")}

@@ -9,9 +9,22 @@ from typing import Any
 
 import httpx
 
+from app.core.config import get_settings
+
+# Proxy software such as Clash answers every DNS query with an address from this range.
+_FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
+
 
 class PrivateAddressError(ValueError):
     """The address leads into the server's own network."""
+
+
+class FakeAddressError(PrivateAddressError):
+    """The name was answered by proxy software, so where it leads cannot be checked."""
+
+
+def _is_fake(address: str) -> bool:
+    return ipaddress.ip_address(address) in _FAKE_IP
 
 
 def _is_public(address: str) -> bool:
@@ -36,7 +49,10 @@ async def pin_public_address(url: str) -> tuple[str, dict[str, Any]]:
     except OSError as exc:
         raise httpx.ConnectError(f"cannot resolve {parsed.host}") from exc
     addresses = [str(info[4][0]) for info in infos]
-    if not addresses or not all(_is_public(address) for address in addresses):
+    if addresses and all(_is_fake(address) for address in addresses):
+        if not get_settings().trust_fake_ip_dns:
+            raise FakeAddressError(parsed.host)
+    elif not addresses or not all(_is_public(address) for address in addresses):
         raise PrivateAddressError(parsed.host)
     pinned = parsed.copy_with(host=addresses[0])
     return str(pinned), {

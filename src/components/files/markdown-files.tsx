@@ -1,4 +1,5 @@
 import type { Components } from "react-markdown";
+import { Link } from "react-router";
 import type { FileAsset, PublicShareAttachment } from "@/types/api";
 
 const internalFile = /^\/api\/v1\/files\/([\w-]+)\/content(?:\?.*)?$/;
@@ -25,6 +26,8 @@ export function markdownFiles(files: (FileAsset | PublicShareAttachment)[]): Com
     a({ href, children, title }) {
       const id = href?.match(internalFile)?.[1];
       const file = id ? byId.get(id) : null;
+      // The source of an excerpt.
+      if (href?.startsWith("/knowledge/")) return <Link to={href}>{children}</Link>;
       if (id && !file) return <span>{children}</span>;
       return (
         <a href={file?.download_url ?? href} title={title} download={file?.original_filename}>

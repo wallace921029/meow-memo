@@ -706,7 +706,8 @@ export interface KnowledgeDocument {
   base_id: string;
   base_name: string;
   title: string;
-  kind: "file" | "text";
+  kind: "file" | "text" | "web";
+  source_url: string | null;
   tags: string[];
   status: KnowledgeDocumentStatus;
   error: string | null;
@@ -743,6 +744,7 @@ export interface KnowledgePassage {
   lead: string;
   text: string;
   follows_directly: boolean;
+  page_breaks: { page: number; offset: number }[];
 }
 
 export interface KnowledgePassagePage {

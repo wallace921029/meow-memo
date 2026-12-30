@@ -315,7 +315,8 @@ class KnowledgeDocument(Base):
         String(36), ForeignKey("knowledge_bases.id", ondelete="CASCADE"), nullable=False
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
-    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # "file" | "text"
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # "file" | "text" | "web"
+    source_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     tags: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     # pending -> parsing -> indexing -> ready, or failed. See knowledge_worker.
     status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
@@ -324,6 +325,8 @@ class KnowledgeDocument(Base):
     index_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     char_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Where each page begins in the text.
+    page_starts: Mapped[list[int] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     passage_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(

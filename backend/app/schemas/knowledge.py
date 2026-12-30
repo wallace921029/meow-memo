@@ -38,6 +38,12 @@ class KnowledgeTextCreate(BaseModel):
     tags: list[str] = Field(default_factory=list, max_length=20)
 
 
+class KnowledgeUrlCreate(BaseModel):
+    base_id: str
+    url: str = Field(min_length=1, max_length=4000)
+    tags: list[str] = Field(default_factory=list, max_length=20)
+
+
 class KnowledgeDocumentUpdate(BaseModel):
     base_id: str | None = Field(default=None, description="Move to another base.")
     title: Title | None = None
@@ -58,7 +64,8 @@ class KnowledgeDocumentOut(BaseModel):
     base_id: str
     base_name: str
     title: str
-    kind: Literal["file", "text"]
+    kind: Literal["file", "text", "web"]
+    source_url: str | None = Field(description="The web page it was imported from.")
     tags: list[str]
     status: DocumentStatus
     error: str | None = Field(description="Why the text could not be read.")
@@ -84,6 +91,11 @@ class KnowledgeDocumentPage(BaseModel):
     semantic: bool = Field(description="Whether an embedding model is in use.")
 
 
+class KnowledgePageBreak(BaseModel):
+    page: int
+    offset: int = Field(description="Where the page begins in the text of the passage.")
+
+
 class KnowledgePassageOut(BaseModel):
     index: int
     page: int | None
@@ -92,6 +104,9 @@ class KnowledgePassageOut(BaseModel):
     text: str
     follows_directly: bool = Field(
         description="Nothing was left out before this passage, so append it as it is."
+    )
+    page_breaks: list[KnowledgePageBreak] = Field(
+        description="Pages that begin in this passage. Nothing follows the mark of a page without text."
     )
 
 

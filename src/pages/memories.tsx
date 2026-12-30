@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useOutlet, useSearchParams } from "react-router";
+import { Link, useNavigate, useOutlet, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Archive,
   ArrowUpRight,
+  BookOpen,
   Bot,
   CheckCircle2,
   Clock,
@@ -22,6 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
+import { splitSource } from "@/lib/excerpt";
 import { SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import type { Memory, MemoryPage, MemoryStatus, MemoryTier } from "@/types/api";
 import {
@@ -716,6 +718,7 @@ export default function MemoriesPage() {
                 const isSelected = selectedIds.includes(m.id);
                 const isHighlighted = highlightId === m.id;
                 const multiSelectActive = selectedIds.length > 0;
+                const excerpt = splitSource(m.content);
                 const visibleTags = m.tags.slice(0, 3);
                 const extraTags = m.tags.slice(3);
                 return (
@@ -851,15 +854,26 @@ export default function MemoriesPage() {
                               {m.summary}
                             </h3>
                             <p className="mt-1.5 line-clamp-3 text-[13px] leading-relaxed text-muted-foreground">
-                              {m.content}
+                              {excerpt.text}
                             </p>
                           </>
                         ) : (
                           <p className="line-clamp-4 text-[13.5px] leading-relaxed text-foreground/90">
-                            {m.content}
+                            {excerpt.text}
                           </p>
                         )}
                       </div>
+
+                      {excerpt.source && (
+                        <Link
+                          to={excerpt.source.to}
+                          onClick={(e) => e.stopPropagation()}
+                          className="mt-2.5 flex w-fit max-w-full items-center gap-1.5 text-[11.5px] text-primary hover:underline"
+                        >
+                          <BookOpen className="size-3 shrink-0" />
+                          <span className="truncate">{excerpt.source.label}</span>
+                        </Link>
+                      )}
 
                       {/* Row 3: Quiet inline tags (max 3 + overflow tooltip) */}
                       {visibleTags.length > 0 && (

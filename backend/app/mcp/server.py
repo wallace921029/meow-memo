@@ -46,6 +46,7 @@ from app.schemas.knowledge import (
     KnowledgeDocumentOut,
     KnowledgeDocumentUpdate,
     KnowledgeTextCreate,
+    KnowledgeUrlCreate,
 )
 from app.schemas.memories import MemoryCreate, MemoryOut, MemoryPromoteRequest, MemoryUpdate
 from app.schemas.note_shares import NoteShareUpdate
@@ -1217,10 +1218,11 @@ async def query_knowledge(
     start: Annotated[
         int, Field(description="仅 read：从第几个片段开始，可传搜索结果的 passage_index")
     ] = 0,
+    page: Annotated[int | None, Field(description="仅 read：从第几页开始（PDF），代替 start")] = None,
     limit: Annotated[int, Field(description="search 与 read 最多 50 个片段，documents 最多 100 篇")] = 10,
     offset: Offset = 0,
 ) -> dict[str, Any]:
-    """查询知识库 knowledge base：在用户收集的 PDF、Word、手册、论文等资料中查找依据。search 返回完整的原文片段及出处（文档、章节 headings、页码 page），引用时请注明；需要上下文时用 read 从 passage_index 附近继续读。"""
+    """查询知识库 knowledge base：在用户收集的 PDF、Word、手册、论文等资料中查找依据。search 返回完整的原文片段及出处（文档、章节 headings、页码 page），引用时请注明，写入笔记或记忆时附上链接 [《标题》第 N 页](/knowledge/<document_id>?passage=<passage_index>)；需要上下文时用 read 从 passage_index 附近继续读。"""
     actor = _require_actor("knowledge:read")
     doc_ref = _clean(document_id)
     async with _mcp_session() as db:
@@ -1249,15 +1251,15 @@ async def query_knowledge(
                 "items": [_dump_document(d) for d in page.items],
             }
         if view == "read":
-            first = max(0, start)
             passages = await knowledge_service.read_passages(
                 db,
                 actor.tenant_id,
                 _need(doc_ref, "view='read' 必须提供 document_id"),
-                start=first,
+                start=max(0, start),
+                page=max(1, page) if page is not None else None,
                 limit=max(1, min(limit, 50)),
             )
-            following = first + len(passages.items)
+            following = passages.items[-1].index + 1 if passages.items else 0
             return {
                 "document_id": passages.document_id,
                 "title": passages.title,
@@ -1290,6 +1292,7 @@ async def manage_knowledge(
             "delete_base",
             "restore_base",
             "add_text",
+            "add_url",
             "upload",
             "create_upload_url",
             "update_document",
@@ -1298,7 +1301,7 @@ async def manage_knowledge(
             "retry_document",
         ],
         Field(
-            description="add_text / upload / create_upload_url 需 base_id。retry_document 重新解析失败的文档，或补算缺少的向量。"
+            description="add_text / add_url / upload / create_upload_url 需 base_id。add_url 由服务器抓取公开网页的正文，也可以是 PDF 链接。retry_document 重新解析失败的文档，或补算缺少的向量。"
             + INLINE_UPLOAD_HINT
         ),
     ],
@@ -1310,6 +1313,7 @@ async def manage_knowledge(
     description: Annotated[str | None, Field(description="知识库说明；\"\" 清空")] = None,
     title: Annotated[str | None, Field(description="文档标题；add_text 必填")] = None,
     tags: Tags = None,
+    url: Annotated[str | None, Field(description="仅 add_url：网址")] = None,
     text: Annotated[
         str | None, Field(description="add_text：正文，支持 Markdown；upload：文本文件内容")
     ] = None,
@@ -1318,7 +1322,7 @@ async def manage_knowledge(
     ] = None,
     base64: Annotated[str | None, Field(description="仅 upload：二进制文件的 Base64")] = None,
 ) -> dict[str, Any]:
-    """管理知识库 knowledge base 与其中的文档：建库，添加文本、PDF、Word、Markdown 资料，改名、移动、打标签、删除与恢复。上传后在后台解析，用 query_knowledge(view='documents') 查看 status。文档内容只读，要改请重新添加。"""
+    """管理知识库 knowledge base 与其中的文档：建库，添加文本、网页、PDF、Word、Markdown 资料，改名、移动、打标签、删除与恢复。网页和文件在后台解析，用 query_knowledge(view='documents') 查看 status。文档内容只读，要改请重新添加。"""
     actor = _require_actor("knowledge:write")
     async with _mcp_session() as db:
         if action == "create_base":
@@ -1328,7 +1332,7 @@ async def manage_knowledge(
             )
             return _dump(await knowledge_service.create_base(db, actor, data))
 
-        if action in ("add_text", "upload", "create_upload_url", "update_base", "delete_base", "restore_base"):
+        if action in ("add_text", "add_url", "upload", "create_upload_url", "update_base", "delete_base", "restore_base"):
             base_ref = _need(base_id, f"action='{action}' 必须提供 base_id")
             if action == "update_base":
                 changes = KnowledgeBaseUpdate(**_given(name=name, description=description))
@@ -1348,6 +1352,13 @@ async def manage_knowledge(
                 return _dump_document(
                     await knowledge_service.create_text_document(db, actor, content)
                 )
+            if action == "add_url":
+                link = KnowledgeUrlCreate(
+                    base_id=base_ref,
+                    url=_need(url, "action='add_url' 必须提供 url"),
+                    tags=tags or [],
+                )
+                return _dump_document(await knowledge_service.import_web_page(db, actor, link))
             if action == "create_upload_url":
                 await knowledge_service.get_base(db, actor.tenant_id, base_ref)
                 ticket = create_upload_ticket(

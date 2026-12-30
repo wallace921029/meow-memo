@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     jwt_refresh_token_expire_days: int = 14
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     default_short_memory_ttl_days: int = 7
+    # For a computer whose proxy software answers DNS with 198.18.x.x. The proxy then decides
+    # where a name leads, so the check against internal addresses no longer protects.
+    trust_fake_ip_dns: bool = False
 
     # Built-in file storage: "local" (default) or "s3" (S3 / MinIO / Aliyun OSS / Cloudflare R2)
     storage_backend: str = "local"

@@ -1,11 +1,12 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { ChevronLeft } from "lucide-react";
+import { ChevronLeft, Quote } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import { api, getApiError } from "@/lib/api";
+import { findPassage } from "@/lib/excerpt";
 import type {
   KnowledgeBase,
   KnowledgeDocument,
@@ -13,6 +14,8 @@ import type {
   KnowledgePassage,
   KnowledgePassagePage,
 } from "@/types/api";
+import { ExcerptDialog } from "@/components/knowledge/excerpt-dialog";
+import { PageJump } from "@/components/knowledge/page-jump";
 import { DocumentMenu } from "@/components/knowledge/document-menu";
 import { DocumentStatus, isProcessing } from "@/components/knowledge/document-status";
 import { SidebarExpandLogoButton } from "@/components/layout/app-shell";
@@ -24,8 +27,18 @@ const STEP = 20;
 /** Shown before the passage a search result points to. */
 const CONTEXT = 3;
 
+interface Excerpt {
+  passage: number;
+  page: number | null;
+  text: string;
+}
+
 interface Block {
   key: number;
+  passage: number;
+  /** Pages that begin right before the text. All but the last have no text. */
+  pages: number[];
+  /** The page the text is on. */
   page: number | null;
   text: string;
   isTarget: boolean;
@@ -34,28 +47,40 @@ interface Block {
 /** Put passages together again, so that only the target and page changes interrupt the text. */
 function toBlocks(passages: KnowledgePassage[], target: number | null): Block[] {
   const blocks: Block[] = [];
-  let page: number | null = null;
+  const add = (block: Omit<Block, "key" | "page">) =>
+    blocks.push({
+      ...block,
+      key: blocks.length,
+      page: block.pages.at(-1) ?? blocks.at(-1)?.page ?? null,
+    });
   for (const passage of passages) {
-    const block = blocks.at(-1);
     const isTarget = passage.index === target;
-    // A block that is taken out of a table or code needs its first line to be shown as such.
-    const lead = /^(\||```|~~~)/.test(passage.lead) ? `${passage.lead}\n` : "";
-    if (
-      !block ||
-      isTarget ||
-      block.isTarget ||
-      (!passage.follows_directly && passage.page !== page)
-    ) {
-      blocks.push({
-        key: passage.index,
-        page: passage.page === page ? null : passage.page,
-        text: lead + passage.text,
+    const previous = blocks.at(-1);
+    const breaks = [...passage.page_breaks];
+    const startPages: number[] = [];
+    while (breaks[0]?.offset === 0) startPages.push(breaks.shift()!.page);
+    // What is shown begins in the middle of a page.
+    if (!previous && !startPages.length && passage.page) startPages.push(passage.page);
+
+    const text = passage.text.slice(0, breaks[0]?.offset);
+    if (!previous || isTarget || previous.isTarget || startPages.length) {
+      // A block that is taken out of a table or code needs its first line to be shown as such.
+      const lead = /^(\||```|~~~)/.test(passage.lead) ? `${passage.lead}\n` : "";
+      add({ passage: passage.index, pages: startPages, text: lead + text, isTarget });
+    } else {
+      previous.text += (passage.follows_directly ? "" : "\n\n") + text;
+    }
+    while (breaks.length) {
+      const { offset } = breaks[0];
+      const pages: number[] = [];
+      while (breaks[0]?.offset === offset) pages.push(breaks.shift()!.page);
+      add({
+        passage: passage.index,
+        pages,
+        text: passage.text.slice(offset, breaks[0]?.offset),
         isTarget,
       });
-    } else {
-      block.text += (passage.follows_directly ? "" : "\n\n") + passage.text;
     }
-    page = passage.page;
   }
   return blocks;
 }
@@ -103,13 +128,31 @@ const BlockText = memo(function BlockText({
 export default function KnowledgeDocumentPage() {
   const { documentId = "" } = useParams();
   const [searchParams] = useSearchParams();
-  const passage = Number.parseInt(searchParams.get("passage") ?? "", 10);
-  const target = Number.isInteger(passage) && passage >= 0 ? passage : null;
-  // Another document or place is a new page.
-  return <Reader key={`${documentId}-${target}`} documentId={documentId} target={target} />;
+  const location = useLocation();
+  const numberOf = (name: string, least: number) => {
+    const value = Number.parseInt(searchParams.get(name) ?? "", 10);
+    return value >= least ? value : null;
+  };
+  // Every navigation starts over, also one to the page that is open already.
+  return (
+    <Reader
+      key={`${documentId}-${location.key}`}
+      documentId={documentId}
+      target={numberOf("passage", 0)}
+      startPage={numberOf("page", 1)}
+    />
+  );
 }
 
-function Reader({ documentId, target }: { documentId: string; target: number | null }) {
+function Reader({
+  documentId,
+  target,
+  startPage,
+}: {
+  documentId: string;
+  target: number | null;
+  startPage: number | null;
+}) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const [document, setDocument] = useState<KnowledgeDocument | null>(null);
@@ -118,6 +161,10 @@ function Reader({ documentId, target }: { documentId: string; target: number | n
   const [content, setContent] = useState<KnowledgePassagePage | null>(null);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
+  const [currentPage, setCurrentPage] = useState(startPage ?? 1);
+  const [selection, setSelection] = useState<Excerpt | null>(null);
+  const [excerpt, setExcerpt] = useState<Excerpt | null>(null);
+  const articleRef = useRef<HTMLElement | null>(null);
   const targetRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
@@ -141,7 +188,7 @@ function Reader({ documentId, target }: { documentId: string; target: number | n
   }, [url]);
 
   const loadPassages = useCallback(
-    async (start: number, limit: number) => {
+    async (start: number, limit: number, page?: number) => {
       if (loadingRef.current) return;
       loadingRef.current = true;
       setLoading(true);
@@ -150,7 +197,7 @@ function Reader({ documentId, target }: { documentId: string; target: number | n
       let earlier = false;
       try {
         const { data } = await api.get<KnowledgePassagePage>(`${url}/passages`, {
-          params: { start, limit },
+          params: page ? { page, limit } : { start, limit },
         });
         setContent((current) => {
           if (!current?.items.length) return data;
@@ -176,13 +223,16 @@ function Reader({ documentId, target }: { documentId: string; target: number | n
 
   useEffect(() => {
     void loadDocument();
-    void loadPassages(target === null ? 0 : Math.max(0, target - CONTEXT), STEP);
-  }, [loadDocument, loadPassages, target]);
+    if (startPage && target === null) void loadPassages(0, STEP, startPage);
+    else void loadPassages(target === null ? 0 : Math.max(0, target - CONTEXT), STEP);
+  }, [loadDocument, loadPassages, target, startPage]);
 
   const loaded = content !== null;
   useEffect(() => {
-    if (loaded) targetRef.current?.scrollIntoView({ block: "start" });
-  }, [loaded]);
+    if (!loaded) return;
+    const page = articleRef.current?.querySelector(`[data-page="${startPage}"]`);
+    (targetRef.current ?? page)?.scrollIntoView({ block: "start" });
+  }, [loaded, startPage]);
 
   const first = content?.items[0]?.index ?? 0;
   const next = (content?.items.at(-1)?.index ?? -1) + 1;
@@ -202,10 +252,52 @@ function Reader({ documentId, target }: { documentId: string; target: number | n
   }, [hasMore, loading, loadPassages, next]);
 
   const blocks = useMemo(() => toBlocks(content?.items ?? [], target), [content, target]);
+  const isFirstOfTarget = (block: Block) =>
+    block.isTarget && blocks.find((other) => other.isTarget) === block;
   const back = () => void navigate("/knowledge");
+  const passages = content?.items;
+
+  // The page at the top is the last one that begins above it.
+  const followPage = () => {
+    const top = (scrollRef.current?.getBoundingClientRect().top ?? 0) + 100;
+    let page: number | null = null;
+    for (const mark of articleRef.current?.querySelectorAll<HTMLElement>("[data-page]") ?? []) {
+      if (page !== null && mark.getBoundingClientRect().top > top) break;
+      page = Number(mark.dataset.page);
+    }
+    if (page !== null) setCurrentPage(page);
+  };
+
+  useEffect(() => {
+    let timer: number | undefined;
+    const update = () => {
+      window.clearTimeout(timer);
+      const selected = window.getSelection();
+      const text = selected?.toString().trim() ?? "";
+      const range = text ? selected!.getRangeAt(0) : null;
+      if (!range || !passages || !articleRef.current?.contains(range.commonAncestorContainer)) {
+        // On a phone the selection is gone before a tap on the button arrives.
+        timer = window.setTimeout(() => setSelection(null), 300);
+        return;
+      }
+      const start = range.startContainer;
+      const element = start instanceof Element ? start : start.parentElement;
+      const block = element?.closest<HTMLElement>("[data-passage]")?.dataset;
+      setSelection({
+        text,
+        passage: findPassage(passages, text, Number(block?.passage ?? 0)),
+        page: Number(block?.onPage) || null,
+      });
+    };
+    window.document.addEventListener("selectionchange", update);
+    return () => {
+      window.clearTimeout(timer);
+      window.document.removeEventListener("selectionchange", update);
+    };
+  }, [passages]);
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="relative flex h-full flex-col overflow-hidden">
       <div className="flex h-12.5 shrink-0 items-center gap-1.5 border-b border-border/60 px-2 sm:px-4">
         <SidebarExpandLogoButton />
         <button
@@ -223,6 +315,13 @@ function Reader({ documentId, target }: { documentId: string; target: number | n
           </div>
           <p className="truncate text-[11px] text-muted-foreground">{document?.base_name}</p>
         </div>
+        {document?.page_count && document.page_count > 1 && (
+          <PageJump
+            page={Math.min(currentPage, document.page_count)}
+            total={document.page_count}
+            onJump={(page) => void navigate(`/knowledge/${documentId}?page=${page}`, { replace: true })}
+          />
+        )}
         {document && (
           <DocumentMenu
             document={document}
@@ -234,11 +333,18 @@ function Reader({ documentId, target }: { documentId: string; target: number | n
         )}
       </div>
 
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-5 py-6 sm:px-8">
+      <div
+        ref={scrollRef}
+        onScroll={document?.page_count ? followPage : undefined}
+        className="flex-1 overflow-y-auto px-5 py-6 sm:px-8"
+      >
         {failed || document?.error ? (
           <p className="py-20 text-center text-xs text-destructive">{failed ?? document?.error}</p>
         ) : (
-          <article className="markdown-body mx-auto max-w-3xl pb-24 wrap-anywhere">
+          <article
+            ref={articleRef}
+            className="markdown-body mx-auto max-w-3xl pb-24 wrap-anywhere"
+          >
             {first > 0 && (
               <div className="mb-4 flex justify-center gap-2">
                 <Button
@@ -264,25 +370,45 @@ function Reader({ documentId, target }: { documentId: string; target: number | n
               </div>
             )}
             {blocks.map((block) => (
-              <div key={block.key}>
-                {block.page !== null && (
-                  <div className="my-4 flex items-center gap-3 text-[11px] text-muted-foreground select-none">
+              <div key={block.key} data-passage={block.passage} data-on-page={block.page}>
+                {block.pages.map((page, index) => (
+                  <div
+                    key={page}
+                    data-page={page}
+                    className="my-4 flex scroll-mt-2 items-center gap-3 text-[11px] text-muted-foreground select-none"
+                  >
                     <span className="h-px flex-1 bg-border/70" />
-                    {t("knowledge.page", { page: block.page })}
+                    {t("knowledge.page", { page })}
+                    {(index < block.pages.length - 1 || !block.text.trim()) &&
+                      ` · ${t("knowledge.pageWithoutText")}`}
                     <span className="h-px flex-1 bg-border/70" />
                   </div>
-                )}
+                ))}
                 <div
-                  ref={block.isTarget ? targetRef : undefined}
+                  ref={isFirstOfTarget(block) ? targetRef : undefined}
                   className={
                     block.isTarget
                       ? "my-3 scroll-mt-20 rounded-2xl bg-primary/[0.07] px-4 py-1 ring-1 ring-primary/25"
                       : undefined
                   }
                 >
-                  {block.isTarget && (
-                    <div className="pt-1.5 text-[11px] font-semibold text-primary select-none">
+                  {isFirstOfTarget(block) && (
+                    <div className="flex items-center justify-between pt-1.5 text-[11px] font-semibold text-primary select-none">
                       {t("knowledge.matched")}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const matched = passages?.find((p) => p.index === target);
+                          if (matched) {
+                            const { index, page, text } = matched;
+                            setExcerpt({ passage: index, page, text });
+                          }
+                        }}
+                        className="-mr-1.5 flex items-center gap-1 rounded-md px-1.5 py-1 hover:bg-primary/10"
+                      >
+                        <Quote className="size-3" />
+                        {t("knowledge.excerpt")}
+                      </button>
                     </div>
                   )}
                   <BlockText text={block.text} isMarkdown={content?.is_markdown ?? false} />
@@ -310,6 +436,34 @@ function Reader({ documentId, target }: { documentId: string; target: number | n
           </article>
         )}
       </div>
+
+      {selection && !excerpt && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-6 z-20 flex justify-center">
+          <Button
+            size="sm"
+            className="pointer-events-auto rounded-full px-4 shadow-lg"
+            // Keep the text selected.
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setExcerpt(selection)}
+          >
+            <Quote className="size-3.5" />
+            {t("knowledge.excerptSelection")}
+          </Button>
+        </div>
+      )}
+      {excerpt && document && (
+        <ExcerptDialog
+          text={excerpt.text}
+          source={{
+            documentId,
+            title: document.title,
+            passage: excerpt.passage,
+            page: excerpt.page,
+            tags: document.tags,
+          }}
+          onClose={() => setExcerpt(null)}
+        />
+      )}
     </div>
   );
 }

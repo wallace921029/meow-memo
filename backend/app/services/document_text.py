@@ -52,6 +52,10 @@ class DocumentText:
     passages: list[Passage]
     char_count: int
     page_count: int | None = None
+    # Where each page begins in the text, for documents with pages.
+    page_starts: list[int] | None = None
+    # Only web pages say what they are called.
+    title: str | None = None
 
 
 def clean_text(text: str) -> str:
@@ -80,7 +84,9 @@ def cut_text(text: str, page_starts: list[int] | None = None) -> DocumentText:
         )
     if not passages:
         raise DocumentError("没有可提取的文字")
-    return DocumentText(passages, len(text), len(page_starts) if page_starts else None)
+    return DocumentText(
+        passages, len(text), len(page_starts) if page_starts else None, page_starts or None
+    )
 
 
 # --- Plain text and Markdown -------------------------------------------------
@@ -294,11 +300,74 @@ def read_docx(path: Path) -> DocumentText:
     return cut_text("\n\n".join(blocks))
 
 
+# --- Web pages ---------------------------------------------------------------
+
+# Less than this is a menu, a login form or a page that needs scripts.
+MIN_PAGE_CHARS = 80
+_META_CHARSET = re.compile(rb"<meta[^>]+charset=[\"']?\s*([\w-]+)", re.IGNORECASE)
+_XML_DECLARATION = re.compile(r"^\s*<\?xml[^>]*>")
+_BODY = re.compile(r"<body\b[^>]*>", re.IGNORECASE)
+_DOCUMENT_TAG = re.compile(r"<!doctype[^>]*>|</?(?:html|head|body)\b[^>]*>", re.IGNORECASE)
+
+
+def _decode_page(raw: bytes) -> str:
+    if not raw.startswith(b"\xef\xbb\xbf") and (found := _META_CHARSET.search(raw[:4096])):
+        name = found[1].decode("ascii").lower()
+        try:
+            # GB18030 contains the older encodings, which pages often go beyond.
+            return raw.decode("gb18030" if name in ("gb2312", "gbk") else name)
+        except (LookupError, UnicodeDecodeError):
+            pass
+    return decode_text(raw)
+
+
+def read_web_page(path: Path) -> DocumentText:
+    import trafilatura
+    from lxml import html
+
+    page = _XML_DECLARATION.sub("", _decode_page(path.read_bytes()))
+    # Browsers ignore a stray </html>. The parser would drop everything after it.
+    if body := _BODY.search(page):
+        page = page[: body.end()] + _DOCUMENT_TAG.sub("", page[body.end() :])
+    nothing = DocumentError(
+        "网页没有可提取的正文，可能需要登录，或内容由脚本加载。可以复制正文，用「粘贴文本」添加"
+    )
+    if not page.strip():
+        raise nothing
+    try:
+        tree = html.fromstring(page)
+    except (ValueError, html.etree.ParserError) as exc:
+        raise nothing from exc
+    # A table that holds paragraphs is there for the layout. As a table, the article would
+    # become a single cell.
+    for table in list(tree.iter("table")):
+        if table.xpath("(.//td|.//th)[count(.//p) > 1 or .//table or .//h1 or .//h2 or .//h3]"):
+            parts = table.iter("thead", "tbody", "tfoot", "tr", "td", "th")
+            own = [part for part in parts if next(part.iterancestors("table")) is table]
+            for part in (table, *own):
+                part.tag = "div"
+    title = trafilatura.extract_metadata(tree, extensive=False).title
+    text = trafilatura.extract(
+        tree,
+        output_format="markdown",
+        include_formatting=True,
+        include_tables=True,
+        include_comments=False,
+    ) or ""
+    if len("".join(text.split())) < MIN_PAGE_CHARS:
+        raise nothing
+    content = cut_text(text)
+    content.title = " ".join(clean_text(title or "").split())[:255] or None
+    return content
+
+
 def read_document(path: Path, extension: str) -> DocumentText:
     if extension == ".pdf":
         return read_pdf(path)
     if extension == ".docx":
         return read_docx(path)
+    if extension == ".html":
+        return read_web_page(path)
     return cut_text(decode_text(path.read_bytes()))
 
 

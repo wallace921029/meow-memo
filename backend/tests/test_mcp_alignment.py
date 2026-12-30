@@ -105,6 +105,7 @@ COVERED |= {
     "PATCH /knowledge/bases/{base_id}": "manage_knowledge:update_base",
     "DELETE /knowledge/bases/{base_id}": "manage_knowledge:delete_base",
     "POST /knowledge/documents/text": "manage_knowledge:add_text",
+    "POST /knowledge/documents/url": "manage_knowledge:add_url",
     "POST /knowledge/documents/upload": "manage_knowledge:upload",
     "POST /knowledge/documents/upload-by-ticket": "manage_knowledge:create_upload_url",
     "PATCH /knowledge/documents/{document_id}": "manage_knowledge:update_document",

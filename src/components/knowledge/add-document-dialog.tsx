@@ -54,10 +54,12 @@ export function AddDocumentDialog({
 }) {
   const { t } = useTranslation();
   const [baseId, setBaseId] = useState(initialBaseId ?? (bases.length === 1 ? bases[0].id : null));
-  const [mode, setMode] = useState<"file" | "text">("file");
+  const [mode, setMode] = useState<"file" | "url" | "text">("file");
   const [files, setFiles] = useState<PickedFile[]>([]);
   const [rejected, setRejected] = useState<string[]>([]);
   const [dragging, setDragging] = useState(false);
+  const [urls, setUrls] = useState("");
+  const [urlErrors, setUrlErrors] = useState<string[]>([]);
   const [title, setTitle] = useState("");
   const [text, setText] = useState("");
   const [tags, setTags] = useState("");
@@ -113,6 +115,31 @@ export function AddDocumentDialog({
     onClose();
   };
 
+  const importPages = async (target: string) => {
+    const lines = [...new Set(urls.split(/\s+/).filter(Boolean))];
+    const failed: string[] = [];
+    const errors: string[] = [];
+    for (const url of lines) {
+      try {
+        await api.post("/knowledge/documents/url", {
+          base_id: target,
+          url,
+          tags: parseTags(tags),
+        });
+      } catch (err) {
+        failed.push(url);
+        errors.push(`${url}: ${getApiError(err)}`);
+      }
+    }
+    // Leave only what still needs attention.
+    setUrls(failed.join("\n"));
+    setUrlErrors(errors);
+    if (failed.length < lines.length) onAdded(target);
+    if (failed.length) return;
+    toast.add({ title: t("knowledge.pagesAdded", { count: lines.length }), type: "success" });
+    onClose();
+  };
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!baseId) return;
@@ -120,6 +147,8 @@ export function AddDocumentDialog({
     try {
       if (mode === "file") {
         await uploadFiles(baseId);
+      } else if (mode === "url") {
+        await importPages(baseId);
       } else {
         await api.post("/knowledge/documents/text", {
           base_id: baseId,
@@ -142,7 +171,24 @@ export function AddDocumentDialog({
     baseId !== null &&
     (mode === "file"
       ? files.some((f) => f.state !== "done")
-      : Boolean(title.trim() && text.trim()));
+      : mode === "url"
+        ? Boolean(urls.trim())
+        : Boolean(title.trim() && text.trim()));
+
+  const tagsField = (
+    <div className="space-y-1.5">
+      <Label htmlFor="knowledge-add-tags" className="text-xs">
+        {t("knowledge.tagsLabel")}
+      </Label>
+      <Input
+        id="knowledge-add-tags"
+        value={tags}
+        onChange={(e) => setTags(e.target.value)}
+        placeholder={t("knowledge.tagsPlaceholder")}
+        className="h-9.5 rounded-xl bg-secondary"
+      />
+    </div>
+  );
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && !submitting && onClose()}>
@@ -166,8 +212,8 @@ export function AddDocumentDialog({
               />
             </div>
 
-            <div role="tablist" className="grid grid-cols-2 gap-0.5 rounded-xl bg-muted/70 p-0.5">
-              {(["file", "text"] as const).map((id) => (
+            <div role="tablist" className="grid grid-cols-3 gap-0.5 rounded-xl bg-muted/70 p-0.5">
+              {(["file", "url", "text"] as const).map((id) => (
                 <button
                   key={id}
                   type="button"
@@ -181,7 +227,13 @@ export function AddDocumentDialog({
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
-                  {t(id === "file" ? "knowledge.tabFile" : "knowledge.tabText")}
+                  {t(
+                    id === "file"
+                      ? "knowledge.tabFile"
+                      : id === "url"
+                        ? "knowledge.tabUrl"
+                        : "knowledge.tabText",
+                  )}
                 </button>
               ))}
             </div>
@@ -271,6 +323,34 @@ export function AddDocumentDialog({
                   </div>
                 ))}
               </div>
+            ) : mode === "url" ? (
+              <>
+                <div className="space-y-1.5">
+                  <Label htmlFor="knowledge-add-urls" className="text-xs">
+                    {t("knowledge.urlLabel")}
+                  </Label>
+                  <Textarea
+                    id="knowledge-add-urls"
+                    rows={4}
+                    inputMode="url"
+                    value={urls}
+                    onChange={(e) => setUrls(e.target.value)}
+                    placeholder="https://example.com/article"
+                    className="max-h-48 rounded-xl bg-secondary text-sm break-all"
+                  />
+                  {urlErrors.length > 0 && (
+                    <ul role="alert" className="space-y-0.5 px-1 text-[11px] leading-4 break-all text-destructive">
+                      {urlErrors.map((error) => (
+                        <li key={error}>{error}</li>
+                      ))}
+                    </ul>
+                  )}
+                  <p className="px-1 text-[11px] leading-4 text-muted-foreground">
+                    {t("knowledge.urlHint")}
+                  </p>
+                </div>
+                {tagsField}
+              </>
             ) : (
               <>
                 <div className="space-y-1.5">
@@ -300,18 +380,7 @@ export function AddDocumentDialog({
                     className="max-h-72 rounded-xl bg-secondary text-sm"
                   />
                 </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="knowledge-add-tags" className="text-xs">
-                    {t("knowledge.tagsLabel")}
-                  </Label>
-                  <Input
-                    id="knowledge-add-tags"
-                    value={tags}
-                    onChange={(e) => setTags(e.target.value)}
-                    placeholder={t("knowledge.tagsPlaceholder")}
-                    className="h-9.5 rounded-xl bg-secondary"
-                  />
-                </div>
+                {tagsField}
               </>
             )}
           </DialogBody>

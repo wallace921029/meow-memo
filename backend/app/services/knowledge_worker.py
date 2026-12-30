@@ -39,8 +39,9 @@ from app.services.embedding import (
     get_active_target,
 )
 from app.services.file_storage import StorageObjectNotFoundError, get_storage_backend
-from app.services.knowledge import store_passages
+from app.services.knowledge import page_placeholder, store_passages
 from app.services.knowledge_queue import listen
+from app.services.web_page import download_page
 
 logger = logging.getLogger(__name__)
 
@@ -163,25 +164,31 @@ async def _release(document_id: str) -> None:
 async def _parse(db: AsyncSession, document: KnowledgeDocument) -> bool:
     document_id = document.id
     try:
-        asset = await db.scalar(
-            select(FileAsset).where(
-                FileAsset.tenant_id == document.tenant_id,
-                FileAsset.resource_type == "knowledge",
-                FileAsset.resource_id == document_id,
-                FileAsset.deleted_at.is_(None),
+        asset = None
+        if document.kind == "file":
+            asset = await db.scalar(
+                select(FileAsset).where(
+                    FileAsset.tenant_id == document.tenant_id,
+                    FileAsset.resource_type == "knowledge",
+                    FileAsset.resource_id == document_id,
+                    FileAsset.deleted_at.is_(None),
+                )
             )
-        )
         # Reading takes a while. Do not keep a database transaction open meanwhile.
         await db.commit()
-        if asset is None:
+        if asset is None and document.source_url is None:
             raise DocumentError("原文件已被删除，请重新上传")
-        content = await _read_file(asset)
+        content = await _read_source(asset or document.source_url)
         # Locks the row, and finds out whether the document was purged in the meantime.
         current = await db.scalar(
             select(KnowledgeDocument).where(KnowledgeDocument.id == document_id).with_for_update()
         )
         if current is None:
             return False
+        # The address stands in for the title until the page is read, unless it was renamed.
+        await db.refresh(document, ["title"])
+        if content.title and document.title == page_placeholder(document.source_url or ""):
+            document.title = content.title
         await store_passages(db, document, content)
         document.claimed_at = utcnow()
         await db.commit()
@@ -193,19 +200,28 @@ async def _parse(db: AsyncSession, document: KnowledgeDocument) -> bool:
         return False
 
 
-async def _read_file(asset: FileAsset) -> DocumentText:
+async def _fetch(asset: FileAsset, target: Path) -> str:
+    try:
+        stream = await get_storage_backend(asset.storage_backend).open_stream(asset.storage_key)
+        with target.open("wb") as out:
+            async for part in stream:
+                await asyncio.to_thread(out.write, part)
+    except StorageObjectNotFoundError as exc:
+        raise DocumentError("原文件已丢失，请重新上传") from exc
+    except (ValueError, OSError, httpx.HTTPError) as exc:
+        logger.exception("Reading %s from file storage failed", asset.id)
+        raise DocumentError("文件存储不可用，请稍后重试") from exc
+    return asset.extension
+
+
+async def _read_source(origin: FileAsset | str) -> DocumentText:
+    """Read an uploaded file, or the page at an address."""
     with tempfile.TemporaryDirectory(prefix="meow-document-") as folder:
         source, target = Path(folder, "source"), Path(folder, "result.json")
-        try:
-            stream = await get_storage_backend(asset.storage_backend).open_stream(asset.storage_key)
-            with source.open("wb") as out:
-                async for part in stream:
-                    await asyncio.to_thread(out.write, part)
-        except StorageObjectNotFoundError as exc:
-            raise DocumentError("原文件已丢失，请重新上传") from exc
-        except (ValueError, OSError, httpx.HTTPError) as exc:
-            logger.exception("Reading %s from file storage failed", asset.id)
-            raise DocumentError("文件存储不可用，请稍后重试") from exc
+        if isinstance(origin, str):
+            name, extension = origin, await download_page(origin, source)
+        else:
+            name, extension = origin.id, await _fetch(origin, source)
 
         # The parser gets neither the server's environment nor its database.
         process = await asyncio.create_subprocess_exec(
@@ -213,7 +229,7 @@ async def _read_file(asset: FileAsset) -> DocumentText:
             "-m",
             "app.services.document_text",
             str(source),
-            asset.extension,
+            extension,
             str(target),
             cwd=BACKEND_DIR,
             env={k: v for k, v in os.environ.items() if k in ("PATH", "SYSTEMROOT", "TMPDIR")},
@@ -231,9 +247,9 @@ async def _read_file(asset: FileAsset) -> DocumentText:
                 await process.wait()
         if process.returncode != 0:
             logger.warning(
-                "Parser exited with %s for file %s: %s",
+                "Parser exited with %s for %s: %s",
                 process.returncode,
-                asset.id,
+                name,
                 errors.decode(errors="replace")[-500:],
             )
             raise DocumentError("无法解析这个文件，可能已损坏或过于复杂")
@@ -244,6 +260,8 @@ async def _read_file(asset: FileAsset) -> DocumentText:
         passages=[Passage(**passage) for passage in result["passages"]],
         char_count=result["char_count"],
         page_count=result["page_count"],
+        page_starts=result["page_starts"],
+        title=result["title"],
     )
 
 
