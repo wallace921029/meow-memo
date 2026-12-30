@@ -230,30 +230,43 @@ async def test_mcp_todo_tools_scopes_and_today_resource(client):
         )
     ).json()["raw_key"]
 
-    # Verify tool annotations
-    tools_resp = await _mcp_rpc(client, ro_key, "tools/list", {})
-    tools = {t["name"]: t for t in tools_resp.json()["result"]["tools"]}
-    assert {"list_todos", "create_todo", "update_todo", "manage_todo_subtask", "delete_todo"} <= set(tools)
-    assert tools["list_todos"]["annotations"]["readOnlyHint"] is True
-    assert tools["delete_todo"]["annotations"]["destructiveHint"] is True
+    # Verify dynamic scope filtering on tools/list: read-only key only sees list_todos + unified_search
+    ro_tools_resp = await _mcp_rpc(client, ro_key, "tools/list", {})
+    ro_tools = {t["name"]: t for t in ro_tools_resp.json()["result"]["tools"]}
+    assert set(ro_tools) == {"list_todos", "unified_search"}
+    assert ro_tools["list_todos"]["annotations"]["readOnlyHint"] is True
 
-    # Read-only key cannot create todo
+    rw_tools_resp = await _mcp_rpc(client, rw_key, "tools/list", {})
+    rw_tools = {t["name"]: t for t in rw_tools_resp.json()["result"]["tools"]}
+    assert set(rw_tools) == {
+        "list_todos",
+        "manage_todo",
+        "manage_todo_list",
+        "manage_todo_subtask",
+        "unified_search",
+    }
+    assert rw_tools["manage_todo"]["annotations"]["destructiveHint"] is True
+
+    # Read-only key cannot call manage_todo
     denied = await _mcp_rpc(
         client,
         ro_key,
         "tools/call",
-        {"name": "create_todo", "arguments": {"title": "Blocked"}},
+        {"name": "manage_todo", "arguments": {"action": "create", "title": "Blocked"}},
     )
     assert denied.json()["result"]["isError"] is True
     assert "todos:write" in denied.json()["result"]["content"][0]["text"]
 
-    # Create list + todo with today due date + subtasks via MCP
+    # Create list + todo with today due date + subtasks via consolidated MCP tools
     lst = _tool_json(
         await _mcp_rpc(
             client,
             rw_key,
             "tools/call",
-            {"name": "create_todo_list", "arguments": {"name": "AI Tasks", "color": "sky"}},
+            {
+                "name": "manage_todo_list",
+                "arguments": {"action": "create", "name": "AI Tasks", "color": "sky"},
+            },
         )
     )
     today_str = date.today().isoformat()
@@ -263,8 +276,9 @@ async def test_mcp_todo_tools_scopes_and_today_resource(client):
             rw_key,
             "tools/call",
             {
-                "name": "create_todo",
+                "name": "manage_todo",
                 "arguments": {
+                    "action": "create",
                     "title": "Review PR #42",
                     "priority": "high",
                     "due_date": today_str,
@@ -277,6 +291,18 @@ async def test_mcp_todo_tools_scopes_and_today_resource(client):
     assert todo["source_type"] == "mcp"
     assert todo["source_label"] == "Todo Agent"
     assert len(todo["subtasks"]) == 1
+
+    # list_todos(include_lists=True) returns custom lists too
+    with_lists = _tool_json(
+        await _mcp_rpc(
+            client,
+            ro_key,
+            "tools/call",
+            {"name": "list_todos", "arguments": {"include_lists": True}},
+        )
+    )
+    assert len(with_lists["lists"]) == 1
+    assert with_lists["lists"][0]["id"] == lst["id"]
 
     # Manage subtask via MCP
     sub2 = _tool_json(
@@ -334,8 +360,9 @@ async def test_mcp_todo_tools_scopes_and_today_resource(client):
             rw_key,
             "tools/call",
             {
-                "name": "update_todo",
+                "name": "manage_todo",
                 "arguments": {
+                    "action": "update",
                     "todo_id": todo["id"],
                     "list_id": "",
                     "due_date": "",
@@ -373,7 +400,10 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
         client,
         rw_key,
         "tools/call",
-        {"name": "create_todo_list", "arguments": {"name": "Work", "color": "not-a-color"}},
+        {
+            "name": "manage_todo_list",
+            "arguments": {"action": "create", "name": "Work", "color": "not-a-color"},
+        },
     )
     assert bad_color.json()["result"]["isError"] is True
     assert "无效的清单颜色" in bad_color.json()["result"]["content"][0]["text"]
@@ -382,10 +412,10 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
         client,
         rw_key,
         "tools/call",
-        {"name": "create_todo", "arguments": {"title": "   "}},
+        {"name": "manage_todo", "arguments": {"action": "create", "title": "   "}},
     )
     assert blank_title.json()["result"]["isError"] is True
-    assert "空白字符" in blank_title.json()["result"]["content"][0]["text"]
+    assert "title" in blank_title.json()["result"]["content"][0]["text"]
 
     # Valid custom hex color normalized to lowercase
     list_a = _tool_json(
@@ -393,7 +423,10 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
             client,
             rw_key,
             "tools/call",
-            {"name": "create_todo_list", "arguments": {"name": "Backend", "color": "#AA55FF"}},
+            {
+                "name": "manage_todo_list",
+                "arguments": {"action": "create", "name": "Backend", "color": "#AA55FF"},
+            },
         )
     )
     assert list_a["color"] == "#aa55ff"
@@ -402,11 +435,14 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
             client,
             rw_key,
             "tools/call",
-            {"name": "create_todo_list", "arguments": {"name": "Personal", "color": "teal"}},
+            {
+                "name": "manage_todo_list",
+                "arguments": {"action": "create", "name": "Personal", "color": "teal"},
+            },
         )
     )
 
-    # 3. Create manual todo via REST, then update via MCP -> original source_type="manual" preserved!
+    # 3. Create manual todo via REST, then update via MCP -> original source_type="human" preserved!
     manual_todo = (
         await client.post(
             "/api/v1/todos",
@@ -427,8 +463,12 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
             rw_key,
             "tools/call",
             {
-                "name": "update_todo",
-                "arguments": {"todo_id": manual_todo["id"], "tags": ["triaged"]},
+                "name": "manage_todo",
+                "arguments": {
+                    "action": "update",
+                    "todo_id": manual_todo["id"],
+                    "tags": ["triaged"],
+                },
             },
         )
     )
@@ -443,8 +483,9 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
             rw_key,
             "tools/call",
             {
-                "name": "create_todo",
+                "name": "manage_todo",
                 "arguments": {
+                    "action": "create",
                     "title": "Today in Backend",
                     "due_date": "2026-12-29",
                     "list_id": list_a["id"],
@@ -460,8 +501,9 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
             rw_key,
             "tools/call",
             {
-                "name": "create_todo",
+                "name": "manage_todo",
                 "arguments": {
+                    "action": "create",
                     "title": "Next week in Backend",
                     "due_date": "2027-01-05",
                     "list_id": list_a["id"],
@@ -475,8 +517,9 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
             rw_key,
             "tools/call",
             {
-                "name": "create_todo",
+                "name": "manage_todo",
                 "arguments": {
+                    "action": "create",
                     "title": "Today in Personal",
                     "due_date": "2026-12-29",
                     "list_id": list_b["id"],
@@ -485,13 +528,13 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
         )
     )
 
-    # 4. Local today param on get_todo changes is_overdue accurately
+    # 4. Local today param on list_todos(todo_id=...) changes is_overdue accurately
     as_29 = _tool_json(
         await _mcp_rpc(
             client,
             rw_key,
             "tools/call",
-            {"name": "get_todo", "arguments": {"todo_id": t_today_a["id"], "today": "2026-12-29"}},
+            {"name": "list_todos", "arguments": {"todo_id": t_today_a["id"], "today": "2026-12-29"}},
         )
     )
     assert as_29["is_overdue"] is False
@@ -502,12 +545,12 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
             client,
             rw_key,
             "tools/call",
-            {"name": "get_todo", "arguments": {"todo_id": t_today_a["id"], "today": "2026-12-30"}},
+            {"name": "list_todos", "arguments": {"todo_id": t_today_a["id"], "today": "2026-12-30"}},
         )
     )
     assert as_30["is_overdue"] is True
 
-    # 5. Composable list_id + view filtering (view is no longer ignored when list_id is set)
+    # 5. Composable list_id + view filtering
     backend_today = _tool_json(
         await _mcp_rpc(
             client,
@@ -611,7 +654,7 @@ async def test_mcp_todo_optimizations_filters_batch_validation_and_source(client
             client,
             rw_key,
             "tools/call",
-            {"name": "get_todo", "arguments": {"todo_id": t_today_a["id"]}},
+            {"name": "list_todos", "arguments": {"todo_id": t_today_a["id"]}},
         )
     )
     assert [s["title"] for s in refetched["subtasks"]] == ["Step 1", "Step 2", "Step 3"]

@@ -245,28 +245,30 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
         )
     ).json()["raw_key"]
 
-    # Check tool annotations
-    tools_resp = await _mcp_rpc(client, ro_key, "tools/list", {})
-    tools = {t["name"]: t for t in tools_resp.json()["result"]["tools"]}
-    assert {
-        "list_task_projects",
-        "create_task_project",
-        "manage_task_column",
-        "get_task_board",
-        "list_tasks",
-        "create_task",
-        "move_task",
-        "manage_task_subtask",
-    } <= set(tools)
-    assert tools["get_task_board"]["annotations"]["readOnlyHint"] is True
-    assert tools["manage_task_subtask"]["annotations"]["destructiveHint"] is True
+    # Verify dynamic scope filtering on tools/list & annotations
+    ro_tools_resp = await _mcp_rpc(client, ro_key, "tools/list", {})
+    ro_tools = {t["name"]: t for t in ro_tools_resp.json()["result"]["tools"]}
+    assert set(ro_tools) == {"query_tasks", "unified_search"}
+    assert ro_tools["query_tasks"]["annotations"]["readOnlyHint"] is True
 
-    # Read-only key denied on create_task_project
+    rw_tools_resp = await _mcp_rpc(client, rw_key, "tools/list", {})
+    rw_tools = {t["name"]: t for t in rw_tools_resp.json()["result"]["tools"]}
+    assert set(rw_tools) == {
+        "query_tasks",
+        "manage_task",
+        "manage_task_project",
+        "manage_task_column",
+        "manage_task_subtask",
+        "unified_search",
+    }
+    assert rw_tools["manage_task_subtask"]["annotations"]["destructiveHint"] is True
+
+    # Read-only key denied on manage_task_project
     denied = await _mcp_rpc(
         client,
         ro_key,
         "tools/call",
-        {"name": "create_task_project", "arguments": {"name": "Blocked"}},
+        {"name": "manage_task_project", "arguments": {"action": "create", "name": "Blocked"}},
     )
     assert denied.json()["result"]["isError"] is True
     assert "tasks:write" in denied.json()["result"]["content"][0]["text"]
@@ -277,7 +279,10 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
             client,
             rw_key,
             "tools/call",
-            {"name": "create_task_project", "arguments": {"name": "Release Ops", "key": "OPS"}},
+            {
+                "name": "manage_task_project",
+                "arguments": {"action": "create", "name": "Release Ops", "key": "OPS"},
+            },
         )
     )
     todo_col = proj["columns"][0]["id"]
@@ -289,8 +294,9 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
             rw_key,
             "tools/call",
             {
-                "name": "create_task",
+                "name": "manage_task",
                 "arguments": {
+                    "action": "create",
                     "project_id": proj["id"],
                     "column_id": todo_col,
                     "issue_type": "epic",
@@ -327,7 +333,14 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
             client,
             rw_key,
             "tools/call",
-            {"name": "move_task", "arguments": {"task_id": task["id"], "target_column_id": done_col}},
+            {
+                "name": "manage_task",
+                "arguments": {
+                    "action": "move",
+                    "task_id": task["id"],
+                    "target_column_id": done_col,
+                },
+            },
         )
     )
     assert moved["is_completed"] is True
@@ -360,8 +373,9 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
             rw_key,
             "tools/call",
             {
-                "name": "create_task_project",
+                "name": "manage_task_project",
                 "arguments": {
+                    "action": "create",
                     "name": "Mobile App",
                     "key": "APP",
                     "columns": [
@@ -402,8 +416,9 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
             rw_key,
             "tools/call",
             {
-                "name": "create_task",
+                "name": "manage_task",
                 "arguments": {
+                    "action": "create",
                     "project_id": "APP",
                     "column_id": "开发中",
                     "title": "Add biometric unlock",
@@ -420,7 +435,7 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
             client,
             ro_key,
             "tools/call",
-            {"name": "get_task", "arguments": {"task_id": "app-1"}},
+            {"name": "query_tasks", "arguments": {"mode": "detail", "task_id": "app-1"}},
         )
     )
     assert fetched_by_key["id"] == app_task["id"]
@@ -443,7 +458,10 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
             client,
             rw_key,
             "tools/call",
-            {"name": "move_task", "arguments": {"task_id": "APP-1", "target_column_id": "已发版"}},
+            {
+                "name": "manage_task",
+                "arguments": {"action": "move", "task_id": "APP-1", "target_column_id": "已发版"},
+            },
         )
     )
     assert moved_by_key["is_completed"] is True
@@ -454,8 +472,18 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
             client,
             ro_key,
             "tools/call",
-            {"name": "get_task_board", "arguments": {"project_id": "APP"}},
+            {"name": "query_tasks", "arguments": {"mode": "board", "project_id": "APP"}},
         )
     )
     assert board_by_key["total_tasks"] == 1
     assert board_by_key["lanes"][2]["tasks"][0]["issue_key"] == "APP-1"
+
+    projects_list = _tool_json(
+        await _mcp_rpc(
+            client,
+            ro_key,
+            "tools/call",
+            {"name": "query_tasks", "arguments": {"mode": "projects"}},
+        )
+    )
+    assert {p["key"] for p in projects_list["projects"]} == {"OPS", "APP"}
