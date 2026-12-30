@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=500)
-    scope: Literal["all", "notes", "todos", "memories"] = "all"
+    scope: Literal["all", "notes", "todos", "tasks", "memories"] = "all"
     limit: int = Field(default=20, ge=1, le=100)
     note_group_id: str | None = None
     memory_tier: Literal["short", "mid", "long"] | None = None
@@ -16,7 +16,7 @@ class SearchRequest(BaseModel):
 
 
 class SearchHit(BaseModel):
-    resource_type: Literal["note", "todo", "memory"]
+    resource_type: Literal["note", "todo", "task", "memory"]
     id: str
     title: str
     snippet: str
@@ -28,6 +28,10 @@ class SearchHit(BaseModel):
     priority: str | None = None
     is_completed: bool | None = None
     due_date: str | None = None
+    issue_key: str | None = None
+    project_id: str | None = None
+    column_name: str | None = None
+    issue_type: str | None = None
     updated_at: datetime
 
 

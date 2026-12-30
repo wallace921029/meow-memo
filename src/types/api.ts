@@ -168,8 +168,100 @@ export interface TodoPage {
   counts: TodoViewCounts;
 }
 
+export type TaskIssueType = "task" | "story" | "bug" | "epic";
+export type TaskPriority = "low" | "medium" | "high" | "urgent";
+export type TaskColumnCategory = "todo" | "in_progress" | "done";
+export type TaskSubtaskStatus = "todo" | "in_progress" | "done";
+export type TaskSubtaskPriority = "low" | "medium" | "high";
+
+export interface TaskColumn {
+  id: string;
+  project_id: string;
+  name: string;
+  category: TaskColumnCategory;
+  color: string | null;
+  wip_limit: number | null;
+  sort_order: number;
+  task_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskProject {
+  id: string;
+  key: string;
+  name: string;
+  description: string;
+  color: string | null;
+  sort_order: number;
+  open_count: number;
+  total_count: number;
+  columns: TaskColumn[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskSubtask {
+  id: string;
+  task_id: string;
+  title: string;
+  status: TaskSubtaskStatus;
+  is_completed: boolean;
+  priority: TaskSubtaskPriority;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskItem {
+  id: string;
+  project_id: string;
+  project_key: string;
+  project_name: string;
+  column_id: string;
+  column_name: string;
+  column_category: TaskColumnCategory;
+  issue_number: number;
+  issue_key: string;
+  issue_type: TaskIssueType;
+  title: string;
+  description: string;
+  priority: TaskPriority;
+  due_date: string | null;
+  is_overdue: boolean;
+  is_completed: boolean;
+  completed_at: string | null;
+  tags: string[];
+  linked_note_id: string | null;
+  source_type: string;
+  source_label: string | null;
+  sort_order: number;
+  subtasks: TaskSubtask[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskBoardLane {
+  column: TaskColumn;
+  tasks: TaskItem[];
+}
+
+export interface TaskBoard {
+  project: TaskProject;
+  lanes: TaskBoardLane[];
+  total_tasks: number;
+}
+
+export interface TaskPage {
+  items: TaskItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
 export interface SearchHit {
-  resource_type: "note" | "todo" | "memory";
+  resource_type: "note" | "todo" | "task" | "memory";
   id: string;
   title: string;
   snippet: string;
@@ -178,9 +270,13 @@ export interface SearchHit {
   tier: MemoryTier | null;
   note_type: NoteType | null;
   group_id: string | null;
-  priority?: TodoPriority | null;
+  priority?: TaskPriority | null;
   is_completed?: boolean | null;
   due_date?: string | null;
+  issue_key?: string | null;
+  project_id?: string | null;
+  column_name?: string | null;
+  issue_type?: TaskIssueType | null;
   updated_at: string;
 }
 
@@ -193,7 +289,7 @@ export interface SearchResponse {
 }
 
 export interface TrashItem {
-  resource_type: "note" | "memory" | "note_group" | "todo" | "todo_list";
+  resource_type: "note" | "memory" | "note_group" | "todo" | "todo_list" | "task" | "task_project";
   id: string;
   title: string;
   preview: string;
@@ -233,6 +329,8 @@ export type McpScope =
   | "notes:write"
   | "todos:read"
   | "todos:write"
+  | "tasks:read"
+  | "tasks:write"
   | "memories:read"
   | "memories:write";
 

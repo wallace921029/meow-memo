@@ -19,6 +19,8 @@ VALID_MCP_SCOPES = (
     "notes:write",
     "todos:read",
     "todos:write",
+    "tasks:read",
+    "tasks:write",
     "memories:read",
     "memories:write",
 )

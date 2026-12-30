@@ -5,7 +5,7 @@ from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import utcnow
-from app.models.models import Memory, Note, NoteGroup, TodoItem, TodoList
+from app.models.models import Memory, Note, NoteGroup, TaskItem, TaskProject, TodoItem, TodoList
 from app.schemas.trash import TrashItemOut
 from app.services.audit import ActorContext, record_audit
 from app.services.embedding import (
@@ -108,6 +108,50 @@ async def list_trash(db: AsyncSession, tenant_id: str) -> list[TrashItemOut]:
             )
         )
 
+    proj_map_res = await db.execute(
+        select(TaskProject.id, TaskProject.key).where(TaskProject.tenant_id == tenant_id)
+    )
+    proj_key_map = {pid: key for pid, key in proj_map_res.all()}
+
+    tasks_res = await db.execute(
+        select(TaskItem)
+        .where(TaskItem.tenant_id == tenant_id, TaskItem.deleted_at.is_not(None))
+        .order_by(desc(TaskItem.deleted_at))
+    )
+    for task in tasks_res.scalars().all():
+        pkey = proj_key_map.get(task.project_id, "TASK")
+        items.append(
+            TrashItemOut(
+                resource_type="task",
+                id=task.id,
+                title=f"[{pkey}-{task.issue_number}] {task.title}",
+                preview=make_excerpt(task.description, 120),
+                deleted_at=task.deleted_at or utcnow(),
+                extra={
+                    "priority": task.priority,
+                    "issue_type": task.issue_type,
+                    "due_date": task.due_date.isoformat() if task.due_date else None,
+                },
+            )
+        )
+
+    task_projects_res = await db.execute(
+        select(TaskProject)
+        .where(TaskProject.tenant_id == tenant_id, TaskProject.deleted_at.is_not(None))
+        .order_by(desc(TaskProject.deleted_at))
+    )
+    for proj in task_projects_res.scalars().all():
+        items.append(
+            TrashItemOut(
+                resource_type="task_project",
+                id=proj.id,
+                title=f"[{proj.key}] {proj.name}",
+                preview=make_excerpt(proj.description, 120) or "任务项目",
+                deleted_at=proj.deleted_at or utcnow(),
+                extra={"color": proj.color, "key": proj.key},
+            )
+        )
+
     items.sort(key=lambda x: x.deleted_at, reverse=True)
     return items
 
@@ -195,6 +239,44 @@ async def restore_trash_item(
         await db.commit()
         return
 
+    if resource_type == "task":
+        res = await db.execute(
+            select(TaskItem).where(
+                TaskItem.id == item_id,
+                TaskItem.tenant_id == actor.tenant_id,
+                TaskItem.deleted_at.is_not(None),
+            )
+        )
+        item = res.scalar_one_or_none()
+        if not item:
+            raise HTTPException(status_code=404, detail="回收站中未找到该任务")
+        # Ensure parent project is also active (restore it if needed so task is visible)
+        proj = await db.get(TaskProject, item.project_id)
+        if proj is not None and proj.tenant_id == actor.tenant_id and proj.deleted_at is not None:
+            proj.deleted_at = None
+        item.deleted_at = None
+        await record_audit(db, actor, "restore_task", "task", item.id, f"从回收站恢复任务「{item.title}」")
+        await db.commit()
+        return
+
+    if resource_type == "task_project":
+        res = await db.execute(
+            select(TaskProject).where(
+                TaskProject.id == item_id,
+                TaskProject.tenant_id == actor.tenant_id,
+                TaskProject.deleted_at.is_not(None),
+            )
+        )
+        item = res.scalar_one_or_none()
+        if not item:
+            raise HTTPException(status_code=404, detail="回收站中未找到该任务项目")
+        item.deleted_at = None
+        await record_audit(
+            db, actor, "restore_task_project", "task_project", item.id, f"从回收站恢复任务项目「{item.name}」"
+        )
+        await db.commit()
+        return
+
     raise HTTPException(status_code=400, detail="不支持的资源类型")
 
 
@@ -279,6 +361,40 @@ async def permanently_delete_trash_item(
         await db.commit()
         return
 
+    if resource_type == "task":
+        res = await db.execute(
+            select(TaskItem).where(
+                TaskItem.id == item_id,
+                TaskItem.tenant_id == actor.tenant_id,
+                TaskItem.deleted_at.is_not(None),
+            )
+        )
+        item = res.scalar_one_or_none()
+        if not item:
+            raise HTTPException(status_code=404, detail="回收站中未找到该任务")
+        await db.delete(item)
+        await record_audit(db, actor, "purge_task", "task", item_id, f"永久删除任务「{item.title}」")
+        await db.commit()
+        return
+
+    if resource_type == "task_project":
+        res = await db.execute(
+            select(TaskProject).where(
+                TaskProject.id == item_id,
+                TaskProject.tenant_id == actor.tenant_id,
+                TaskProject.deleted_at.is_not(None),
+            )
+        )
+        item = res.scalar_one_or_none()
+        if not item:
+            raise HTTPException(status_code=404, detail="回收站中未找到该任务项目")
+        await db.delete(item)
+        await record_audit(
+            db, actor, "purge_task_project", "task_project", item_id, f"永久删除任务项目「{item.name}」"
+        )
+        await db.commit()
+        return
+
     raise HTTPException(status_code=400, detail="不支持的资源类型")
 
 
@@ -318,6 +434,20 @@ async def empty_trash(db: AsyncSession, actor: ActorContext) -> int:
     )
     todo_list_ids = list(todo_lists_res.scalars().all())
 
+    tasks_res = await db.execute(
+        select(TaskItem.id).where(
+            TaskItem.tenant_id == actor.tenant_id, TaskItem.deleted_at.is_not(None)
+        )
+    )
+    task_ids = list(tasks_res.scalars().all())
+
+    task_projects_res = await db.execute(
+        select(TaskProject.id).where(
+            TaskProject.tenant_id == actor.tenant_id, TaskProject.deleted_at.is_not(None)
+        )
+    )
+    task_project_ids = list(task_projects_res.scalars().all())
+
     await db.execute(
         delete(Note).where(Note.tenant_id == actor.tenant_id, Note.deleted_at.is_not(None))
     )
@@ -339,7 +469,25 @@ async def empty_trash(db: AsyncSession, actor: ActorContext) -> int:
             TodoList.tenant_id == actor.tenant_id, TodoList.deleted_at.is_not(None)
         )
     )
-    total = len(note_ids) + len(mem_ids) + len(group_ids) + len(todo_ids) + len(todo_list_ids)
+    await db.execute(
+        delete(TaskItem).where(
+            TaskItem.tenant_id == actor.tenant_id, TaskItem.deleted_at.is_not(None)
+        )
+    )
+    await db.execute(
+        delete(TaskProject).where(
+            TaskProject.tenant_id == actor.tenant_id, TaskProject.deleted_at.is_not(None)
+        )
+    )
+    total = (
+        len(note_ids)
+        + len(mem_ids)
+        + len(group_ids)
+        + len(todo_ids)
+        + len(todo_list_ids)
+        + len(task_ids)
+        + len(task_project_ids)
+    )
     await record_audit(db, actor, "empty_trash", "trash", None, f"清空回收站（共 {total} 项）")
     await db.commit()
     return total

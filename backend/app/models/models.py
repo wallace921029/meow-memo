@@ -300,6 +300,129 @@ class TodoSubtask(Base):
     )
 
 
+class TaskProject(Base):
+    """Jira-style project board containing customizable status swimlanes and tasks."""
+
+    __tablename__ = "task_projects"
+    __table_args__ = (
+        Index("ix_task_projects_tenant_deleted", "tenant_id", "deleted_at"),
+        Index("ix_task_projects_tenant_key", "tenant_id", "key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    key: Mapped[str] = mapped_column(String(16), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    color: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    next_issue_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class TaskColumn(Base):
+    """Status swimlane/column belonging to a TaskProject."""
+
+    __tablename__ = "task_columns"
+    __table_args__ = (Index("ix_task_columns_tenant_project", "tenant_id", "project_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("task_projects.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    category: Mapped[str] = mapped_column(
+        String(16), default="todo", nullable=False
+    )  # todo | in_progress | done
+    color: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    wip_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class TaskItem(Base):
+    """Jira-style issue/task card inside a project's status swimlane."""
+
+    __tablename__ = "task_items"
+    __table_args__ = (
+        Index("ix_task_items_tenant_deleted", "tenant_id", "deleted_at"),
+        Index("ix_task_items_tenant_project_col", "tenant_id", "project_id", "column_id", "deleted_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("task_projects.id", ondelete="CASCADE"), nullable=False
+    )
+    column_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("task_columns.id", ondelete="CASCADE"), nullable=False
+    )
+    issue_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    issue_type: Mapped[str] = mapped_column(
+        String(16), default="task", nullable=False
+    )  # task | story | bug | epic
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    priority: Mapped[str] = mapped_column(
+        String(16), default="medium", nullable=False
+    )  # low | medium | high | urgent
+    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    tags: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    linked_note_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("notes.id", ondelete="SET NULL"), nullable=True
+    )
+    source_type: Mapped[str] = mapped_column(String(16), default="human", nullable=False)
+    source_label: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    source_key_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class TaskSubtask(Base):
+    """Subtask belonging to a TaskItem, with its own Jira status (todo | in_progress | done)."""
+
+    __tablename__ = "task_subtasks"
+    __table_args__ = (Index("ix_task_subtasks_tenant_task", "tenant_id", "task_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("task_items.id", ondelete="CASCADE"), nullable=False
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), default="todo", nullable=False
+    )  # todo | in_progress | done
+    is_completed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    priority: Mapped[str] = mapped_column(String(16), default="medium", nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
 class AuditLog(Base):
     """Audit trail for user and MCP operations."""
 

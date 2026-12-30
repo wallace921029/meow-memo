@@ -43,6 +43,10 @@ from app.models.models import (  # noqa: E402
     Memory,
     Note,
     NoteGroup,
+    TaskColumn,
+    TaskItem,
+    TaskProject,
+    TaskSubtask,
     TodoItem,
     TodoList,
     TodoSubtask,
@@ -50,14 +54,17 @@ from app.models.models import (  # noqa: E402
 )
 from app.schemas.memories import MemoryCreate, MemoryPromoteRequest  # noqa: E402
 from app.schemas.notes import NoteCreate, NoteGroupCreate  # noqa: E402
+from app.schemas.tasks import TaskCreate, TaskProjectCreate, TaskSubtaskUpdate  # noqa: E402
 from app.schemas.todos import TodoCreate, TodoListCreate, TodoSubtaskUpdate, TodoUpdate  # noqa: E402
 from app.services import memories as memories_service  # noqa: E402
 from app.services import notes as notes_service  # noqa: E402
+from app.services import tasks as tasks_service  # noqa: E402
 from app.services import todos as todos_service  # noqa: E402
 from app.services.audit import ActorContext, record_audit  # noqa: E402
 from app.services.embedding import delete_item_embedding  # noqa: E402
 from seed_data import memories as memory_data  # noqa: E402
 from seed_data import notes_personal, notes_work  # noqa: E402
+from seed_data import tasks as task_data  # noqa: E402
 from seed_data import todos as todo_data  # noqa: E402
 from seed_data.memories import Promotion  # noqa: E402
 from seed_data.specs import SEED_TAG, MemorySpec, NoteSpec  # noqa: E402
@@ -432,6 +439,115 @@ async def purge_seeded(db: AsyncSession, user: User) -> tuple[int, int, int, int
     return len(notes), len(memories), len(group_ids), todo_cnt, todo_list_cnt
 
 
+async def create_tasks_and_projects(
+    db: AsyncSession, user: User, now: datetime
+) -> tuple[dict[str, TaskProject], list[TaskItem]]:
+    human = actor_for(user, None)
+    projects_by_key: dict[str, TaskProject] = {}
+    cols_by_key: dict[str, list[TaskColumn]] = {}
+
+    for idx, pspec in enumerate(task_data.TASK_PROJECTS):
+        out = await tasks_service.create_project(
+            db,
+            human,
+            TaskProjectCreate(
+                name=pspec.name,
+                key=pspec.key,
+                description=pspec.description,
+                color=pspec.color,
+                sort_order=idx,
+            ),
+        )
+        proj = await db.get(TaskProject, out.id)
+        await record_audit(db, human, SEED_ACTION, "task_project", proj.id, f"测试数据项目「{proj.name}」")
+        await db.commit()
+        projects_by_key[pspec.key] = proj
+        cols_res = await db.execute(
+            select(TaskColumn)
+            .where(TaskColumn.tenant_id == user.id, TaskColumn.project_id == proj.id)
+            .order_by(TaskColumn.sort_order.asc())
+        )
+        cols_by_key[pspec.key] = list(cols_res.scalars().all())
+
+    created_tasks: list[TaskItem] = []
+    today_date = now.date()
+    for tspec in task_data.TASKS:
+        proj = projects_by_key[tspec.project_key]
+        cols = cols_by_key[tspec.project_key]
+        col = cols[min(tspec.lane_index, len(cols) - 1)]
+        actor = actor_for(user, tspec.source)
+        due = (
+            today_date + timedelta(days=tspec.due_offset_days)
+            if tspec.due_offset_days is not None
+            else None
+        )
+        out = await tasks_service.create_task(
+            db,
+            actor,
+            TaskCreate(
+                project_id=proj.id,
+                column_id=col.id,
+                issue_type=tspec.issue_type,  # type: ignore[arg-type]
+                title=tspec.title,
+                description=tspec.description,
+                priority=tspec.priority,  # type: ignore[arg-type]
+                due_date=due,
+                tags=[*tspec.tags, SEED_TAG],
+                subtasks=[st[0] for st in tspec.subtasks],
+            ),
+        )
+        # Apply subtask statuses
+        for sub_out, (_, sub_status) in zip(out.subtasks, tspec.subtasks):
+            if sub_status != "todo":
+                await tasks_service.update_subtask(
+                    db,
+                    actor,
+                    out.id,
+                    sub_out.id,
+                    TaskSubtaskUpdate(status=sub_status),  # type: ignore[arg-type]
+                )
+        task_obj = await db.get(TaskItem, out.id)
+        if task_obj is not None:
+            created_tasks.append(task_obj)
+    return projects_by_key, created_tasks
+
+
+async def purge_seeded_tasks(db: AsyncSession, user: User) -> tuple[int, int]:
+    tenant_id = user.id
+    proj_ids = list(
+        (
+            await db.execute(
+                select(AuditLog.resource_id).where(
+                    AuditLog.tenant_id == tenant_id,
+                    AuditLog.action == SEED_ACTION,
+                    AuditLog.resource_type == "task_project",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    all_tasks = (
+        await db.execute(select(TaskItem).where(TaskItem.tenant_id == tenant_id))
+    ).scalars().all()
+    task_ids = [t.id for t in all_tasks if SEED_TAG in (t.tags or []) or t.project_id in proj_ids]
+    if task_ids:
+        await db.execute(delete(TaskSubtask).where(TaskSubtask.task_id.in_(task_ids)))
+        await db.execute(delete(TaskItem).where(TaskItem.id.in_(task_ids)))
+    if proj_ids:
+        await db.execute(delete(TaskColumn).where(TaskColumn.project_id.in_(proj_ids)))
+        await db.execute(delete(TaskProject).where(TaskProject.id.in_(proj_ids)))
+    resource_ids = [*task_ids, *proj_ids]
+    if resource_ids:
+        await db.execute(
+            delete(AuditLog).where(
+                AuditLog.tenant_id == tenant_id, AuditLog.resource_id.in_(resource_ids)
+            )
+        )
+    await db.commit()
+    return len(task_ids), len(proj_ids)
+
+
 def describe(notes: dict[str, Note], memories: dict[str, Memory], now: datetime) -> list[str]:
     note_values = list(notes.values())
     live_notes = [n for n in note_values if n.deleted_at is None]
@@ -477,6 +593,34 @@ async def run(args: argparse.Namespace) -> int:
         print(f"[seed] 目标账户：{user.username}（{user.email}）")
 
         existing_notes, existing_memories, existing_todos = await load_seeded(db, user.id)
+        if args.only_tasks:
+            existing_tasks = [
+                t
+                for t in (await db.execute(select(TaskItem).where(TaskItem.tenant_id == user.id)))
+                .scalars()
+                .all()
+                if SEED_TAG in (t.tags or [])
+            ]
+            if args.reset or args.clean:
+                tk_cnt, tp_cnt = await purge_seeded_tasks(db, user)
+                print(f"[seed] 已清除任务测试数据：{tk_cnt} 个任务、{tp_cnt} 个项目")
+                if args.clean:
+                    await engine.dispose()
+                    return 0
+            elif existing_tasks:
+                print(
+                    f"[seed] 该账户已有任务测试数据（{len(existing_tasks)} 个），已跳过。加 --reset 可重建。"
+                )
+                await engine.dispose()
+                return 0
+            now = utcnow()
+            task_projects, seeded_tasks = await create_tasks_and_projects(db, user, now)
+            print(
+                f"[seed] 写入 {len(task_projects)} 个任务项目、{len(seeded_tasks)} 个任务（含子任务与泳道流转）"
+            )
+            await engine.dispose()
+            return 0
+
         if args.only_todos:
             if args.reset or args.clean:
                 t_cnt, tl_cnt = await purge_seeded_todos(db, user)
@@ -545,6 +689,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="为本地开发环境写入笔记 / 待办 / 记忆测试数据")
     parser.add_argument("--email", help="目标账户邮箱（默认：第一个注册的账户，即超级管理员）")
     parser.add_argument("--only-todos", action="store_true", help="仅写入/清除待办测试数据，不动笔记与记忆")
+    parser.add_argument("--only-tasks", action="store_true", help="仅写入/清除任务看板测试数据")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reset", action="store_true", help="先清除已有测试数据，再重新写入")
     mode.add_argument("--clean", action="store_true", help="仅清除已有测试数据，不再写入")

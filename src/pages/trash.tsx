@@ -7,6 +7,8 @@ import {
   CheckSquare,
   FileText,
   Folder,
+  FolderKanban,
+  Kanban,
   Layers,
   ListTodo,
   RotateCcw,
@@ -28,7 +30,7 @@ export default function TrashPage() {
   const [items, setItems] = useState<TrashItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<
-    "all" | "note" | "todo" | "todo_list" | "memory" | "note_group"
+    "all" | "note" | "todo" | "todo_list" | "task" | "task_project" | "memory" | "note_group"
   >("all");
   const [purgeTarget, setPurgeTarget] = useState<TrashItem | null>(null);
   const [emptyConfirmOpen, setEmptyConfirmOpen] = useState(false);
@@ -87,6 +89,8 @@ export default function TrashPage() {
     note: items.filter((i) => i.resource_type === "note").length,
     todo: items.filter((i) => i.resource_type === "todo").length,
     todo_list: items.filter((i) => i.resource_type === "todo_list").length,
+    task: items.filter((i) => i.resource_type === "task").length,
+    task_project: items.filter((i) => i.resource_type === "task_project").length,
     memory: items.filter((i) => i.resource_type === "memory").length,
     note_group: items.filter((i) => i.resource_type === "note_group").length,
   };
@@ -98,6 +102,13 @@ export default function TrashPage() {
     { id: "note", label: t("trash.filterNotes"), count: counts.note, icon: FileText },
     { id: "todo", label: t("trash.filterTodos"), count: counts.todo, icon: CheckSquare },
     { id: "todo_list", label: t("trash.filterTodoLists"), count: counts.todo_list, icon: ListTodo },
+    { id: "task", label: t("trash.filterTasks"), count: counts.task, icon: Kanban },
+    {
+      id: "task_project",
+      label: t("trash.filterTaskProjects"),
+      count: counts.task_project,
+      icon: FolderKanban,
+    },
     { id: "memory", label: t("trash.filterMemories"), count: counts.memory, icon: Brain },
     { id: "note_group", label: t("trash.filterGroups"), count: counts.note_group, icon: Folder },
   ] as const;
@@ -218,6 +229,8 @@ export default function TrashPage() {
                       {item.resource_type === "note" && <FileText className="size-3.5" />}
                       {item.resource_type === "todo" && <CheckSquare className="size-3.5" />}
                       {item.resource_type === "todo_list" && <ListTodo className="size-3.5" />}
+                      {item.resource_type === "task" && <Kanban className="size-3.5" />}
+                      {item.resource_type === "task_project" && <FolderKanban className="size-3.5" />}
                       {item.resource_type === "memory" && <Brain className="size-3.5" />}
                       {item.resource_type === "note_group" && <Folder className="size-3.5" />}
                     </span>
@@ -229,9 +242,13 @@ export default function TrashPage() {
                           ? t("trash.typeTodo")
                           : item.resource_type === "todo_list"
                             ? t("trash.typeTodoList")
-                            : item.resource_type === "memory"
-                              ? t("trash.typeMemory", { tier: String(item.extra.tier || "") })
-                              : t("trash.typeGroup")}
+                            : item.resource_type === "task"
+                              ? t("trash.typeTask")
+                              : item.resource_type === "task_project"
+                                ? t("trash.typeTaskProject")
+                                : item.resource_type === "memory"
+                                  ? t("trash.typeMemory", { tier: String(item.extra.tier || "") })
+                                  : t("trash.typeGroup")}
                     </span>
                   </div>
                   {item.preview && (

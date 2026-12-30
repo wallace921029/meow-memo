@@ -22,6 +22,7 @@ import {
   CircleUserRound,
   FileText,
   Globe,
+  Kanban,
   LogOut,
   Monitor,
   Moon,
@@ -66,6 +67,7 @@ import {
 const MOBILE_NAV_ITEMS = [
   { to: "/notes", labelKey: "nav.notes", icon: FileText },
   { to: "/todos", labelKey: "nav.todos", icon: CheckSquare },
+  { to: "/tasks", labelKey: "nav.tasks", icon: Kanban },
   { to: "/memories", labelKey: "nav.memories", icon: Brain },
   { to: "/me", labelKey: "nav.me", icon: CircleUserRound },
 ] as const;
@@ -238,7 +240,7 @@ export function AppShell() {
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [scope, setScope] = useState<"all" | "notes" | "todos" | "memories">("all");
+  const [scope, setScope] = useState<"all" | "notes" | "todos" | "tasks" | "memories">("all");
   const [searching, setSearching] = useState(false);
   const [searchResult, setSearchResult] = useState<SearchResponse | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -258,7 +260,7 @@ export function AppShell() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const runSearch = useCallback(async (q: string, sc: "all" | "notes" | "todos" | "memories") => {
+  const runSearch = useCallback(async (q: string, sc: "all" | "notes" | "todos" | "tasks" | "memories") => {
     const trimmed = q.trim();
     if (!trimmed) {
       setSearchResult(null);
@@ -295,6 +297,9 @@ export function AppShell() {
       navigate(`/notes?id=${hit.id}`);
     } else if (hit.resource_type === "todo") {
       navigate(`/todos?id=${hit.id}`);
+    } else if (hit.resource_type === "task") {
+      const projParam = hit.project_id ? `&project=${hit.project_id}` : "";
+      navigate(`/tasks?id=${hit.id}${projParam}`);
     } else {
       const tierParam = hit.tier ? `&tier=${hit.tier}` : "";
       navigate(`/memories?highlight=${hit.id}${tierParam}`);
@@ -469,43 +474,6 @@ export function AppShell() {
             </div>
           </div>
 
-          {/* Primary Module Segmented Switcher (Notes / Todos / Memories) */}
-          <nav className="glass-pill grid grid-cols-3 gap-1 rounded-[14px] p-1">
-            {(
-              [
-                { to: "/notes", label: t("nav.notes"), icon: FileText },
-                { to: "/todos", label: t("nav.todos"), icon: CheckSquare },
-                { to: "/memories", label: t("nav.memories"), icon: Brain },
-              ] as const
-            ).map(({ to, label, icon: Icon }) => (
-              <NavLink
-                key={to}
-                to={to}
-                className={({ isActive }) =>
-                  `relative inline-flex h-8 items-center justify-center gap-1.5 rounded-[10px] text-xs font-medium transition-colors ${
-                    isActive
-                      ? "font-semibold text-foreground"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`
-                }
-              >
-                {({ isActive }) => (
-                  <>
-                    {isActive && (
-                      <motion.span
-                        layoutId="desktop-nav-pill"
-                        transition={SPRING_SNAPPY}
-                        className="glass-active-row absolute inset-0 rounded-[10px]"
-                      />
-                    )}
-                    <Icon className="relative z-10 size-3.5" />
-                    <span className="relative z-10">{label}</span>
-                  </>
-                )}
-              </NavLink>
-            ))}
-          </nav>
-
           {/* Dynamic Contextual Middle Slot (Portaled by current page: Tree / Filters / Settings Nav) */}
           <div ref={setSidebarSlotEl} className="flex min-h-0 flex-1 flex-col overflow-hidden" />
 
@@ -594,25 +562,73 @@ export function AppShell() {
           </SimpleTooltip>
         )}
 
-        {/* Main Floating Liquid Glass Workspace Sheet */}
-        <main className="glass-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[22px]">
-          <motion.div
-            // Keep list filters mounted while navigating to memory/todo sub-editors.
-            key={
-              matchPath("/memories/*", location.pathname)
-                ? "/memories"
-                : matchPath("/todos/*", location.pathname)
-                  ? "/todos"
-                  : location.pathname
-            }
-            initial={{ opacity: 0, y: 16, scale: 0.988 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            transition={SPRING_GENTLE}
-            className="flex min-h-0 flex-1 flex-col overflow-hidden"
-          >
-            <Outlet />
-          </motion.div>
-        </main>
+        {/* Right Workspace Column: Desktop Floating Module Switcher + Main Liquid Glass Sheet */}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col md:gap-2">
+          {/* Desktop Top Primary Module Switcher (Notes / Todos / Tasks / Memories) */}
+          <div className="hidden h-9 shrink-0 items-center justify-center md:flex">
+            <nav
+              aria-label={t("nav.bottomNavLabel")}
+              className="glass-pill inline-flex items-center gap-1 rounded-[14px] p-1"
+            >
+              {(
+                [
+                  { to: "/notes", label: t("nav.notes"), icon: FileText },
+                  { to: "/todos", label: t("nav.todos"), icon: CheckSquare },
+                  { to: "/tasks", label: t("nav.tasks"), icon: Kanban },
+                  { to: "/memories", label: t("nav.memories"), icon: Brain },
+                ] as const
+              ).map(({ to, label, icon: Icon }) => (
+                <NavLink
+                  key={to}
+                  to={to}
+                  className={({ isActive }) =>
+                    `relative inline-flex h-7.5 items-center justify-center gap-1.5 rounded-[10px] px-3.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                      isActive
+                        ? "font-semibold text-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`
+                  }
+                >
+                  {({ isActive }) => (
+                    <>
+                      {isActive && (
+                        <motion.span
+                          layoutId="desktop-nav-pill"
+                          transition={SPRING_SNAPPY}
+                          className="glass-active-row absolute inset-0 rounded-[10px]"
+                        />
+                      )}
+                      <Icon className="relative z-10 size-3.5 shrink-0" />
+                      <span className="relative z-10">{label}</span>
+                    </>
+                  )}
+                </NavLink>
+              ))}
+            </nav>
+          </div>
+
+          {/* Main Floating Liquid Glass Workspace Sheet */}
+          <main className="glass-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[22px]">
+            <motion.div
+              // Keep list filters mounted while navigating to memory/todo/task sub-editors.
+              key={
+                matchPath("/memories/*", location.pathname)
+                  ? "/memories"
+                  : matchPath("/todos/*", location.pathname)
+                    ? "/todos"
+                    : matchPath("/tasks/*", location.pathname)
+                      ? "/tasks"
+                      : location.pathname
+              }
+              initial={{ opacity: 0, y: 16, scale: 0.988 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              transition={SPRING_GENTLE}
+              className="flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <Outlet />
+            </motion.div>
+          </main>
+        </div>
 
         {/* Mobile Floating Liquid Glass Bottom Dock (shown only on top-level views) */}
         <AnimatePresence>
@@ -627,7 +643,7 @@ export function AppShell() {
             >
               <nav
                 aria-label={t("nav.bottomNavLabel")}
-                className="glass-dock pointer-events-auto relative grid w-full max-w-[372px] grid-cols-4 items-center gap-1 rounded-[28px] p-1.5"
+                className="glass-dock pointer-events-auto relative grid w-full max-w-[404px] grid-cols-5 items-center gap-0.5 rounded-[28px] p-1.5"
               >
                 {/* Subtle top liquid specular sheen */}
                 <span
@@ -719,6 +735,7 @@ export function AppShell() {
                       { id: "all", label: t("common.all") },
                       { id: "notes", label: t("nav.notes") },
                       { id: "todos", label: t("nav.todos") },
+                      { id: "tasks", label: t("nav.tasks") },
                       { id: "memories", label: t("nav.memories") },
                     ] as const
                   ).map((item) => (
@@ -726,7 +743,7 @@ export function AppShell() {
                       key={item.id}
                       type="button"
                       onClick={() => setScope(item.id)}
-                      className={`flex-1 rounded-lg px-3 py-1 text-xs font-medium transition-all sm:flex-none ${
+                      className={`flex-1 rounded-lg px-2.5 py-1 text-xs font-medium transition-all sm:flex-none ${
                         scope === item.id
                           ? "bg-card text-foreground shadow-2xs"
                           : "text-muted-foreground hover:text-foreground"
@@ -781,22 +798,28 @@ export function AppShell() {
                               ? "bg-accent text-accent-foreground"
                               : hit.resource_type === "todo"
                                 ? "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
-                                : hit.tier === "long"
-                                  ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                                  : hit.tier === "mid"
-                                    ? "bg-sky-500/12 text-sky-700 dark:text-sky-300"
-                                    : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                : hit.resource_type === "task"
+                                  ? "bg-teal-500/12 text-teal-700 dark:text-teal-300"
+                                  : hit.tier === "long"
+                                    ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                                    : hit.tier === "mid"
+                                      ? "bg-sky-500/12 text-sky-700 dark:text-sky-300"
+                                      : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
                           }`}
                         >
                           {hit.resource_type === "note"
                             ? t("shell.hitNote")
                             : hit.resource_type === "todo"
                               ? t("shell.hitTodo")
-                              : hit.tier === "long"
-                                ? t("shell.hitMemoryLong")
-                                : hit.tier === "mid"
-                                  ? t("shell.hitMemoryMid")
-                                  : t("shell.hitMemoryShort")}
+                              : hit.resource_type === "task"
+                                ? hit.issue_key
+                                  ? `${t("shell.hitTask")} · ${hit.issue_key}`
+                                  : t("shell.hitTask")
+                                : hit.tier === "long"
+                                  ? t("shell.hitMemoryLong")
+                                  : hit.tier === "mid"
+                                    ? t("shell.hitMemoryMid")
+                                    : t("shell.hitMemoryShort")}
                         </span>
                         <span className="truncate text-sm font-medium">{hit.title}</span>
                         <span className="ml-auto shrink-0 font-mono text-[11px] text-muted-foreground">

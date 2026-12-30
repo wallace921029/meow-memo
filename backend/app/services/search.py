@@ -7,7 +7,17 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import utcnow
-from app.models.models import EmbeddingRecord, Memory, Note, TodoItem, TodoSubtask
+from app.models.models import (
+    EmbeddingRecord,
+    Memory,
+    Note,
+    TaskColumn,
+    TaskItem,
+    TaskProject,
+    TaskSubtask,
+    TodoItem,
+    TodoSubtask,
+)
 from app.schemas.search import SearchHit, SearchRequest, SearchResponse
 from app.services.embedding import (
     build_model_signature,
@@ -124,6 +134,60 @@ async def unified_search(
                 grouped_subs.setdefault(tid, []).append(stitle)
             todo_subtasks_text = {tid: " · ".join(titles) for tid, titles in grouped_subs.items()}
 
+    tasks: list[TaskItem] = []
+    task_subtasks_text: dict[str, str] = {}
+    task_proj_map: dict[str, TaskProject] = {}
+    task_col_map: dict[str, TaskColumn] = {}
+    if _scope_enabled("tasks"):
+        proj_rows = list(
+            (
+                await db.execute(
+                    select(TaskProject).where(
+                        TaskProject.tenant_id == tenant_id, TaskProject.deleted_at.is_(None)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        task_proj_map = {p.id: p for p in proj_rows}
+        if task_proj_map:
+            col_rows = list(
+                (
+                    await db.execute(
+                        select(TaskColumn).where(
+                            TaskColumn.tenant_id == tenant_id,
+                            TaskColumn.project_id.in_(list(task_proj_map.keys())),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            task_col_map = {c.id: c for c in col_rows}
+            stmt = select(TaskItem).where(
+                TaskItem.tenant_id == tenant_id,
+                TaskItem.project_id.in_(list(task_proj_map.keys())),
+                TaskItem.deleted_at.is_(None),
+            )
+            tasks = list((await db.execute(stmt)).scalars().all())
+            if req.tag:
+                tl = req.tag.strip().lower()
+                tasks = [t for t in tasks if any(tg.lower() == tl for tg in (t.tags or []))]
+            if tasks:
+                sub_res = await db.execute(
+                    select(TaskSubtask.task_id, TaskSubtask.title).where(
+                        TaskSubtask.tenant_id == tenant_id,
+                        TaskSubtask.task_id.in_([t.id for t in tasks]),
+                    )
+                )
+                grouped_tsubs: dict[str, list[str]] = {}
+                for tid, stitle in sub_res.all():
+                    grouped_tsubs.setdefault(tid, []).append(stitle)
+                task_subtasks_text = {
+                    tid: " · ".join(titles) for tid, titles in grouped_tsubs.items()
+                }
+
     memories: list[Memory] = []
     if _scope_enabled("memories"):
         stmt = select(Memory).where(
@@ -234,6 +298,40 @@ async def unified_search(
                 is_completed=todo.is_completed,
                 due_date=todo.due_date.isoformat() if todo.due_date else None,
                 updated_at=todo.updated_at,
+            )
+        )
+
+    for task in tasks:
+        proj = task_proj_map.get(task.project_id)
+        col = task_col_map.get(task.column_id)
+        if proj is None or col is None:
+            continue
+        issue_key = f"{proj.key}-{task.issue_number}"
+        combined_title = f"{issue_key} {task.title}"
+        combined_body = "\n".join(
+            part for part in (task.description or "", task_subtasks_text.get(task.id, "")) if part
+        )
+        kw = _keyword_score(query, combined_title, combined_body, list(task.tags or []))
+        if kw <= 0.0:
+            continue
+        is_done = col.category == "done"
+        final_score = kw if not is_done else kw * 0.85
+        hits.append(
+            SearchHit(
+                resource_type="task",
+                id=task.id,
+                title=task.title,
+                snippet=_extract_snippet(combined_body, query),
+                score=round(final_score, 4),
+                tags=list(task.tags or []),
+                priority=task.priority,
+                is_completed=is_done,
+                due_date=task.due_date.isoformat() if task.due_date else None,
+                issue_key=issue_key,
+                project_id=task.project_id,
+                column_name=col.name,
+                issue_type=task.issue_type,
+                updated_at=task.updated_at,
             )
         )
 

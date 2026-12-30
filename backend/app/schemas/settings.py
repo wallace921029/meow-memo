@@ -11,6 +11,8 @@ McpScope = Literal[
     "notes:write",
     "todos:read",
     "todos:write",
+    "tasks:read",
+    "tasks:write",
     "memories:read",
     "memories:write",
 ]

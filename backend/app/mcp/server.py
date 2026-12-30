@@ -21,6 +21,17 @@ from app.core import database
 from app.schemas.memories import MemoryCreate, MemoryPromoteRequest, MemoryUpdate
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteGroupUpdate, NoteUpdate
 from app.schemas.search import SearchRequest
+from app.schemas.tasks import (
+    TaskColumnInput,
+    TaskColumnUpdate,
+    TaskCreate,
+    TaskMoveRequest,
+    TaskProjectCreate,
+    TaskProjectUpdate,
+    TaskSubtaskCreate,
+    TaskSubtaskUpdate,
+    TaskUpdate,
+)
 from app.schemas.todos import (
     TodoCreate,
     TodoListCreate,
@@ -33,6 +44,7 @@ from app.services import mcp_keys as mcp_keys_service
 from app.services import memories as memories_service
 from app.services import notes as notes_service
 from app.services import search as search_service
+from app.services import tasks as tasks_service
 from app.services import todos as todos_service
 from app.services.audit import ActorContext
 
@@ -99,12 +111,11 @@ async def _mcp_session() -> AsyncIterator[AsyncSession]:
 mcp_server = MCPServer(
     name="Meow Memo",
     instructions=(
-        "Meow Memo 是一个多租户 Markdown 笔记、待办清单（TODO）与分层记忆（短期/中期/长期）系统。"
-        "对话开始时可优先调用 get_memory_context 获取用户的长期偏好与近期记忆，或调用 list_todos(view='today', today='YYYY-MM-DD') 查看用户本地日期的今日与逾期待办；"
-        "需要按 ID 查看完整详情时调用 get_note / get_todo / get_memory；列表工具（list_notes / list_todos / list_memories）均返回含 total 与 has_more 的分页结构并支持 limit/offset 翻页；"
-        "list_todos 支持将 list_id 与 view（inbox=未归类 / today / upcoming / all / completed）及 overdue_only / due_from / due_to 组合筛选，返回条目标注 list_name；"
-        "遇到可执行任务请使用待办工具（create_todo / update_todo / manage_todo_subtask，支持 titles 批量新增子任务），重要结论或阶段总结使用记忆工具（add_memory / promote_memory），长文档使用笔记工具（create_note / update_note）；"
-        "在 update_note / update_note_group / update_todo / update_memory 中传入空字符串 \"\" 可清空分组、清单、截止日期或解除关联笔记。"
+        "Meow Memo 是一个多租户 Markdown 笔记、待办清单（TODO）、类 Jira 看板项目管理（任务/泳道/子任务）与分层记忆（短期/中期/长期）系统。"
+        "对话开始时可优先调用 get_memory_context 获取用户的长期偏好与近期记忆，调用 list_todos(view='today', today='YYYY-MM-DD') 查看今日待办，或调用 list_task_projects / get_task_board 查看项目看板泳道；"
+        "需要按 ID 查看完整详情时调用 get_note / get_todo / get_task / get_memory；列表工具（list_notes / list_todos / list_tasks / list_memories）均返回含 total 与 has_more 的分页结构并支持 limit/offset 翻页；"
+        "轻量个人日程使用待办工具（create_todo / update_todo / manage_todo_subtask），需要项目泳道流转与状态跟踪的研发/项目工作使用任务看板工具（create_task_project / get_task_board / create_task / move_task / manage_task_subtask，均兼容 UUID 及项目 Key 如 MEOW、任务编号如 MEOW-3、泳道名称如 评审中），重要结论使用记忆工具（add_memory / promote_memory），长文档使用笔记工具（create_note / update_note）；"
+        "在 update_note / update_note_group / update_todo / update_task / update_memory 中传入空字符串 \"\" 可清空分组、清单、截止日期或解除关联笔记。"
     ),
 )
 
@@ -554,6 +565,370 @@ async def manage_todo_subtask(
 
 
 # ---------------------------------------------------------------------------
+# Jira-Style Task Projects, Swimlanes, Tasks & Subtasks Tools
+# ---------------------------------------------------------------------------
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def list_task_projects() -> dict[str, Any]:
+    """获取当前账户的全部任务项目（含每个项目的状态泳道列表 columns 及未完成/总任务数）。"""
+    actor = _require_actor("tasks:read")
+    async with _mcp_session() as db:
+        projects = await tasks_service.list_projects(db, actor.tenant_id)
+        return {"projects": [p.model_dump(mode="json") for p in projects]}
+
+
+@mcp_server.tool(annotations=CREATE_ANNOTATIONS)
+async def create_task_project(
+    name: str,
+    key: str | None = None,
+    description: str = "",
+    color: str | None = "violet",
+    columns: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """创建一个新的任务看板项目（不传 columns 时自动创建默认 4 条状态泳道：待规划/进行中/评审中/已完成；也可传自定义 columns 列表，每项含 name 及可选 category/color/wip_limit；key 可选 2~10 位大写字母数字如 MEOW）。"""
+    actor = _require_actor("tasks:write")
+    async with _mcp_session() as db:
+        parsed_cols = [TaskColumnInput(**c) for c in columns] if columns is not None else None
+        proj = await tasks_service.create_project(
+            db,
+            actor,
+            TaskProjectCreate(
+                name=name,
+                key=key,
+                description=description,
+                color=color,
+                columns=parsed_cols,
+            ),
+        )
+        return proj.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=UPDATE_ANNOTATIONS)
+async def update_task_project(
+    project_id: str,
+    name: str | None = None,
+    key: str | None = None,
+    description: str | None = None,
+    color: str | None = None,
+) -> dict[str, Any]:
+    """更新任务项目名称、Key、简介或标识色（project_id 支持 UUID 或项目 Key 如 MEOW）。"""
+    actor = _require_actor("tasks:write")
+    fields: dict[str, Any] = {}
+    if name is not None:
+        fields["name"] = name
+    if key is not None:
+        fields["key"] = key
+    if description is not None:
+        fields["description"] = description
+    if color is not None:
+        fields["color"] = color.strip() or None
+    async with _mcp_session() as db:
+        proj = await tasks_service.update_project(db, actor, project_id, TaskProjectUpdate(**fields))
+        return proj.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=DELETE_ANNOTATIONS)
+async def delete_task_project(project_id: str) -> dict[str, str]:
+    """软删除任务项目及其下任务（移入回收站，可恢复；project_id 支持 UUID 或项目 Key）。"""
+    actor = _require_actor("tasks:write")
+    async with _mcp_session() as db:
+        await tasks_service.delete_project(db, actor, project_id)
+        return {"status": "soft_deleted", "project_id": project_id}
+
+
+@mcp_server.tool(annotations=SUBTASK_MANAGE_ANNOTATIONS)
+async def manage_task_column(
+    project_id: str,
+    action: Literal["add", "update", "reorder", "delete"],
+    column_id: str | None = None,
+    name: str | None = None,
+    category: Literal["todo", "in_progress", "done"] | None = None,
+    color: str | None = None,
+    wip_limit: int | None = None,
+    column_ids: list[str] | None = None,
+    target_column_id: str | None = None,
+) -> dict[str, Any]:
+    """管理项目状态泳道（project_id 支持 UUID 或项目 Key；column_id / target_column_id 支持 UUID 或泳道名称）：action='add' 新增泳道；'update' 更新名称/分类/颜色/WIP上限（传 wip_limit=0 可清除 WIP 上限）；'reorder' 按 column_ids 重排泳道；'delete' 删除泳道并将其中任务迁移到 target_column_id。"""
+    actor = _require_actor("tasks:write")
+    async with _mcp_session() as db:
+        if action == "add":
+            if not name or not name.strip():
+                raise ToolError("新增泳道必须提供 name")
+            col = await tasks_service.create_column(
+                db,
+                actor,
+                project_id,
+                TaskColumnInput(
+                    name=name,
+                    category=category or "todo",
+                    color=color,
+                    wip_limit=wip_limit,
+                ),
+            )
+            return col.model_dump(mode="json")
+        if action == "reorder":
+            if not column_ids:
+                raise ToolError("action='reorder' 必须提供 column_ids 列表")
+            cols = await tasks_service.reorder_columns(db, actor, project_id, column_ids)
+            return {"columns": [c.model_dump(mode="json") for c in cols]}
+        if not column_id:
+            raise ToolError(f"action='{action}' 必须提供 column_id")
+        if action == "update":
+            fields: dict[str, Any] = {}
+            if name is not None:
+                fields["name"] = name
+            if category is not None:
+                fields["category"] = category
+            if color is not None:
+                fields["color"] = color.strip() or None
+            if wip_limit is not None:
+                fields["wip_limit"] = wip_limit if wip_limit > 0 else None
+            col = await tasks_service.update_column(
+                db, actor, project_id, column_id, TaskColumnUpdate(**fields)
+            )
+            return col.model_dump(mode="json")
+        await tasks_service.delete_column(
+            db, actor, project_id, column_id, target_column_id=target_column_id
+        )
+        return {"status": "deleted", "project_id": project_id, "column_id": column_id}
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_task_board(
+    project_id: str,
+    issue_type: Literal["task", "story", "bug", "epic"] | None = None,
+    priority: Literal["low", "medium", "high", "urgent"] | None = None,
+    tag: str | None = None,
+    q: str | None = None,
+    today: str | None = None,
+) -> dict[str, Any]:
+    """获取指定项目的完整看板视图（按状态泳道 lanes 分组返回任务及子任务；project_id 支持 UUID 或项目 Key 如 MEOW）。"""
+    actor = _require_actor("tasks:read")
+    parsed_today = _parse_optional_date(today)
+    async with _mcp_session() as db:
+        board = await tasks_service.get_project_board(
+            db,
+            tenant_id=actor.tenant_id,
+            project_id=project_id,
+            issue_type=issue_type,
+            priority=priority,
+            tag=tag,
+            q=q,
+            today=parsed_today,
+        )
+        return board.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def list_tasks(
+    project_id: str | None = None,
+    column_id: str | None = None,
+    category: Literal["todo", "in_progress", "done"] | None = None,
+    issue_type: Literal["task", "story", "bug", "epic"] | None = None,
+    priority: Literal["low", "medium", "high", "urgent"] | None = None,
+    tag: str | None = None,
+    q: str | None = None,
+    overdue_only: bool = False,
+    due_from: str | None = None,
+    due_to: str | None = None,
+    today: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """分页跨项目或按项目/泳道/状态分类/类型/优先级/日期范围列出任务（含 issue_key、project_name、column_name 与子任务）。"""
+    actor = _require_actor("tasks:read")
+    async with _mcp_session() as db:
+        page = await tasks_service.list_tasks_page(
+            db,
+            tenant_id=actor.tenant_id,
+            project_id=project_id.strip() or None if project_id is not None else None,
+            column_id=column_id.strip() or None if column_id is not None else None,
+            category=category,
+            issue_type=issue_type,
+            priority=priority,
+            tag=tag,
+            q=q,
+            overdue_only=overdue_only,
+            due_from=_parse_optional_date(due_from),
+            due_to=_parse_optional_date(due_to),
+            today=_parse_optional_date(today),
+            limit=max(1, min(limit, 200)),
+            offset=max(0, offset),
+        )
+        return page.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_task(task_id: str, today: str | None = None) -> dict[str, Any]:
+    """按 ID 或任务编号（如 MEOW-3）获取单条任务的完整详情（含 issue_key、所属项目/泳道及全部子任务）；可传 today（YYYY-MM-DD）按本地日期计算 is_overdue。"""
+    actor = _require_actor("tasks:read")
+    async with _mcp_session() as db:
+        item = await tasks_service.get_task(
+            db, actor.tenant_id, task_id, today=_parse_optional_date(today)
+        )
+        return item.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=CREATE_ANNOTATIONS)
+async def create_task(
+    project_id: str,
+    title: str,
+    column_id: str | None = None,
+    issue_type: Literal["task", "story", "bug", "epic"] = "task",
+    description: str = "",
+    priority: Literal["low", "medium", "high", "urgent"] = "medium",
+    due_date: str | None = None,
+    tags: list[str] | None = None,
+    subtasks: list[str] | None = None,
+    linked_note_id: str | None = None,
+) -> dict[str, Any]:
+    """在指定项目创建一条任务卡片（project_id 支持 UUID 或项目 Key 如 MEOW；column_id 支持 UUID 或泳道名如 进行中，不传默认放入第一条泳道；支持一次传入 subtasks 列表与 linked_note_id）。"""
+    actor = _require_actor("tasks:write")
+    parsed_due = _parse_optional_date(due_date)
+    async with _mcp_session() as db:
+        item = await tasks_service.create_task(
+            db,
+            actor,
+            TaskCreate(
+                project_id=project_id,
+                column_id=column_id.strip() or None if column_id is not None else None,
+                issue_type=issue_type,
+                title=title,
+                description=description,
+                priority=priority,
+                due_date=parsed_due,
+                tags=tags or [],
+                subtasks=subtasks or [],
+                linked_note_id=linked_note_id.strip() or None if linked_note_id is not None else None,
+            ),
+        )
+        return item.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=UPDATE_ANNOTATIONS)
+async def update_task(
+    task_id: str,
+    column_id: str | None = None,
+    issue_type: Literal["task", "story", "bug", "epic"] | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    priority: Literal["low", "medium", "high", "urgent"] | None = None,
+    due_date: str | None = None,
+    tags: list[str] | None = None,
+    linked_note_id: str | None = None,
+) -> dict[str, Any]:
+    """更新任务标题、描述、类型、状态泳道、优先级、截止日期（YYYY-MM-DD）、标签或关联笔记（task_id 支持 UUID 或编号如 MEOW-3；column_id 支持 UUID 或泳道名；传入 \"\" 可清空 due_date / linked_note_id）。"""
+    actor = _require_actor("tasks:write")
+    fields: dict[str, Any] = {}
+    if column_id is not None and column_id.strip():
+        fields["column_id"] = column_id.strip()
+    if issue_type is not None:
+        fields["issue_type"] = issue_type
+    if title is not None:
+        fields["title"] = title
+    if description is not None:
+        fields["description"] = description
+    if priority is not None:
+        fields["priority"] = priority
+    if due_date is not None:
+        fields["due_date"] = _parse_optional_date(due_date)
+    if tags is not None:
+        fields["tags"] = tags
+    if linked_note_id is not None:
+        fields["linked_note_id"] = linked_note_id.strip() or None
+
+    async with _mcp_session() as db:
+        item = await tasks_service.update_task(db, actor, task_id, TaskUpdate(**fields))
+        return item.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=UPDATE_ANNOTATIONS)
+async def move_task(
+    task_id: str,
+    target_column_id: str,
+    target_index: int | None = None,
+) -> dict[str, Any]:
+    """将任务卡片拖拽/移动到目标状态泳道并可选指定排序位置（task_id 支持 UUID 或编号如 MEOW-3；target_column_id 支持 UUID 或泳道名如 评审中/已完成；移入 done 分类泳道自动标记完成时间）。"""
+    actor = _require_actor("tasks:write")
+    async with _mcp_session() as db:
+        item = await tasks_service.move_task(
+            db,
+            actor,
+            task_id,
+            TaskMoveRequest(target_column_id=target_column_id, target_index=target_index),
+        )
+        return item.model_dump(mode="json")
+
+
+@mcp_server.tool(annotations=DELETE_ANNOTATIONS)
+async def delete_task(task_id: str) -> dict[str, str]:
+    """软删除指定任务（移入回收站，可由用户恢复；task_id 支持 UUID 或编号如 MEOW-3）。"""
+    actor = _require_actor("tasks:write")
+    async with _mcp_session() as db:
+        await tasks_service.soft_delete_task(db, actor, task_id)
+        return {"status": "soft_deleted", "task_id": task_id}
+
+
+@mcp_server.tool(annotations=SUBTASK_MANAGE_ANNOTATIONS)
+async def manage_task_subtask(
+    task_id: str,
+    action: Literal["add", "update", "delete"],
+    subtask_id: str | None = None,
+    title: str | None = None,
+    titles: list[str] | None = None,
+    status: Literal["todo", "in_progress", "done"] | None = None,
+    is_completed: bool | None = None,
+    priority: Literal["low", "medium", "high"] | None = None,
+) -> dict[str, Any]:
+    """管理指定任务的子任务（task_id 支持 UUID 或编号如 MEOW-3）：action='add' 支持单条（title）或批量（titles）新增；'update' 更新名称、状态（todo/in_progress/done）或优先级（需 subtask_id）；'delete' 永久删除子任务（需 subtask_id）。"""
+    actor = _require_actor("tasks:write")
+    async with _mcp_session() as db:
+        if action == "add":
+            if titles is not None:
+                batch_titles = list(titles)
+                if title and title.strip():
+                    batch_titles.insert(0, title.strip())
+                created = await tasks_service.create_subtasks_batch(db, actor, task_id, batch_titles)
+                return {
+                    "task_id": task_id,
+                    "created": [s.model_dump(mode="json") for s in created],
+                    "count": len(created),
+                }
+            if not title or not title.strip():
+                raise ToolError("新增子任务必须提供 title 或 titles")
+            sub = await tasks_service.create_subtask(
+                db,
+                actor,
+                task_id,
+                TaskSubtaskCreate(
+                    title=title.strip(),
+                    status=status or ("done" if is_completed else "todo"),
+                    priority=priority or "medium",
+                ),
+            )
+            return sub.model_dump(mode="json")
+        if not subtask_id:
+            raise ToolError(f"action='{action}' 必须提供 subtask_id")
+        if action == "update":
+            fields: dict[str, Any] = {}
+            if title is not None:
+                fields["title"] = title
+            if status is not None:
+                fields["status"] = status
+            if is_completed is not None:
+                fields["is_completed"] = is_completed
+            if priority is not None:
+                fields["priority"] = priority
+            sub = await tasks_service.update_subtask(
+                db, actor, task_id, subtask_id, TaskSubtaskUpdate(**fields)
+            )
+            return sub.model_dump(mode="json")
+        await tasks_service.delete_subtask(db, actor, task_id, subtask_id)
+        return {"status": "deleted", "task_id": task_id, "subtask_id": subtask_id}
+
+
+# ---------------------------------------------------------------------------
 # Memories Tools
 # ---------------------------------------------------------------------------
 
@@ -797,16 +1172,18 @@ async def get_memory_context(
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def unified_search(
     query: str,
-    scope: Literal["all", "notes", "todos", "memories"] = "all",
+    scope: Literal["all", "notes", "todos", "tasks", "memories"] = "all",
     tag: str | None = None,
     limit: int = 20,
 ) -> dict[str, Any]:
-    """跨笔记、待办与记忆统一搜索（根据租户配置自动启用混合语义检索或降级关键词检索）。"""
+    """跨笔记、待办、任务与记忆统一搜索（根据租户配置自动启用混合语义检索或降级关键词检索）。"""
     allowed_scopes: set[str] | None = None
     if scope == "notes":
         actor = _require_actor("notes:read")
     elif scope == "todos":
         actor = _require_actor("todos:read")
+    elif scope == "tasks":
+        actor = _require_actor("tasks:read")
     elif scope == "memories":
         actor = _require_actor("memories:read")
     else:
@@ -816,12 +1193,15 @@ async def unified_search(
             for name, req_scope in (
                 ("notes", "notes:read"),
                 ("todos", "todos:read"),
+                ("tasks", "tasks:read"),
                 ("memories", "memories:read"),
             )
             if actor.has_scope(req_scope)
         }
         if not allowed_scopes:
-            raise ToolError("当前 API Key 缺少读取权限（至少需要 notes:read / todos:read / memories:read 之一）")
+            raise ToolError(
+                "当前 API Key 缺少读取权限（至少需要 notes:read / todos:read / tasks:read / memories:read 之一）"
+            )
 
     async with _mcp_session() as db:
         res = await search_service.unified_search(
@@ -856,6 +1236,27 @@ async def resource_today_todos() -> str:
             db, actor.tenant_id, view="today", limit=100, offset=0
         )
         return json.dumps(page.model_dump(mode="json"), ensure_ascii=False, indent=2)
+
+
+@mcp_server.resource("meow://tasks/board")
+async def resource_tasks_board() -> str:
+    """当前账户全部任务项目及首个活跃项目的完整看板泳道概览。"""
+    actor = _require_actor("tasks:read")
+    async with _mcp_session() as db:
+        projects = await tasks_service.list_projects(db, actor.tenant_id)
+        active_board = (
+            await tasks_service.get_project_board(db, actor.tenant_id, projects[0].id)
+            if projects
+            else None
+        )
+        return json.dumps(
+            {
+                "projects": [p.model_dump(mode="json") for p in projects],
+                "active_board": active_board.model_dump(mode="json") if active_board else None,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
 
 
 @mcp_server.resource("meow://memories/long")

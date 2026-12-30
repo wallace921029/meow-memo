@@ -34,6 +34,8 @@ export default function McpPage() {
     { value: "notes:write", label: "notes:write", desc: t("settings.scopeNotesWrite") },
     { value: "todos:read", label: "todos:read", desc: t("settings.scopeTodosRead") },
     { value: "todos:write", label: "todos:write", desc: t("settings.scopeTodosWrite") },
+    { value: "tasks:read", label: "tasks:read", desc: t("settings.scopeTasksRead") },
+    { value: "tasks:write", label: "tasks:write", desc: t("settings.scopeTasksWrite") },
     { value: "memories:read", label: "memories:read", desc: t("settings.scopeMemoriesRead") },
     { value: "memories:write", label: "memories:write", desc: t("settings.scopeMemoriesWrite") },
   ];
@@ -46,6 +48,8 @@ export default function McpPage() {
     "notes:write",
     "todos:read",
     "todos:write",
+    "tasks:read",
+    "tasks:write",
     "memories:read",
     "memories:write",
   ]);
