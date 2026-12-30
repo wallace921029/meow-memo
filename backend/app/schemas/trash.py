@@ -19,6 +19,7 @@ TrashResourceType = Literal[
     "task_subtask",
     "file",
     "invite_code",
+    "embedding_model",
 ]
 
 

@@ -44,7 +44,13 @@ from app.schemas.memories import MemoryCreate, MemoryOut, MemoryPromoteRequest, 
 from app.schemas.note_shares import NoteShareUpdate
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteGroupUpdate, NoteUpdate
 from app.schemas.search import SearchRequest
-from app.schemas.settings import EmbeddingConfigUpdate, McpApiKeyCreate, McpScope
+from app.schemas.settings import (
+    EmbeddingModelIn,
+    EmbeddingModelTest,
+    EmbeddingProvider,
+    McpApiKeyCreate,
+    McpScope,
+)
 from app.schemas.tasks import (
     TaskColumnInput,
     TaskColumnUpdate,
@@ -271,6 +277,7 @@ RESOURCE_SCOPE_FAMILY: dict[str, str] = {
     "task_subtask": "tasks",
     "memory": "memories",
     "invite_code": "account",
+    "embedding_model": "account",
 }
 
 Limit = Annotated[int, Field(description="每页条数，最大 200")]
@@ -1541,7 +1548,7 @@ async def list_trash(
     limit: Limit = 50,
     offset: Offset = 0,
 ) -> dict[str, Any]:
-    """查看回收站 trash 中已删除的内容（笔记、待办、任务、记忆、附件、子任务、泳道、邀请码及各类容器），最近删除的在前。恢复时将 id 传给对应 manage_* 工具的 restore 操作。"""
+    """查看回收站 trash 中已删除的内容（笔记、待办、任务、记忆、附件、子任务、泳道、邀请码、Embedding 模型及各类容器），最近删除的在前。恢复时将 id 传给对应 manage_* 工具的 restore 操作。"""
     actor = _require_actor()
 
     def scopes_of(kind: TrashResourceType, module: str | None = None) -> tuple[str, ...]:
@@ -1736,7 +1743,7 @@ async def query_account(
     section: Annotated[
         Literal["profile", "audit_logs", "embedding", "mcp_keys", "users", "invite_codes"],
         Field(
-            description="profile 用户信息与存储用量；audit_logs 操作日志；embedding 语义检索配置；mcp_keys 已签发的 API Key；users 平台用户、invite_codes 注册邀请码及是否开放注册（仅超级管理员）"
+            description="profile 用户信息与存储用量；audit_logs 操作日志；embedding 语义检索的模型与索引进度；mcp_keys 已签发的 API Key；users 平台用户、invite_codes 注册邀请码及是否开放注册（仅超级管理员）"
         ),
     ] = "profile",
     actor_type: Annotated[
@@ -1772,7 +1779,7 @@ async def query_account(
                 )
             )
         if section == "embedding":
-            return _dump(await embedding_service.get_embedding_config_out(db, actor.tenant_id))
+            return _dump(await embedding_service.get_embedding_overview(db, actor.tenant_id))
         if section == "mcp_keys":
             keys = await mcp_keys_service.list_mcp_keys(db, actor.tenant_id)
             # Raw keys stay out: reading one would hand over scopes this key does not have.
@@ -1792,8 +1799,12 @@ async def manage_account(
         Literal[
             "update_profile",
             "change_password",
-            "update_embedding",
-            "test_embedding",
+            "add_embedding_model",
+            "update_embedding_model",
+            "delete_embedding_model",
+            "restore_embedding_model",
+            "use_embedding_model",
+            "test_embedding_model",
             "reindex_embedding",
             "create_mcp_key",
             "delete_mcp_key",
@@ -1804,7 +1815,9 @@ async def manage_account(
             "set_open_registration",
             "set_user_level",
         ],
-        Field(description="*_invite_code(s)、set_open_registration 与 set_user_level 仅超级管理员"),
+        Field(
+            description="use_embedding_model 切换或更新模型后需 reindex_embedding，旧向量不通用；*_invite_code(s)、set_open_registration 与 set_user_level 仅超级管理员"
+        ),
     ],
     nickname: Annotated[str | None, Field(description="update_profile：昵称；\"\" 清除")] = None,
     avatar: Annotated[
@@ -1814,19 +1827,32 @@ async def manage_account(
     new_password: Annotated[
         str | None, Field(description="change_password：新密码，至少 6 位")
     ] = None,
+    embedding_model_id: Annotated[
+        str | None,
+        Field(
+            description="update / delete / restore / use_embedding_model 必填，见 query_account；use 时 \"\" 为关闭语义检索；test 时可省略以测试未保存的模型"
+        ),
+    ] = None,
+    provider: Annotated[
+        EmbeddingProvider | None,
+        Field(description="*_embedding_model：openrouter；bailian 阿里云百炼；custom 其他 OpenAI 兼容接口"),
+    ] = None,
     base_url: Annotated[
         str | None,
-        Field(description="*_embedding：OpenAI 兼容接口地址；更换时须同时提供 embedding_api_key"),
+        Field(
+            description="*_embedding_model：custom 必填，如 https://example.com/v1；bailian 新加坡填 https://dashscope-intl.aliyuncs.com/compatible-mode/v1，默认北京"
+        ),
     ] = None,
     embedding_api_key: Annotated[
-        str | None, Field(description="*_embedding：接口密钥；省略则沿用已保存的，\"\" 清除")
+        str | None,
+        Field(description="*_embedding_model：服务商密钥；更新时省略则沿用，更换服务商或地址时必填"),
     ] = None,
-    model: Annotated[str | None, Field(description="*_embedding：模型名")] = None,
+    model: Annotated[
+        str | None,
+        Field(description="*_embedding_model：模型 id，如 openai/text-embedding-3-small、qwen3.7-text-embedding"),
+    ] = None,
     dimensions: Annotated[
-        int | None, Field(description="*_embedding：向量维度；0 使用模型默认")
-    ] = None,
-    is_enabled: Annotated[
-        bool | None, Field(description="update_embedding：是否启用语义检索")
+        int | None, Field(description="*_embedding_model：向量维度；0 使用模型默认")
     ] = None,
     key_name: Annotated[str | None, Field(description="create_mcp_key：名称")] = None,
     scopes: Annotated[
@@ -1862,7 +1888,7 @@ async def manage_account(
     user_id: Annotated[str | None, Field(description="set_user_level：目标用户 id")] = None,
     level: Annotated[int | None, Field(description="set_user_level：等级 1~6")] = None,
 ) -> dict[str, Any]:
-    """修改账户 account 设置：昵称头像、登录密码 password、语义检索 embedding（配置 / 测试 / 重建索引）、签发或删除 API Key（删除后立即失效且不可恢复）；超级管理员还可批量创建、修改、删除邀请码 invite code，开放或关闭注册，调整用户等级。"""
+    """修改账户 account 设置：昵称头像、登录密码 password、语义检索 embedding 模型（添加 / 切换 / 测试 / 重建索引）、签发或删除 API Key（删除后立即失效且不可恢复）；超级管理员还可批量创建、修改、删除邀请码 invite code，开放或关闭注册，调整用户等级。"""
     actor = _require_actor("account:write")
     async with _mcp_session() as db:
         if action == "update_profile":
@@ -1882,25 +1908,48 @@ async def manage_account(
             )
             return {"status": "password_changed"}
 
-        if action in ("update_embedding", "test_embedding"):
-            current = await embedding_service.get_embedding_config_out(db, actor.tenant_id)
-            new_url = _clean(base_url) or current.base_url
-            if current.has_api_key and new_url != current.base_url and embedding_api_key is None:
-                raise ToolError("更换 base_url 时必须同时提供 embedding_api_key，避免把已保存的密钥发往新地址")
-            config = EmbeddingConfigUpdate(
-                base_url=new_url,
-                api_key=embedding_api_key,
-                model=_clean(model) or current.model,
-                dimensions=(dimensions or None) if dimensions is not None else current.dimensions,
-                is_enabled=is_enabled if is_enabled is not None else current.is_enabled,
-            )
-            if action == "test_embedding":
+        if action.endswith("_embedding_model"):
+            ref = _clean(embedding_model_id)
+            if action == "use_embedding_model":
+                if embedding_model_id is None:
+                    raise ToolError("action='use_embedding_model' 必须提供 embedding_model_id")
+                await embedding_service.use_embedding_model(db, actor, ref)
+                return _dump(await embedding_service.get_embedding_overview(db, actor.tenant_id))
+            if action not in ("add_embedding_model", "test_embedding_model"):
+                ref = _need(embedding_model_id, f"action='{action}' 必须提供 embedding_model_id")
+            if action == "delete_embedding_model":
+                await embedding_service.delete_embedding_model(db, actor, ref)
+                return {"status": "deleted", "embedding_model_id": ref}
+            if action == "restore_embedding_model":
+                return await _restore(db, actor, "embedding_model", ref)
+
+            # Updates and tests start from the saved model, so only changes have to be passed.
+            overview = await embedding_service.get_embedding_overview(db, actor.tenant_id)
+            saved = next((m for m in overview.models if m.id == ref), None)
+            if action != "add_embedding_model" and ref and saved is None:
+                raise ToolError("Embedding 模型不存在")
+            same_provider = saved is not None and provider in (None, saved.provider)
+            if dimensions is None and saved is not None and _clean(model) in (None, saved.model):
+                dimensions = saved.dimensions
+            fields = {
+                "provider": provider or (saved.provider if saved else None),
+                "base_url": _clean(base_url) or (saved.base_url if same_provider else None),
+                "api_key": embedding_api_key,
+                "model": _clean(model) or (saved.model if saved else None),
+                "dimensions": dimensions or None,
+            }
+            if not fields["provider"] or not fields["model"]:
+                raise ToolError(f"action='{action}' 必须提供 provider 和 model")
+            if action == "test_embedding_model":
                 return _dump(
-                    await embedding_service.test_embedding_config(
-                        db, actor.tenant_id, override=config
+                    await embedding_service.test_embedding_model(
+                        db, actor.tenant_id, EmbeddingModelTest(**fields, model_id=ref)
                     )
                 )
-            return _dump(await embedding_service.save_embedding_config(db, actor, config))
+            data = EmbeddingModelIn(**fields)
+            if action == "add_embedding_model":
+                return _dump(await embedding_service.create_embedding_model(db, actor, data))
+            return _dump(await embedding_service.update_embedding_model(db, actor, ref, data))
 
         if action == "reindex_embedding":
             return _dump(await embedding_service.reindex_tenant_embeddings(db, actor.tenant_id))

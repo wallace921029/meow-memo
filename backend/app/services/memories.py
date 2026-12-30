@@ -18,7 +18,7 @@ from app.schemas.memories import (
     MemoryUpdate,
 )
 from app.services.audit import ActorContext, record_audit
-from app.services.embedding import build_memory_embed_text, sync_item_embedding
+from app.services.embedding import build_memory_texts, sync_item_embedding
 from app.services.notes import normalize_tags
 from app.services.storage import check_storage_quota, text_bytes
 
@@ -242,7 +242,7 @@ async def create_memory(db: AsyncSession, actor: ActorContext, data: MemoryCreat
     await db.commit()
     await db.refresh(mem)
 
-    await sync_item_embedding(db, actor.tenant_id, "memory", mem.id, build_memory_embed_text(mem))
+    await sync_item_embedding(db, actor.tenant_id, "memory", mem.id, build_memory_texts(mem))
     return to_memory_out(mem)
 
 
@@ -304,7 +304,7 @@ async def update_memory(
     await db.refresh(mem)
 
     if mem.status == "active":
-        await sync_item_embedding(db, actor.tenant_id, "memory", mem.id, build_memory_embed_text(mem))
+        await sync_item_embedding(db, actor.tenant_id, "memory", mem.id, build_memory_texts(mem))
     return to_memory_out(mem)
 
 
@@ -386,7 +386,7 @@ async def promote_memories(
         await db.refresh(src)
 
     await sync_item_embedding(
-        db, actor.tenant_id, "memory", promoted.id, build_memory_embed_text(promoted)
+        db, actor.tenant_id, "memory", promoted.id, build_memory_texts(promoted)
     )
     return MemoryPromoteResponse(
         promoted_memory=to_memory_out(promoted),

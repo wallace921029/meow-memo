@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import httpx
 import pytest
 
 from app.services import embedding as embedding_service
@@ -46,23 +47,22 @@ async def test_search_fallback_and_optional_embedding_hybrid(client, monkeypatch
     assert kw_resp["hits"][0]["id"] == n["id"]
 
     # 2. Configure OpenRouter-style embedding model
-    cfg_resp = await client.put(
-        "/api/v1/settings/embedding",
+    added = await client.post(
+        "/api/v1/settings/embedding/models",
         json={
-            "base_url": "https://openrouter.ai/api/v1",
+            "provider": "openrouter",
             "api_key": "sk-or-v1-super-secret-key-1234",
             "model": "openai/text-embedding-3-small",
-            "is_enabled": True,
         },
         headers=headers,
     )
-    assert cfg_resp.status_code == 200
-    cfg_body = cfg_resp.json()
-    assert cfg_body["has_api_key"] is True
-    assert "super-secret" not in (cfg_body["api_key_masked"] or "")
+    assert added.status_code == 201
+    assert added.json()["has_api_key"] is True
+    assert added.json()["is_active"] is True
+    assert "super-secret" not in added.text
 
     # Mock deterministic embeddings: feline/kitty share vector [1, 0], markdown/editor share [0, 1]
-    async def fake_fetch_embedding(base_url, api_key, model, text, dimensions=None, timeout=12.0):
+    def vector_of(text: str) -> list[float]:
         t = text.lower()
         if any(w in t for w in ("feline", "cats", "taurine", "kitty", "pet food")):
             return [0.99, 0.01, 0.0]
@@ -70,8 +70,11 @@ async def test_search_fallback_and_optional_embedding_hybrid(client, monkeypatch
             return [0.01, 0.99, 0.0]
         return [0.0, 0.0, 1.0]
 
-    monkeypatch.setattr(embedding_service, "fetch_embedding", fake_fetch_embedding)
-    monkeypatch.setattr(search_service, "fetch_embedding", fake_fetch_embedding)
+    async def fake_fetch(target, texts, timeout=12.0):
+        return [vector_of(text) for text in texts]
+
+    monkeypatch.setattr(embedding_service, "fetch_embeddings", fake_fetch)
+    monkeypatch.setattr(search_service, "fetch_embeddings", fake_fetch)
 
     # Reindex existing records
     reindex = (await client.post("/api/v1/settings/embedding/reindex", headers=headers)).json()
@@ -88,10 +91,10 @@ async def test_search_fallback_and_optional_embedding_hybrid(client, monkeypatch
     assert sem_resp["hits"][0]["id"] == n["id"]
 
     # 3. If embedding provider fails -> gracefully degrades back to keyword search
-    async def failing_fetch_embedding(*args, **kwargs):
+    async def failing_fetch(*args, **kwargs):
         raise RuntimeError("OpenRouter 503 unavailable")
 
-    monkeypatch.setattr(search_service, "fetch_embedding", failing_fetch_embedding)
+    monkeypatch.setattr(search_service, "fetch_embeddings", failing_fetch)
     degraded = (
         await client.post("/api/v1/search", json={"query": "split-pane"}, headers=headers)
     ).json()

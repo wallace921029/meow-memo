@@ -1,63 +1,91 @@
+"""Embedding models of an account and the vectors of its notes and memories.
+
+A memory has one vector for its whole text. A note has one per chunk, see `chunking`, and is found
+through its best chunk. Vectors of different models cannot be compared, so `model_signature`
+tells which ones are usable.
+"""
+
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import math
 import struct
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 import httpx
-from sqlalchemy import delete, func, select
+from fastapi import HTTPException, status
+from sqlalchemy import Row, and_, delete, desc, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import utcnow
+from app.core.embedding_models import BAILIAN_BASE_URLS, OPENROUTER_BASE_URL
+from app.core.outbound import PrivateAddressError, pin_public_address
 from app.core.security import decrypt_secret, encrypt_secret
-from app.models.models import EmbeddingRecord, Memory, Note, TenantEmbeddingConfig
+from app.models.models import EmbeddingModel, EmbeddingChunk, Memory, Note, User
 from app.schemas.settings import (
-    EmbeddingConfigOut,
-    EmbeddingConfigUpdate,
+    EmbeddingModelIn,
+    EmbeddingModelOut,
+    EmbeddingModelTest,
+    EmbeddingOverviewOut,
     EmbeddingTestResponse,
     ReindexResponse,
 )
 from app.services.audit import ActorContext, record_audit
+from app.services.chunking import split_markdown
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_EMBEDDING_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_EMBEDDING_MODEL = "openai/text-embedding-3-small"
+MAX_MODELS = 20
+# Bailian accepts 10 texts per request for most of its models.
+BATCH_SIZE = 10
+# Requests sent at the same time for one group of items.
+CONCURRENCY = 4
+# Texts computed before an index run saves its progress.
+GROUP_TEXTS = BATCH_SIZE * CONCURRENCY
+
+
+@dataclass(frozen=True)
+class EmbeddingTarget:
+    """Everything needed to call a model."""
+
+    base_url: str
+    api_key: str | None
+    model: str
+    dimensions: int | None
+    # Custom addresses of ordinary users must not reach the server's own network.
+    public_only: bool
+
+    @property
+    def signature(self) -> str:
+        return build_model_signature(self.base_url, self.model, self.dimensions)
 
 
 def pack_vector(vec: list[float]) -> bytes:
     return struct.pack(f"<{len(vec)}f", *vec)
 
 
-def unpack_vector(blob: bytes, dimensions: int) -> list[float]:
-    return list(struct.unpack(f"<{dimensions}f", blob))
+def unpack_vector(blob: bytes, dimensions: int) -> tuple[float, ...]:
+    return struct.unpack(f"<{dimensions}f", blob)
 
 
-def cosine_similarity(a: list[float], b: list[float]) -> float:
-    if not a or not b or len(a) != len(b):
+def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    if not a or len(a) != len(b):
         return 0.0
-    dot = 0.0
-    norm_a = 0.0
-    norm_b = 0.0
-    for x, y in zip(a, b):
-        dot += x * y
-        norm_a += x * x
-        norm_b += y * y
-    denom = math.sqrt(norm_a) * math.sqrt(norm_b)
-    if denom == 0.0:
-        return 0.0
-    return dot / denom
+    norm = math.sqrt(math.sumprod(a, a) * math.sumprod(b, b))
+    return math.sumprod(a, b) / norm if norm else 0.0
 
 
 def compute_content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def build_model_signature(config: TenantEmbeddingConfig) -> str:
-    dim = config.dimensions or "auto"
-    return f"{config.base_url.rstrip('/')}|{config.model}|{dim}"
+def build_model_signature(base_url: str, model: str, dimensions: int | None) -> str:
+    return f"{base_url}|{model}|{dimensions or 'auto'}"
 
 
 def mask_api_key(raw_key: str | None) -> str | None:
@@ -68,17 +96,34 @@ def mask_api_key(raw_key: str | None) -> str | None:
     return f"{raw_key[:4]}...{raw_key[-4:]}"
 
 
-def build_note_embed_text(note: Note) -> str:
-    tags_str = ", ".join(note.tags or [])
-    parts = [note.title]
-    if tags_str:
-        parts.append(f"Tags: {tags_str}")
-    if note.content:
-        parts.append(note.content[:6000])
-    return "\n".join(parts)
+@dataclass(frozen=True)
+class EmbeddingText:
+    """A text to compute a vector for, and the part of the note's content it stands for."""
+
+    text: str
+    start: int = 0
+    end: int = 0
 
 
-def build_memory_embed_text(memory: Memory) -> str:
+def build_note_texts(note: Note | Row) -> list[EmbeddingText]:
+    head = [note.title]
+    if note.tags:
+        head.append(f"Tags: {', '.join(note.tags)}")
+    chunks = split_markdown(note.content or "")
+    if len(chunks) < 2:
+        whole = [*head, note.content] if note.content else head
+        return [EmbeddingText("\n".join(whole), 0, len(note.content or ""))]
+    texts = []
+    for chunk in chunks:
+        # A chunk has to be understandable on its own: say which note and section it is from.
+        headings = [title for title in chunk.headings if title != note.title]
+        parts = [*head, " > ".join(headings), chunk.lead, note.content[chunk.start : chunk.end].strip()]
+        texts.append(EmbeddingText("\n".join(p for p in parts if p), chunk.start, chunk.end))
+    return texts
+
+
+def build_memory_texts(memory: Memory | Row) -> list[EmbeddingText]:
+    """Memories are short and hold one fact, which would lose its context when cut."""
     tags_str = ", ".join(memory.tags or [])
     parts = [f"[{memory.tier}]"]
     if memory.summary:
@@ -86,183 +131,460 @@ def build_memory_embed_text(memory: Memory) -> str:
     parts.append(memory.content[:4000])
     if tags_str:
         parts.append(f"Tags: {tags_str}")
-    return "\n".join(parts)
+    return [EmbeddingText("\n".join(parts))]
 
 
-async def fetch_embedding(
-    base_url: str,
-    api_key: str,
-    model: str,
-    text: str,
-    dimensions: int | None = None,
-    timeout: float = 12.0,
-) -> list[float]:
-    endpoint = f"{base_url.rstrip('/')}/embeddings"
-    payload: dict = {
-        "model": model,
-        "input": text[:8000],
-    }
-    if dimensions is not None:
-        payload["dimensions"] = dimensions
+def _provider_message(body: object) -> str:
+    error = body.get("error") if isinstance(body, dict) else None
+    message = error.get("message") if isinstance(error, dict) else error
+    return str(message)[:200] if message else ""
 
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
+
+def describe_provider_error(exc: Exception) -> str:
+    """Say what to do about a failed call instead of showing the raw exception."""
+    if isinstance(exc, PrivateAddressError):
+        return "该地址指向服务器内网，仅超级管理员可以使用"
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        hint = {
+            401: "API Key 无效或已停用，请检查后重新填写",
+            402: "账户余额或该 Key 的额度不足",
+            403: "该 API Key 没有权限使用此模型",
+            404: "模型不存在、不是 Embedding 模型，或接口地址有误",
+            429: "请求过于频繁或额度已用完，请稍后再试",
+        }.get(code)
+        if hint:
+            return hint
+        try:
+            message = _provider_message(exc.response.json())
+        except ValueError:
+            message = ""
+        detail = f"（{message}）" if message else ""
+        if code == 400:
+            return f"请求被拒绝，请检查模型与向量维度{detail}"
+        return f"服务商返回错误 {code}{detail}"
+    if isinstance(exc, httpx.TimeoutException):
+        return "连接服务商超时，请检查服务器网络"
+    if isinstance(exc, httpx.TransportError):
+        return "服务器无法连接该接口，请检查地址、网络或代理"
+    return str(exc)
+
+
+async def fetch_embeddings(
+    target: EmbeddingTarget, texts: list[str], timeout: float = 12.0
+) -> list[list[float]]:
+    url = f"{target.base_url}/embeddings"
+    request: dict = {"headers": {}}
+    if target.public_only:
+        url, request = await pin_public_address(url)
+    if target.api_key:
+        request["headers"]["Authorization"] = f"Bearer {target.api_key}"
+    payload: dict = {"model": target.model, "input": [text[:8000] for text in texts]}
+    if target.dimensions is not None:
+        payload["dimensions"] = target.dimensions
+
     async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.post(endpoint, json=payload, headers=headers)
+        resp = await client.post(url, json=payload, **request)
         resp.raise_for_status()
         data = resp.json()
 
+    if not isinstance(data, dict):
+        raise ValueError("服务商返回的格式无法识别")
+    # OpenRouter can report an upstream failure inside a 200 response.
+    if data.get("error"):
+        raise ValueError(_provider_message(data) or "服务商返回错误")
     items = data.get("data")
-    if not items or not isinstance(items, list) or "embedding" not in items[0]:
-        raise ValueError("Invalid embedding response format from provider")
-    vec = items[0]["embedding"]
-    if not isinstance(vec, list) or not vec:
-        raise ValueError("Empty embedding vector returned")
-    return [float(v) for v in vec]
+    if not isinstance(items, list) or len(items) != len(texts):
+        raise ValueError("服务商返回的向量数量不对")
+    try:
+        items = sorted(items, key=lambda item: item.get("index", 0))
+        vectors = [[float(v) for v in item["embedding"]] for item in items]
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("服务商返回的格式无法识别") from exc
+    if not all(vectors):
+        raise ValueError("服务商返回了空向量")
+    return vectors
 
 
-async def get_embedding_config_record(
-    db: AsyncSession, tenant_id: str
-) -> TenantEmbeddingConfig | None:
-    result = await db.execute(
-        select(TenantEmbeddingConfig).where(TenantEmbeddingConfig.tenant_id == tenant_id)
-    )
-    return result.scalar_one_or_none()
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
 
 
-async def get_embedding_config_out(db: AsyncSession, tenant_id: str) -> EmbeddingConfigOut:
-    cfg = await get_embedding_config_record(db, tenant_id)
-    count_res = await db.execute(
-        select(func.count()).select_from(EmbeddingRecord).where(EmbeddingRecord.tenant_id == tenant_id)
-    )
-    indexed_count = int(count_res.scalar_one() or 0)
+def _resolve_base_url(data: EmbeddingModelIn) -> str:
+    base_url = (data.base_url or "").strip().rstrip("/")
+    if data.provider == "openrouter":
+        return OPENROUTER_BASE_URL
+    if data.provider == "bailian":
+        if base_url and base_url not in BAILIAN_BASE_URLS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="百炼仅支持北京与新加坡的公共地址；其他地址请使用自定义服务商",
+            )
+        return base_url or BAILIAN_BASE_URLS[0]
 
-    if cfg is None:
-        return EmbeddingConfigOut(
-            base_url=DEFAULT_EMBEDDING_BASE_URL,
-            has_api_key=False,
-            api_key_masked=None,
-            model=DEFAULT_EMBEDDING_MODEL,
-            dimensions=None,
-            is_enabled=False,
-            last_indexed_at=None,
-            indexed_count=indexed_count,
+    base_url = base_url.removesuffix("/embeddings")
+    try:
+        url = httpx.URL(base_url)
+    except httpx.InvalidURL:
+        url = httpx.URL("")
+    if url.scheme not in ("http", "https") or not url.host or url.userinfo or url.query or url.fragment:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请填写完整的接口地址，例如 https://example.com/v1",
         )
-
-    decrypted = decrypt_secret(cfg.api_key_encrypted) if cfg.api_key_encrypted else None
-    return EmbeddingConfigOut(
-        base_url=cfg.base_url,
-        has_api_key=bool(decrypted),
-        api_key_masked=mask_api_key(decrypted),
-        model=cfg.model,
-        dimensions=cfg.dimensions,
-        is_enabled=cfg.is_enabled,
-        last_indexed_at=cfg.last_indexed_at,
-        indexed_count=indexed_count,
-    )
+    return base_url
 
 
-async def upsert_embedding_config(
-    db: AsyncSession, tenant_id: str, data: EmbeddingConfigUpdate
-) -> EmbeddingConfigOut:
-    cfg = await get_embedding_config_record(db, tenant_id)
-    if cfg is None:
-        cfg = TenantEmbeddingConfig(
-            tenant_id=tenant_id,
-            base_url=data.base_url.strip(),
-            model=data.model.strip(),
-            dimensions=data.dimensions,
-            is_enabled=data.is_enabled,
-        )
-        if data.api_key:
-            cfg.api_key_encrypted = encrypt_secret(data.api_key.strip())
-        db.add(cfg)
-    else:
-        cfg.base_url = data.base_url.strip()
-        cfg.model = data.model.strip()
-        cfg.dimensions = data.dimensions
-        cfg.is_enabled = data.is_enabled
-        if data.api_key is not None:
-            cleaned = data.api_key.strip()
-            cfg.api_key_encrypted = encrypt_secret(cleaned) if cleaned else None
-
-    await db.commit()
-    return await get_embedding_config_out(db, tenant_id)
-
-
-async def save_embedding_config(
-    db: AsyncSession, actor: ActorContext, data: EmbeddingConfigUpdate
-) -> EmbeddingConfigOut:
-    result = await upsert_embedding_config(db, actor.tenant_id, data)
-    await record_audit(
-        db,
-        actor,
-        "update_embedding_config",
-        "embedding_config",
-        actor.tenant_id,
-        f"更新 Embedding 配置 ({data.model}, enabled={data.is_enabled})",
-    )
-    await db.commit()
-    return result
-
-
-async def get_active_embedding_credentials(
-    db: AsyncSession, tenant_id: str
-) -> tuple[TenantEmbeddingConfig, str] | None:
-    cfg = await get_embedding_config_record(db, tenant_id)
-    if cfg is None or not cfg.is_enabled or not cfg.api_key_encrypted:
-        return None
-    raw_key = decrypt_secret(cfg.api_key_encrypted)
-    if not raw_key:
-        return None
-    return cfg, raw_key
-
-
-async def test_embedding_config(
-    db: AsyncSession, tenant_id: str, override: EmbeddingConfigUpdate | None = None
-) -> EmbeddingTestResponse:
-    if override is not None:
-        base_url = override.base_url.strip()
-        model = override.model.strip()
-        dimensions = override.dimensions
-        api_key = override.api_key.strip() if override.api_key else None
-        if not api_key:
-            existing = await get_embedding_config_record(db, tenant_id)
-            if existing and existing.api_key_encrypted:
-                api_key = decrypt_secret(existing.api_key_encrypted)
-    else:
-        cfg = await get_embedding_config_record(db, tenant_id)
-        if not cfg:
-            return EmbeddingTestResponse(ok=False, message="未找到 Embedding 配置")
-        base_url = cfg.base_url
-        model = cfg.model
-        dimensions = cfg.dimensions
-        api_key = decrypt_secret(cfg.api_key_encrypted) if cfg.api_key_encrypted else None
-
+def _check_key(data: EmbeddingModelIn, api_key: str | None) -> None:
+    if data.provider == "custom":
+        return
     if not api_key:
-        return EmbeddingTestResponse(ok=False, message="未配置 API Key，将自动降级为纯文本检索")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="请填写 API Key")
+    if data.provider == "openrouter" and not api_key.startswith("sk-or-"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="OpenRouter 的 API Key 以 sk-or- 开头，请检查是否填错",
+        )
 
+
+def _resolve_key(data: EmbeddingModelIn, base_url: str, saved: EmbeddingModel | None) -> str | None:
+    """The key to use. A stored key is only ever sent to the address it was entered for."""
+    if data.api_key is not None:
+        api_key = data.api_key.strip() or None
+    elif saved is not None and saved.api_key_encrypted:
+        if saved.base_url != base_url:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="更换服务商或接口地址时，请重新填写 API Key",
+            )
+        api_key = decrypt_secret(saved.api_key_encrypted)
+    else:
+        api_key = None
+    _check_key(data, api_key)
+    return api_key
+
+
+async def _public_only(db: AsyncSession, tenant_id: str, provider: str) -> bool:
+    if provider != "custom":
+        return False
+    return not await db.scalar(select(User.is_superadmin).where(User.id == tenant_id))
+
+
+async def _get_model(db: AsyncSession, tenant_id: str, model_id: str) -> EmbeddingModel:
+    record = await db.get(EmbeddingModel, model_id)
+    if record is None or record.tenant_id != tenant_id or record.deleted_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Embedding 模型不存在")
+    return record
+
+
+async def _get_active_model(db: AsyncSession, tenant_id: str) -> EmbeddingModel | None:
+    return await db.scalar(
+        select(EmbeddingModel).where(
+            EmbeddingModel.tenant_id == tenant_id,
+            EmbeddingModel.is_active.is_(True),
+            EmbeddingModel.deleted_at.is_(None),
+        )
+    )
+
+
+def _to_out(record: EmbeddingModel) -> EmbeddingModelOut:
+    api_key = decrypt_secret(record.api_key_encrypted) if record.api_key_encrypted else None
+    return EmbeddingModelOut(
+        id=record.id,
+        provider=record.provider,  # type: ignore[arg-type]
+        base_url=record.base_url,
+        has_api_key=bool(api_key),
+        api_key_masked=mask_api_key(api_key),
+        model=record.model,
+        dimensions=record.dimensions,
+        is_active=record.is_active,
+        last_indexed_at=record.last_indexed_at,
+    )
+
+
+async def get_embedding_overview(db: AsyncSession, tenant_id: str) -> EmbeddingOverviewOut:
+    records = await db.scalars(
+        select(EmbeddingModel)
+        .where(EmbeddingModel.tenant_id == tenant_id, EmbeddingModel.deleted_at.is_(None))
+        .order_by(desc(EmbeddingModel.is_active), EmbeddingModel.created_at, EmbeddingModel.id)
+    )
+    models = list(records)
+    active = next((m for m in models if m.is_active), None)
+    note_live = and_(Note.tenant_id == tenant_id, Note.deleted_at.is_(None))
+    memory_live = and_(
+        Memory.tenant_id == tenant_id, Memory.deleted_at.is_(None), Memory.status == "active"
+    )
+    notes = await db.scalar(select(func.count()).select_from(Note).where(note_live))
+    memories = await db.scalar(select(func.count()).select_from(Memory).where(memory_live))
+    indexed = 0
+    if active is not None:
+        # Vectors of trashed notes and inactive memories are kept, but do not count as progress.
+        # An empty source hash marks vectors that are out of date, see sync_item_embedding.
+        indexed = await db.scalar(
+            select(func.count(func.distinct(EmbeddingChunk.target_id)))
+            .select_from(EmbeddingChunk)
+            .outerjoin(
+                Note,
+                and_(EmbeddingChunk.target_type == "note", Note.id == EmbeddingChunk.target_id),
+            )
+            .outerjoin(
+                Memory,
+                and_(EmbeddingChunk.target_type == "memory", Memory.id == EmbeddingChunk.target_id),
+            )
+            .where(
+                EmbeddingChunk.tenant_id == tenant_id,
+                EmbeddingChunk.model_signature
+                == build_model_signature(active.base_url, active.model, active.dimensions),
+                EmbeddingChunk.source_hash != "",
+                or_(note_live, memory_live),
+            )
+        )
+    return EmbeddingOverviewOut(
+        models=[_to_out(m) for m in models],
+        indexed_count=indexed or 0,
+        indexable_count=(notes or 0) + (memories or 0),
+    )
+
+
+async def create_embedding_model(
+    db: AsyncSession, actor: ActorContext, data: EmbeddingModelIn
+) -> EmbeddingModelOut:
+    count = await db.scalar(
+        select(func.count())
+        .select_from(EmbeddingModel)
+        .where(EmbeddingModel.tenant_id == actor.tenant_id, EmbeddingModel.deleted_at.is_(None))
+    )
+    if (count or 0) >= MAX_MODELS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=f"最多添加 {MAX_MODELS} 个模型"
+        )
+    base_url = _resolve_base_url(data)
+    api_key = _resolve_key(data, base_url, None)
+    record = EmbeddingModel(
+        tenant_id=actor.tenant_id,
+        provider=data.provider,
+        base_url=base_url,
+        api_key_encrypted=encrypt_secret(api_key) if api_key else None,
+        model=data.model.strip(),
+        dimensions=data.dimensions,
+        # The first model is what the user wants to use; later ones wait for a decision,
+        # because switching means computing every vector again.
+        is_active=await _get_active_model(db, actor.tenant_id) is None and not count,
+    )
+    db.add(record)
+    await db.flush()
+    await record_audit(
+        db, actor, "create_embedding_model", "embedding_model", record.id,
+        f"添加 Embedding 模型「{record.model}」",
+    )
+    await db.commit()
+    return _to_out(record)
+
+
+async def update_embedding_model(
+    db: AsyncSession, actor: ActorContext, model_id: str, data: EmbeddingModelIn
+) -> EmbeddingModelOut:
+    record = await _get_model(db, actor.tenant_id, model_id)
+    base_url = _resolve_base_url(data)
+    api_key = _resolve_key(data, base_url, record)
+    model = data.model.strip()
+    if (record.base_url, record.model, record.dimensions) != (base_url, model, data.dimensions):
+        record.last_indexed_at = None
+    record.provider = data.provider
+    record.base_url = base_url
+    record.api_key_encrypted = encrypt_secret(api_key) if api_key else None
+    record.model = model
+    record.dimensions = data.dimensions
+    await record_audit(
+        db, actor, "update_embedding_model", "embedding_model", record.id,
+        f"修改 Embedding 模型「{record.model}」",
+    )
+    await db.commit()
+    return _to_out(record)
+
+
+async def delete_embedding_model(db: AsyncSession, actor: ActorContext, model_id: str) -> None:
+    """Move to the trash. Deleting the model in use turns semantic search off."""
+    record = await _get_model(db, actor.tenant_id, model_id)
+    record.is_active = False
+    record.deleted_at = utcnow()
+    await record_audit(
+        db, actor, "delete_embedding_model", "embedding_model", record.id,
+        f"将 Embedding 模型「{record.model}」移入回收站",
+    )
+    await db.commit()
+
+
+async def use_embedding_model(db: AsyncSession, actor: ActorContext, model_id: str | None) -> None:
+    record = await _get_model(db, actor.tenant_id, model_id) if model_id else None
+    # A unique index allows one model in use, so the previous one has to be released first.
+    await db.execute(
+        update(EmbeddingModel)
+        .where(EmbeddingModel.tenant_id == actor.tenant_id, EmbeddingModel.is_active.is_(True))
+        .values(is_active=False)
+        .execution_options(synchronize_session="fetch")
+    )
+    if record is not None:
+        record.is_active = True
+    await record_audit(
+        db, actor, "use_embedding_model", "embedding_model", record.id if record else None,
+        f"启用 Embedding 模型「{record.model}」" if record else "关闭语义检索",
+    )
+    await db.commit()
+
+
+async def test_embedding_model(
+    db: AsyncSession, tenant_id: str, data: EmbeddingModelTest
+) -> EmbeddingTestResponse:
+    saved = await _get_model(db, tenant_id, data.model_id) if data.model_id else None
+    base_url = _resolve_base_url(data)
+    target = EmbeddingTarget(
+        base_url=base_url,
+        api_key=_resolve_key(data, base_url, saved),
+        model=data.model.strip(),
+        dimensions=data.dimensions,
+        public_only=await _public_only(db, tenant_id, data.provider),
+    )
     start = time.monotonic()
     try:
-        vec = await fetch_embedding(
-            base_url=base_url,
-            api_key=api_key,
-            model=model,
-            text="Meow Memo embedding connectivity check.",
-            dimensions=dimensions,
-            timeout=15.0,
-        )
-        elapsed_ms = int((time.monotonic() - start) * 1000)
-        return EmbeddingTestResponse(
-            ok=True,
-            message=f"连接成功，返回 {len(vec)} 维向量",
-            dimensions=len(vec),
-            latency_ms=elapsed_ms,
+        [vector] = await fetch_embeddings(
+            target, ["Meow Memo embedding connectivity check."], timeout=15.0
         )
     except Exception as exc:
-        return EmbeddingTestResponse(ok=False, message=f"连接失败: {exc}")
+        return EmbeddingTestResponse(ok=False, message=f"连接失败：{describe_provider_error(exc)}")
+    return EmbeddingTestResponse(
+        ok=True,
+        message=f"连接成功，返回 {len(vector)} 维向量",
+        dimensions=len(vector),
+        latency_ms=int((time.monotonic() - start) * 1000),
+    )
+
+
+async def get_active_target(db: AsyncSession, tenant_id: str) -> EmbeddingTarget | None:
+    record = await _get_active_model(db, tenant_id)
+    if record is None:
+        return None
+    api_key = decrypt_secret(record.api_key_encrypted) if record.api_key_encrypted else None
+    if not api_key and record.provider != "custom":
+        return None
+    return EmbeddingTarget(
+        base_url=record.base_url,
+        api_key=api_key,
+        model=record.model,
+        dimensions=record.dimensions,
+        public_only=await _public_only(db, tenant_id, record.provider),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Vectors
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Item:
+    """A note or memory with its stored chunks."""
+
+    kind: str
+    id: str
+    texts: list[EmbeddingText]
+    stored: list[EmbeddingChunk]
+
+    def __post_init__(self) -> None:
+        self.hashes = [compute_content_hash(t.text) for t in self.texts]
+        # A single text keeps its own hash, as before notes were cut into chunks.
+        self.source_hash = (
+            self.hashes[0] if len(self.hashes) == 1 else compute_content_hash("".join(self.hashes))
+        )
+
+    def is_current(self, signature: str) -> bool:
+        return bool(self.stored) and all(
+            row.model_signature == signature and row.source_hash == self.source_hash
+            for row in self.stored
+        )
+
+    def known_vectors(self, signature: str) -> dict[str, bytes]:
+        """Vectors of unchanged chunks by hash, wherever they are in the text now."""
+        return {
+            row.content_hash: row.vector_bytes
+            for row in self.stored
+            if row.model_signature == signature
+        }
+
+
+async def _load_stored(
+    db: AsyncSession, tenant_id: str, keys: list[tuple[str, str]]
+) -> dict[tuple[str, str], list[EmbeddingChunk]]:
+    rows = await db.scalars(
+        select(EmbeddingChunk)
+        .where(
+            EmbeddingChunk.tenant_id == tenant_id,
+            EmbeddingChunk.target_id.in_([item_id for _, item_id in keys]),
+        )
+        .order_by(EmbeddingChunk.chunk_index)
+    )
+    stored: dict[tuple[str, str], list[EmbeddingChunk]] = {key: [] for key in keys}
+    for row in rows:
+        if (key := (row.target_type, row.target_id)) in stored:
+            stored[key].append(row)
+    return stored
+
+
+async def _is_latest(db: AsyncSession, tenant_id: str, item: _Item) -> bool:
+    """Whether the text was not edited while its vectors were computed."""
+    if item.kind == "note":
+        row = (
+            await db.execute(
+                select(Note.title, Note.tags, Note.content).where(
+                    Note.id == item.id, Note.tenant_id == tenant_id
+                )
+            )
+        ).first()
+        texts = build_note_texts(row) if row else None
+    else:
+        row = (
+            await db.execute(
+                select(Memory.tier, Memory.summary, Memory.content, Memory.tags).where(
+                    Memory.id == item.id, Memory.tenant_id == tenant_id
+                )
+            )
+        ).first()
+        texts = build_memory_texts(row) if row else None
+    return texts == item.texts
+
+
+async def _store_item(
+    db: AsyncSession, tenant_id: str, item: _Item, signature: str, vectors: dict[str, bytes]
+) -> None:
+    """Replace all chunks of an item, so they always belong to the same version of its text.
+
+    Saves of the same note may overlap. A newer text is left to the save that wrote it.
+    """
+    if not await _is_latest(db, tenant_id, item):
+        return
+    try:
+        async with db.begin_nested():
+            await delete_item_embedding(db, tenant_id, item.kind, item.id)
+            db.add_all(
+                EmbeddingChunk(
+                    tenant_id=tenant_id,
+                    target_type=item.kind,
+                    target_id=item.id,
+                    chunk_index=index,
+                    start_offset=text.start,
+                    end_offset=text.end,
+                    model_signature=signature,
+                    content_hash=content_hash,
+                    source_hash=item.source_hash,
+                    dimensions=len(vectors[content_hash]) // 4,
+                    vector_bytes=vectors[content_hash],
+                )
+                for index, (text, content_hash) in enumerate(zip(item.texts, item.hashes))
+            )
+    except IntegrityError:
+        # Another request stored the same text at the same moment.
+        logger.info("Vectors of %s:%s were stored concurrently.", item.kind, item.id)
 
 
 async def sync_item_embedding(
@@ -270,199 +592,238 @@ async def sync_item_embedding(
     tenant_id: str,
     target_type: str,
     target_id: str,
-    text: str,
+    texts: list[EmbeddingText],
 ) -> bool:
-    creds = await get_active_embedding_credentials(db, tenant_id)
-    if creds is None:
-        return False
-    cfg, api_key = creds
-    model_sig = build_model_signature(cfg)
-    content_hash = compute_content_hash(text)
-
-    existing_res = await db.execute(
-        select(EmbeddingRecord).where(
-            EmbeddingRecord.tenant_id == tenant_id,
-            EmbeddingRecord.target_type == target_type,
-            EmbeddingRecord.target_id == target_id,
+    key = (target_type, target_id)
+    item = _Item(*key, texts, (await _load_stored(db, tenant_id, [key]))[key])
+    target = await get_active_target(db, tenant_id)
+    if target is not None:
+        if item.is_current(target.signature):
+            return True
+        try:
+            vectors, refusal = await _embed_items(target, [item])
+            if refusal is None:
+                await _store_item(db, tenant_id, item, target.signature, vectors)
+                await db.commit()
+                return True
+        except Exception as exc:
+            refusal = exc
+        logger.warning(
+            "Embedding sync failed for %s:%s (%s), skipping.",
+            target_type,
+            target_id,
+            describe_provider_error(refusal),
         )
-    )
-    existing = existing_res.scalar_one_or_none()
-    if existing and existing.model_signature == model_sig and existing.content_hash == content_hash:
-        return True
-
-    try:
-        vec = await fetch_embedding(
-            base_url=cfg.base_url,
-            api_key=api_key,
-            model=cfg.model,
-            text=text,
-            dimensions=cfg.dimensions,
-        )
-    except Exception as exc:
-        logger.warning("Embedding sync failed for %s:%s (%s), skipping.", target_type, target_id, exc)
-        return False
-
-    blob = pack_vector(vec)
-    if existing:
-        existing.model_signature = model_sig
-        existing.content_hash = content_hash
-        existing.dimensions = len(vec)
-        existing.vector_bytes = blob
-        existing.updated_at = utcnow()
-    else:
-        db.add(
-            EmbeddingRecord(
-                tenant_id=tenant_id,
-                target_type=target_type,
-                target_id=target_id,
-                model_signature=model_sig,
-                content_hash=content_hash,
-                dimensions=len(vec),
-                vector_bytes=blob,
-            )
-        )
-    await db.commit()
-    return True
+    # The old vectors still help finding the item, but the next index run must replace them.
+    outdated = [row for row in item.stored if row.source_hash not in ("", item.source_hash)]
+    for row in outdated:
+        row.source_hash = ""
+    if outdated:
+        await db.commit()
+    return False
 
 
 async def delete_item_embedding(
     db: AsyncSession, tenant_id: str, target_type: str, target_id: str
 ) -> None:
     await db.execute(
-        delete(EmbeddingRecord).where(
-            EmbeddingRecord.tenant_id == tenant_id,
-            EmbeddingRecord.target_type == target_type,
-            EmbeddingRecord.target_id == target_id,
+        delete(EmbeddingChunk).where(
+            EmbeddingChunk.tenant_id == tenant_id,
+            EmbeddingChunk.target_type == target_type,
+            EmbeddingChunk.target_id == target_id,
         )
     )
 
 
-async def reindex_tenant_embeddings(db: AsyncSession, tenant_id: str) -> ReindexResponse:
-    creds = await get_active_embedding_credentials(db, tenant_id)
-    if creds is None:
-        return ReindexResponse(
-            ok=False,
-            indexed_notes=0,
-            indexed_memories=0,
-            skipped=0,
-            errors=0,
-            message="Embedding 未启用或未配置 API Key，当前使用纯文本检索",
+async def _next_items(
+    db: AsyncSession, tenant_id: str, cursor: str | None, limit: int
+) -> list[tuple[str, str, list[EmbeddingText]]]:
+    """The next (type, id, texts) after `cursor`: notes first, then active memories, by id."""
+    kind, _, last_id = (cursor or "note:").partition(":")
+    items: list[tuple[str, str, list[EmbeddingText]]] = []
+    if kind == "note":
+        notes = await db.scalars(
+            select(Note)
+            .where(Note.tenant_id == tenant_id, Note.deleted_at.is_(None), Note.id > last_id)
+            .order_by(Note.id)
+            .limit(limit)
         )
-    cfg, api_key = creds
-    model_sig = build_model_signature(cfg)
-
-    notes_res = await db.execute(
-        select(Note).where(Note.tenant_id == tenant_id, Note.deleted_at.is_(None))
-    )
-    notes = list(notes_res.scalars().all())
-
-    mems_res = await db.execute(
-        select(Memory).where(
-            Memory.tenant_id == tenant_id,
-            Memory.deleted_at.is_(None),
-            Memory.status == "active",
+        items = [("note", note.id, build_note_texts(note)) for note in notes]
+        last_id = ""
+    if len(items) < limit:
+        memories = await db.scalars(
+            select(Memory)
+            .where(
+                Memory.tenant_id == tenant_id,
+                Memory.deleted_at.is_(None),
+                Memory.status == "active",
+                Memory.id > last_id,
+            )
+            .order_by(Memory.id)
+            .limit(limit - len(items))
         )
-    )
-    memories = list(mems_res.scalars().all())
+        items += [("memory", memory.id, build_memory_texts(memory)) for memory in memories]
+    return items
 
-    existing_res = await db.execute(
-        select(EmbeddingRecord).where(EmbeddingRecord.tenant_id == tenant_id)
-    )
-    existing_map = {
-        (rec.target_type, rec.target_id): rec for rec in existing_res.scalars().all()
-    }
 
-    indexed_notes = 0
-    indexed_memories = 0
-    skipped = 0
-    errors = 0
+async def _embed_batch(
+    target: EmbeddingTarget, texts: list[str]
+) -> tuple[list[list[float] | None], Exception | None]:
+    """Vectors for `texts`, None where the provider refused a text, plus the last refusal.
 
-    for note in notes:
-        text = build_note_embed_text(note)
-        content_hash = compute_content_hash(text)
-        rec = existing_map.get(("note", note.id))
-        if rec and rec.model_signature == model_sig and rec.content_hash == content_hash:
-            skipped += 1
+    Raises when the provider cannot be used at all, so the caller stops instead of repeating
+    the same failure for every item.
+    """
+
+    def refused(exc: Exception) -> bool:
+        if isinstance(exc, PrivateAddressError):
+            return False
+        if isinstance(exc, httpx.HTTPStatusError):
+            return exc.response.status_code in (400, 413, 422)
+        return isinstance(exc, ValueError)
+
+    try:
+        return list(await fetch_embeddings(target, texts, timeout=30.0)), None
+    except Exception as exc:
+        if not refused(exc):
+            raise
+        if len(texts) == 1:
+            return [None], exc
+    # One text may be too long, or the provider takes a single text per request.
+    vectors: list[list[float] | None] = []
+    last_error: Exception | None = None
+    for text in texts:
+        try:
+            vectors += await fetch_embeddings(target, [text], timeout=30.0)
+        except Exception as exc:
+            if not refused(exc):
+                raise
+            vectors.append(None)
+            last_error = exc
+    if last_error is not None and not any(vectors):
+        raise last_error
+    return vectors, last_error
+
+
+async def _embed_items(
+    target: EmbeddingTarget, items: list[_Item]
+) -> tuple[dict[str, bytes], Exception | None]:
+    """Vectors of all texts of `items` by hash, without those the provider refused.
+
+    Unchanged chunks keep their vectors, so editing a long note costs only the edited part.
+    """
+    vectors: dict[str, bytes] = {}
+    missing: dict[str, str] = {}
+    for item in items:
+        known = item.known_vectors(target.signature)
+        for text, content_hash in zip(item.texts, item.hashes):
+            if content_hash in known:
+                vectors[content_hash] = known[content_hash]
+            else:
+                missing[content_hash] = text.text
+    hashes = [h for h in missing if h not in vectors]
+    batches = [hashes[i : i + BATCH_SIZE] for i in range(0, len(hashes), BATCH_SIZE)]
+    slots = asyncio.Semaphore(CONCURRENCY)
+
+    async def embed(batch: list[str]) -> Exception | None:
+        async with slots:
+            results, refusal = await _embed_batch(target, [missing[h] for h in batch])
+        for content_hash, vector in zip(batch, results):
+            if vector is not None:
+                vectors[content_hash] = pack_vector(vector)
+        return refusal
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(embed(batch)) for batch in batches]
+    except ExceptionGroup as errors:
+        raise errors.exceptions[0]
+    return vectors, next((e for t in tasks if (e := t.result())), None)
+
+
+async def reindex_tenant_embeddings(
+    db: AsyncSession, tenant_id: str, cursor: str | None = None, limit: int | None = None
+) -> ReindexResponse:
+    """Compute missing and outdated vectors, for all items or a step of at most `limit`.
+
+    Progress is saved after every group of items, so an interrupted run continues where it
+    stopped. A step also ends once it has computed GROUP_TEXTS vectors, however few items that were.
+    """
+    target = await get_active_target(db, tenant_id)
+    if target is None:
+        return ReindexResponse(ok=False, message="还没有启用 Embedding 模型，当前使用关键词检索")
+    signature = target.signature
+
+    counts = {"note": 0, "memory": 0}
+    skipped = errors = seen = computed = 0
+    error: Exception | None = None
+    stopped = False
+    while limit is None or seen < limit:
+        size = BATCH_SIZE if limit is None else min(BATCH_SIZE, limit - seen)
+        upcoming = await _next_items(db, tenant_id, cursor, size)
+        if not upcoming:
+            cursor = None
+            break
+        stored = await _load_stored(db, tenant_id, [(kind, item_id) for kind, item_id, _ in upcoming])
+        pending: list[_Item] = []
+        text_count = 0
+        for kind, item_id, texts in upcoming:
+            item = _Item(kind, item_id, texts, stored[(kind, item_id)])
+            current = item.is_current(signature)
+            if pending and not current and text_count + len(texts) > GROUP_TEXTS:
+                break
+            seen += 1
+            cursor = f"{kind}:{item_id}"
+            if current:
+                skipped += 1
+            else:
+                pending.append(item)
+                text_count += len(texts)
+        if not pending:
             continue
         try:
-            vec = await fetch_embedding(
-                base_url=cfg.base_url,
-                api_key=api_key,
-                model=cfg.model,
-                text=text,
-                dimensions=cfg.dimensions,
-            )
-            blob = pack_vector(vec)
-            if rec:
-                rec.model_signature = model_sig
-                rec.content_hash = content_hash
-                rec.dimensions = len(vec)
-                rec.vector_bytes = blob
-                rec.updated_at = utcnow()
-            else:
-                db.add(
-                    EmbeddingRecord(
-                        tenant_id=tenant_id,
-                        target_type="note",
-                        target_id=note.id,
-                        model_signature=model_sig,
-                        content_hash=content_hash,
-                        dimensions=len(vec),
-                        vector_bytes=blob,
-                    )
-                )
-            indexed_notes += 1
+            vectors, refusal = await _embed_items(target, pending)
         except Exception as exc:
-            logger.warning("Reindex note %s failed: %s", note.id, exc)
-            errors += 1
-
-    for mem in memories:
-        text = build_memory_embed_text(mem)
-        content_hash = compute_content_hash(text)
-        rec = existing_map.get(("memory", mem.id))
-        if rec and rec.model_signature == model_sig and rec.content_hash == content_hash:
-            skipped += 1
-            continue
-        try:
-            vec = await fetch_embedding(
-                base_url=cfg.base_url,
-                api_key=api_key,
-                model=cfg.model,
-                text=text,
-                dimensions=cfg.dimensions,
-            )
-            blob = pack_vector(vec)
-            if rec:
-                rec.model_signature = model_sig
-                rec.content_hash = content_hash
-                rec.dimensions = len(vec)
-                rec.vector_bytes = blob
-                rec.updated_at = utcnow()
+            logger.warning("Reindex stopped for tenant %s: %s", tenant_id, describe_provider_error(exc))
+            error, stopped, cursor = exc, True, None
+            break
+        error = refusal or error
+        for item in pending:
+            if all(content_hash in vectors for content_hash in item.hashes):
+                await _store_item(db, tenant_id, item, signature, vectors)
+                counts[item.kind] += 1
             else:
-                db.add(
-                    EmbeddingRecord(
-                        tenant_id=tenant_id,
-                        target_type="memory",
-                        target_id=mem.id,
-                        model_signature=model_sig,
-                        content_hash=content_hash,
-                        dimensions=len(vec),
-                        vector_bytes=blob,
-                    )
-                )
-            indexed_memories += 1
-        except Exception as exc:
-            logger.warning("Reindex memory %s failed: %s", mem.id, exc)
-            errors += 1
+                errors += 1
+        await db.commit()
+        computed += text_count
+        if limit is not None and computed >= GROUP_TEXTS:
+            break
 
-    cfg.last_indexed_at = utcnow()
-    await db.commit()
+    if cursor is None and not stopped:
+        await db.execute(
+            update(EmbeddingModel)
+            .where(EmbeddingModel.tenant_id == tenant_id, EmbeddingModel.is_active.is_(True))
+            .values(last_indexed_at=utcnow())
+        )
+        await db.commit()
 
+    problem = describe_provider_error(error) if error else None
+    reason = f"：{problem}" if problem else ""
+    summary = f"新增或更新 {counts['note']} 篇笔记、{counts['memory']} 条记忆，{skipped} 条无需更新"
+    if stopped:
+        message = f"索引中断{reason}。已完成的部分会保留（{summary}）"
+    elif errors:
+        message = f"索引完成，{errors} 条失败{reason}（{summary}）"
+    else:
+        message = f"索引完成：{summary}"
     return ReindexResponse(
-        ok=errors == 0,
-        indexed_notes=indexed_notes,
-        indexed_memories=indexed_memories,
+        ok=error is None,
+        indexed_notes=counts["note"],
+        indexed_memories=counts["memory"],
         skipped=skipped,
         errors=errors,
-        message=f"索引完成：新增/更新 {indexed_notes} 篇笔记、{indexed_memories} 条记忆，跳过未变更 {skipped} 条，失败 {errors} 条",
+        stopped=stopped,
+        message=message,
+        error=problem,
+        next_cursor=cursor,
     )

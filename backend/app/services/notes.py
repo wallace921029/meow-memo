@@ -26,7 +26,7 @@ from app.schemas.notes import (
     NoteUpdate,
 )
 from app.services.audit import ActorContext, record_audit
-from app.services.embedding import build_note_embed_text, sync_item_embedding
+from app.services.embedding import build_note_texts, sync_item_embedding
 from app.services.friends import (
     get_direct_shared_note_roles,
     get_shared_note_group_scope,
@@ -692,7 +692,7 @@ async def create_note(db: AsyncSession, actor: ActorContext, data: NoteCreate) -
     await db.commit()
     await db.refresh(note)
 
-    await sync_item_embedding(db, owner_tenant_id, "note", note.id, build_note_embed_text(note))
+    await sync_item_embedding(db, owner_tenant_id, "note", note.id, build_note_texts(note))
     return await _build_single_note_out(db, actor.tenant_id, note, my_role)
 
 
@@ -799,7 +799,7 @@ async def update_note(
     await db.commit()
     await db.refresh(note)
 
-    await sync_item_embedding(db, note.tenant_id, "note", note.id, build_note_embed_text(note))
+    await sync_item_embedding(db, note.tenant_id, "note", note.id, build_note_texts(note))
     return await _build_single_note_out(db, actor.tenant_id, note, role)
 
 

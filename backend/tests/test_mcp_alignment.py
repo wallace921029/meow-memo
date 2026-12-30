@@ -106,8 +106,11 @@ COVERED |= {
     "GET /admin/invite-codes": "query_account",
     "PUT /auth/me": "manage_account:update_profile",
     "PUT /auth/password": "manage_account:change_password",
-    "PUT /settings/embedding": "manage_account:update_embedding",
-    "POST /settings/embedding/test": "manage_account:test_embedding",
+    "POST /settings/embedding/models": "manage_account:add_embedding_model",
+    "PUT /settings/embedding/models/{model_id}": "manage_account:update_embedding_model",
+    "DELETE /settings/embedding/models/{model_id}": "manage_account:delete_embedding_model",
+    "PUT /settings/embedding/active": "manage_account:use_embedding_model",
+    "POST /settings/embedding/test": "manage_account:test_embedding_model",
     "POST /settings/embedding/reindex": "manage_account:reindex_embedding",
     "POST /mcp-keys": "manage_account:create_mcp_key",
     "DELETE /mcp-keys/{key_id}": "manage_account:delete_mcp_key",
@@ -585,21 +588,39 @@ async def test_account_and_platform_administration(client):
     login = {"identifier": "bob@example.com", "password": "newsecret"}
     assert (await client.post("/api/v1/auth/login", json=login)).status_code == 200
 
-    # A stored embedding key is never sent to a new address.
-    embed = {"action": "update_embedding", "model": "m1"}
-    saved = await _ok(
-        client, admin_key, "manage_account",
-        **embed, base_url="https://one.example/v1", embedding_api_key="sk-secret-value", is_enabled=False,
+    # Several embedding models, one in use. A stored key is never returned or sent elsewhere.
+    async def embedding(action, call=_ok, **args):
+        return await call(client, admin_key, "manage_account", action=action, **args)
+
+    assert "provider" in await embedding("add_embedding_model", _err, model="m1")
+    first = await embedding(
+        "add_embedding_model", provider="custom", base_url="https://one.example/v1", model="m1",
+        embedding_api_key="sk-secret-value", dimensions=512,
     )
-    assert saved["has_api_key"] and "sk-secret-value" not in json.dumps(saved)
-    for action in ("update_embedding", "test_embedding"):
-        assert "embedding_api_key" in await _err(
-            client, admin_key, "manage_account", action=action, base_url="https://two.example/v1"
-        )
-    kept = await _ok(client, admin_key, "manage_account", action="update_embedding", model="m2")
-    assert (kept["base_url"], kept["model"], kept["has_api_key"]) == (
-        "https://one.example/v1", "m2", True,
+    assert first["is_active"] and "sk-secret-value" not in json.dumps(first)
+    ref = {"embedding_model_id": first["id"]}
+    for action in ("update_embedding_model", "test_embedding_model"):
+        assert "API Key" in await embedding(action, _err, **ref, base_url="https://two.example/v1")
+        assert "API Key" in await embedding(action, _err, **ref, provider="bailian")
+    same = await embedding("update_embedding_model", **ref, model="m1")
+    assert (same["dimensions"], same["base_url"]) == (512, "https://one.example/v1")
+    # A size chosen for one model does not carry over to another.
+    kept = await embedding("update_embedding_model", **ref, model="m2")
+    assert (kept["model"], kept["dimensions"], kept["has_api_key"]) == ("m2", None, True)
+    second = await embedding(
+        "add_embedding_model", provider="bailian", model="text-embedding-v4", embedding_api_key="sk-b"
     )
+    used = await embedding("use_embedding_model", embedding_model_id=second["id"])
+    assert [m["id"] for m in used["models"] if m["is_active"]] == [second["id"]]
+    used = await embedding("use_embedding_model", embedding_model_id="")
+    assert not any(m["is_active"] for m in used["models"])
+    assert (await embedding("reindex_embedding"))["ok"] is False
+    await embedding("delete_embedding_model", **ref)
+    trashed = await _ok(client, admin_key, "list_trash", resource_type="embedding_model")
+    assert [item["id"] for item in trashed["items"]] == [first["id"]]
+    await embedding("restore_embedding_model", **ref)
+    overview = await _ok(client, admin_key, "query_account", section="embedding")
+    assert {m["id"] for m in overview["models"]} == {first["id"], second["id"]}
 
     # Keys are listed without secrets, and a key cannot issue a stronger or longer-lived one.
     listed = await _ok(client, admin_key, "query_account", section="mcp_keys")
@@ -675,7 +696,7 @@ async def test_account_and_platform_administration(client):
         client, admin_key, "query_account", section="audit_logs", actor_type="mcp", limit=100
     )
     assert {
-        "update_profile", "update_embedding_config", "delete_mcp_key",
+        "update_profile", "update_embedding_model", "use_embedding_model", "delete_mcp_key",
         "create_invite_codes", "update_invite_code", "delete_invite_code",
         "restore_invite_code", "update_user_level",
     } <= {log["action"] for log in logs["items"]}

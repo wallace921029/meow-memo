@@ -88,7 +88,7 @@ export function getApiError(error: unknown, fallback = i18n.t("common.requestFai
       return detail;
     }
     if (Array.isArray(detail) && detail[0]?.msg) {
-      return String(detail[0].msg);
+      return String(detail[0].msg).replace(/^Value error, /, "");
     }
     if (error.message) {
       return error.message;

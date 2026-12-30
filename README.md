@@ -7,7 +7,7 @@
 - **多租户与双数据库切换**：账号级数据隔离（`1 账号 = 1 独立租户`），通过 `DATABASE_URL` 自由切换 **SQLite**（默认开箱）与 **PostgreSQL**。
 - **笔记模块（Notes）**：支持 Markdown（编辑 / 分屏 / 预览）与纯文本 `.txt`，多级树形分组、标签、置顶、`.md`/`.txt` 批量导入、单篇导出与全量 `.zip` 导出、软删除回收站。
 - **分层记忆模块（Memories）**：原子化记忆分为 **短期 / 中期 / 长期** 三层，短期默认 7 天 TTL 过期管理；支持单条或多条合并**提炼升级**并保留溯源链路，支持关联笔记与 AI 命中计数。
-- **渐进式语义检索**：每账户可在设置页自行配置 OpenAI-compatible Embedding 模型（如 OpenRouter / OpenAI / Ollama，密钥加密存储）开启混合语义检索；未配置或接口异常时自动无感降级为纯文本关键词检索。
+- **渐进式语义检索**：每账户可在设置页添加 Embedding 模型（OpenRouter、阿里云百炼或自定义的 OpenAI 兼容接口，密钥加密存储）开启混合语义检索；未配置或接口异常时自动无感降级为纯文本关键词检索。
 - **MCP 接口（Streamable HTTP `/mcp`）**：支持每账户签发多把精细权限 API Key（`notes` / `todos` / `tasks` / `memories` / `friends` / `account` 各分 `:read` 与 `:write`），23 个工具覆盖内容、协作、账户与平台管理，并按 Key 权限动态显示，AI 写操作写入审计日志。所有内容（含附件、子任务、泳道）的删除一律先进回收站，彻底删除与清空回收站只能在网页端操作。工具清单见 [设计文档第 6 节](docs/v1-design.md)。
 
 详细产品与技术设计见 [docs/v1-design.md](docs/v1-design.md)。

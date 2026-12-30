@@ -15,6 +15,7 @@ import {
   ListTodo,
   Paperclip,
   RotateCcw,
+  Sparkles,
   Ticket,
   Trash2,
 } from "lucide-react";
@@ -46,6 +47,7 @@ const TYPE_ICONS = {
   note_group: Folder,
   file: Paperclip,
   invite_code: Ticket,
+  embedding_model: Sparkles,
 } satisfies Record<TrashType, unknown>;
 
 function filterOf(type: TrashType): TrashFilter {
@@ -130,6 +132,7 @@ export default function TrashPage() {
       { id: "memory", label: t("trash.filterMemories"), icon: Brain },
       { id: "note_group", label: t("trash.filterGroups"), icon: Folder },
       { id: "file", label: t("trash.filterFiles"), icon: Paperclip },
+      { id: "embedding_model", label: t("trash.typeEmbeddingModel"), icon: Sparkles },
       ...(user?.is_superadmin
         ? ([{ id: "invite_code", label: t("trash.typeInviteCode"), icon: Ticket }] as const)
         : []),
@@ -148,6 +151,7 @@ export default function TrashPage() {
     note_group: t("trash.typeGroup"),
     file: t("trash.typeFile"),
     invite_code: t("trash.typeInviteCode"),
+    embedding_model: t("trash.typeEmbeddingModel"),
   };
 
   return (

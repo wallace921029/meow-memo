@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import ensure_utc, utcnow
 from app.models.models import (
+    EmbeddingModel,
     FileAsset,
     InviteCode,
     Memory,
@@ -22,8 +23,8 @@ from app.models.models import (
 from app.schemas.trash import TrashItemOut
 from app.services.audit import ActorContext, record_audit
 from app.services.embedding import (
-    build_memory_embed_text,
-    build_note_embed_text,
+    build_memory_texts,
+    build_note_texts,
     delete_item_embedding,
     sync_item_embedding,
 )
@@ -37,6 +38,7 @@ CHILD_RESOURCES = {
     "task_column": (TaskColumn, "name", "泳道"),
     "file": (FileAsset, "original_filename", "文件"),
     "invite_code": (InviteCode, "code", "邀请码"),
+    "embedding_model": (EmbeddingModel, "model", "Embedding 模型"),
 }
 
 
@@ -94,6 +96,22 @@ async def _list_deleted_children(db: AsyncSession, tenant_id: str) -> list[Trash
             extra={"used_count": code.used_count, "max_uses": code.max_uses},
         )
         for code in codes.all()
+    )
+    models = await db.scalars(
+        select(EmbeddingModel).where(
+            EmbeddingModel.tenant_id == tenant_id, EmbeddingModel.deleted_at.is_not(None)
+        )
+    )
+    items.extend(
+        TrashItemOut(
+            resource_type="embedding_model",
+            id=model.id,
+            title=model.model,
+            preview=model.base_url,
+            deleted_at=model.deleted_at,
+            extra={"provider": model.provider},
+        )
+        for model in models.all()
     )
     return items
 
@@ -261,7 +279,7 @@ async def restore_trash_item(
         item.deleted_at = None
         await record_audit(db, actor, "restore_note", "note", item.id, f"从回收站恢复笔记「{item.title}」")
         await db.commit()
-        await sync_item_embedding(db, actor.tenant_id, "note", item.id, build_note_embed_text(item))
+        await sync_item_embedding(db, actor.tenant_id, "note", item.id, build_note_texts(item))
         return
 
     if resource_type == "memory":
@@ -278,7 +296,7 @@ async def restore_trash_item(
             db, actor, "restore_memory", "memory", item.id, f"从回收站恢复记忆: {(item.summary or item.content)[:60]}"
         )
         await db.commit()
-        await sync_item_embedding(db, actor.tenant_id, "memory", item.id, build_memory_embed_text(item))
+        await sync_item_embedding(db, actor.tenant_id, "memory", item.id, build_memory_texts(item))
         return
 
     if resource_type == "note_group":

@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import utcnow
 from app.models.models import (
-    EmbeddingRecord,
+    EmbeddingChunk,
     Memory,
     Note,
     TaskColumn,
@@ -21,10 +21,10 @@ from app.models.models import (
 from app.schemas.friends import AccessRole
 from app.schemas.search import SearchHit, SearchRequest, SearchResponse
 from app.services.embedding import (
-    build_model_signature,
     cosine_similarity,
-    fetch_embedding,
-    get_active_embedding_credentials,
+    describe_provider_error,
+    fetch_embeddings,
+    get_active_target,
     unpack_vector,
 )
 from app.services.friends import (
@@ -272,54 +272,50 @@ async def unified_search(
     # Attempt semantic embedding if tenant configured & enabled it
     search_mode = "keyword"
     fallback_reason: str | None = None
-    query_vec: list[float] | None = None
-    embed_map: dict[tuple[str, str], list[float]] = {}
+    # The closest chunk of every item: similarity and its place in the content.
+    closest: dict[tuple[str, str], tuple[float, int, int]] = {}
 
-    creds = await get_active_embedding_credentials(db, tenant_id)
-    if creds is None:
+    target = await get_active_target(db, tenant_id)
+    if target is None:
         fallback_reason = "embedding_not_configured"
     else:
-        cfg, api_key = creds
-        model_sig = build_model_signature(cfg)
         try:
-            query_vec = await fetch_embedding(
-                base_url=cfg.base_url,
-                api_key=api_key,
-                model=cfg.model,
-                text=query,
-                dimensions=cfg.dimensions,
-                timeout=10.0,
-            )
+            [query_vec] = await fetch_embeddings(target, [query], timeout=10.0)
             emb_res = await db.execute(
-                select(EmbeddingRecord).where(
-                    EmbeddingRecord.tenant_id == tenant_id,
-                    EmbeddingRecord.model_signature == model_sig,
+                select(EmbeddingChunk).where(
+                    EmbeddingChunk.tenant_id == tenant_id,
+                    EmbeddingChunk.model_signature == target.signature,
                 )
             )
             for rec in emb_res.scalars().all():
                 if rec.dimensions == len(query_vec):
-                    embed_map[(rec.target_type, rec.target_id)] = unpack_vector(
-                        rec.vector_bytes, rec.dimensions
+                    similarity = cosine_similarity(
+                        query_vec, unpack_vector(rec.vector_bytes, rec.dimensions)
                     )
+                    key = (rec.target_type, rec.target_id)
+                    if key not in closest or similarity > closest[key][0]:
+                        closest[key] = (similarity, rec.start_offset, rec.end_offset)
             search_mode = "hybrid"
         except Exception as exc:
             logger.warning(
                 "Semantic search failed for tenant %s, falling back to keyword: %s",
                 tenant_id,
-                exc,
+                describe_provider_error(exc),
             )
             search_mode = "keyword"
-            fallback_reason = f"embedding_error: {exc}"
+            fallback_reason = f"embedding_error: {describe_provider_error(exc)}"
 
     hits: list[SearchHit] = []
 
     for note in notes:
         kw = _keyword_score(query, note.title, note.content, list(note.tags or []))
         sem = 0.0
-        if query_vec is not None and note.tenant_id == tenant_id:
-            vec = embed_map.get(("note", note.id))
-            if vec is not None:
-                sem = max(0.0, cosine_similarity(query_vec, vec))
+        excerpt = note.content
+        if note.tenant_id == tenant_id and (found := closest.get(("note", note.id))):
+            sem = max(0.0, found[0])
+            # Without a literal match, show the part of the note that matched by meaning.
+            if query.strip().lower() not in note.content.lower():
+                excerpt = note.content[found[1] : found[2] or None].strip() or note.content
 
         if search_mode == "hybrid" and note.tenant_id == tenant_id:
             final_score = 0.65 * sem + 0.35 * kw
@@ -337,7 +333,7 @@ async def unified_search(
                 resource_type="note",
                 id=note.id,
                 title=note.title,
-                snippet=_extract_snippet(note.content, query),
+                snippet=_extract_snippet(excerpt, query),
                 score=round(final_score, 4),
                 tags=list(note.tags or []),
                 note_type=note.note_type,
@@ -429,11 +425,7 @@ async def unified_search(
     for mem in memories:
         title = mem.summary or f"[{mem.tier.upper()}] {mem.content[:48]}"
         kw = _keyword_score(query, mem.summary or "", mem.content, list(mem.tags or []))
-        sem = 0.0
-        if query_vec is not None:
-            vec = embed_map.get(("memory", mem.id))
-            if vec is not None:
-                sem = max(0.0, cosine_similarity(query_vec, vec))
+        sem = max(0.0, closest.get(("memory", mem.id), (0.0, 0, 0))[0])
 
         if search_mode == "hybrid":
             final_score = 0.65 * sem + 0.35 * kw

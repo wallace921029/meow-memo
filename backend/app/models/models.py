@@ -17,6 +17,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     false,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -212,32 +213,48 @@ class Memory(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class TenantEmbeddingConfig(Base):
-    """Per-tenant OpenAI-compatible embedding configuration (e.g. OpenRouter)."""
+class EmbeddingModel(Base):
+    """An embedding model an account can use. At most one is in use at a time."""
 
-    __tablename__ = "tenant_embedding_configs"
-
-    tenant_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    __tablename__ = "embedding_models"
+    __table_args__ = (
+        Index(
+            "uq_embedding_models_active",
+            "tenant_id",
+            unique=True,
+            sqlite_where=text("is_active"),
+            postgresql_where=text("is_active"),
+        ),
     )
-    base_url: Mapped[str] = mapped_column(String(512), default="https://openrouter.ai/api/v1", nullable=False)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(16), nullable=False)  # openrouter | bailian | custom
+    base_url: Mapped[str] = mapped_column(String(512), nullable=False)
     api_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
-    model: Mapped[str] = mapped_column(String(255), default="openai/text-embedding-3-small", nullable=False)
+    model: Mapped[str] = mapped_column(String(255), nullable=False)
     dimensions: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    is_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
     last_indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class EmbeddingRecord(Base):
-    """Portable embedding cache compatible with both SQLite and PostgreSQL."""
+class EmbeddingChunk(Base):
+    """The vector of one chunk of a note, or of a whole memory (always chunk 0)."""
 
-    __tablename__ = "embeddings"
+    __tablename__ = "embedding_chunks"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "target_type", "target_id", name="uq_embedding_target"),
-        Index("ix_embeddings_tenant_type", "tenant_id", "target_type"),
+        UniqueConstraint(
+            "tenant_id", "target_type", "target_id", "chunk_index", name="uq_embedding_chunk"
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -246,8 +263,14 @@ class EmbeddingRecord(Base):
     )
     target_type: Mapped[str] = mapped_column(String(16), nullable=False)  # "note" | "memory"
     target_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Place in the note's content.
+    start_offset: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_offset: Mapped[int] = mapped_column(Integer, nullable=False)
     model_signature: Mapped[str] = mapped_column(String(512), nullable=False)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Version of the whole text, the same for all chunks of an item. Empty when out of date.
+    source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     dimensions: Mapped[int] = mapped_column(Integer, nullable=False)
     vector_bytes: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(

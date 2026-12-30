@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.models import (
-    EmbeddingRecord,
+    EmbeddingChunk,
     FileAsset,
     Memory,
     Note,
@@ -270,11 +270,11 @@ async def compute_bulk_storage_breakdowns(
     )
     await _accumulate(
         select(
-            EmbeddingRecord.tenant_id,
-            func.coalesce(func.sum(func.length(EmbeddingRecord.vector_bytes)), 0),
+            EmbeddingChunk.tenant_id,
+            func.coalesce(func.sum(func.length(EmbeddingChunk.vector_bytes)), 0),
         )
-        .where(EmbeddingRecord.tenant_id.in_(tenant_ids))
-        .group_by(EmbeddingRecord.tenant_id),
+        .where(EmbeddingChunk.tenant_id.in_(tenant_ids))
+        .group_by(EmbeddingChunk.tenant_id),
         "embeddings_bytes",
     )
 

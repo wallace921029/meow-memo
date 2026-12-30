@@ -22,26 +22,50 @@ McpScope = Literal[
 ]
 
 
-class EmbeddingConfigUpdate(BaseModel):
-    base_url: str = Field(min_length=1, max_length=512)
+EmbeddingProvider = Literal["openrouter", "bailian", "custom"]
+
+
+class EmbeddingModelIn(BaseModel):
+    provider: EmbeddingProvider
+    base_url: str | None = Field(
+        default=None,
+        max_length=512,
+        description="Required for custom; bailian accepts one of its regions; fixed for openrouter.",
+    )
     api_key: str | None = Field(
         default=None,
-        description="Leave None to preserve existing stored API key; pass empty string to clear.",
+        max_length=512,
+        description="None keeps the stored key; an empty string means no key (custom only).",
     )
     model: str = Field(min_length=1, max_length=255)
     dimensions: int | None = Field(default=None, ge=1, le=8192)
-    is_enabled: bool = True
 
 
-class EmbeddingConfigOut(BaseModel):
+class EmbeddingModelTest(EmbeddingModelIn):
+    model_id: str | None = Field(default=None, description="Saved model whose key may be reused.")
+
+
+class EmbeddingModelOut(BaseModel):
+    id: str
+    provider: EmbeddingProvider
     base_url: str
     has_api_key: bool
     api_key_masked: str | None
     model: str
     dimensions: int | None
-    is_enabled: bool
+    is_active: bool
     last_indexed_at: datetime | None
-    indexed_count: int = 0
+
+
+class EmbeddingOverviewOut(BaseModel):
+    models: list[EmbeddingModelOut]
+    # Vectors usable with the model in use, out of all notes and active memories.
+    indexed_count: int
+    indexable_count: int
+
+
+class EmbeddingActiveUpdate(BaseModel):
+    model_id: str | None = Field(description="None turns semantic search off.")
 
 
 class EmbeddingTestResponse(BaseModel):
@@ -53,11 +77,16 @@ class EmbeddingTestResponse(BaseModel):
 
 class ReindexResponse(BaseModel):
     ok: bool
-    indexed_notes: int
-    indexed_memories: int
-    skipped: int
-    errors: int
+    indexed_notes: int = 0
+    indexed_memories: int = 0
+    skipped: int = 0
+    errors: int = 0
+    stopped: bool = False
     message: str
+    error: str | None = Field(default=None, description="Why items failed or the run stopped.")
+    next_cursor: str | None = Field(
+        default=None, description="Pass it back to continue; None when the run is over."
+    )
 
 
 class McpApiKeyCreate(BaseModel):

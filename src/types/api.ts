@@ -582,7 +582,8 @@ export interface TrashItem {
     | "task_column"
     | "task_subtask"
     | "file"
-    | "invite_code";
+    | "invite_code"
+    | "embedding_model";
   id: string;
   title: string;
   preview: string;
@@ -590,15 +591,24 @@ export interface TrashItem {
   extra: Record<string, string | number | null>;
 }
 
-export interface EmbeddingConfig {
+export type EmbeddingProvider = "openrouter" | "bailian" | "custom";
+
+export interface EmbeddingModel {
+  id: string;
+  provider: EmbeddingProvider;
   base_url: string;
   has_api_key: boolean;
   api_key_masked: string | null;
   model: string;
   dimensions: number | null;
-  is_enabled: boolean;
+  is_active: boolean;
   last_indexed_at: string | null;
+}
+
+export interface EmbeddingOverview {
+  models: EmbeddingModel[];
   indexed_count: number;
+  indexable_count: number;
 }
 
 export interface EmbeddingTestResponse {
@@ -614,7 +624,10 @@ export interface ReindexResponse {
   indexed_memories: number;
   skipped: number;
   errors: number;
+  stopped: boolean;
   message: string;
+  error: string | null;
+  next_cursor: string | null;
 }
 
 export type McpScope =

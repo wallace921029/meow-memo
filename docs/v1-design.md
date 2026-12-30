@@ -16,7 +16,7 @@
 
 - **多租户隔离**：账号级多租户（`1 Account = 1 Tenant`），所有业务表严格按 `tenant_id`（即 `user_id`）隔离。
 - **双数据库可切换**：通过环境变量 `DATABASE_URL` 自由切换 **SQLite**（默认轻量开箱）与 **PostgreSQL**（生产扩展）。
-- **渐进式语义检索**：允许每个账户自行配置 OpenAI-compatible Embedding 模型（如 `openrouter.ai`），配置后自动启用语义/混合检索；未配置或外部接口异常时无感降级为纯文本关键词检索。
+- **渐进式语义检索**：允许每个账户添加 Embedding 模型（OpenRouter、阿里云百炼或自定义的 OpenAI 兼容接口），配置后自动启用语义/混合检索；未配置或外部接口异常时无感降级为纯文本关键词检索。
 - **AI 操作安全可控**：多把精细权限 MCP API Key、写操作标注来源、全量 MCP 审计日志、删除一律进入回收站软删除。
 
 ### v1 明确非目标（Non-Goals）
@@ -50,7 +50,7 @@ flowchart TB
         PG["PostgreSQL (asyncpg)\n生产部署"]
     end
 
-    External["用户配置的 Embedding 服务\n(如 OpenRouter / OpenAI)"]
+    External["用户配置的 Embedding 服务\n(OpenRouter / 百炼 / 自定义)"]
 
     Web -->|HTTP/JSON| REST
     Agent -->|MCP Streamable HTTP| MCP
@@ -120,12 +120,25 @@ flowchart TB
 ### 3.4 检索系统与可选 Embedding 配置
 
 #### 配置方式（按账户隔离）
-在设置页提供「语义检索（Embedding）」配置项：
-- `base_url`：OpenAI-compatible 接口地址（例如 `https://openrouter.ai/api/v1`）
-- `api_key`：用户密钥（后端使用 `APP_SECRET_KEY` 派生密钥通过 Fernet 加密落库，前端永不回传明文）
-- `model`：Embedding 模型名（例如 `openai/text-embedding-3-small`、`baai/bge-m3` 等）
-- `is_enabled`：开关
-- 操作按钮：**测试连接**、**一键重建向量索引**（在首次启用或更换模型后后台异步重建当前租户所有笔记与记忆的向量）。
+设置页「语义检索」维护一组 Embedding 模型，通过「添加模型」对话框添加，同一时间最多启用一个：
+- `provider`：`openrouter`、`bailian`（阿里云百炼，北京 / 新加坡公共地址）、`custom`（其他兼容 OpenAI 的接口，需填 `base_url`，密钥可选）
+- `api_key`：后端使用 `APP_SECRET_KEY` 派生密钥通过 Fernet 加密落库，永不回传明文；已保存的密钥只会发往它填写时的地址，更换地址须重新填写
+- `model`、`dimensions`（可选）
+- 自定义地址由服务器发起请求：普通用户不能指向服务器内网（校验解析后的 IP 并固定连接该 IP），超级管理员不受限，可使用本机 Ollama 等
+- 删除模型进入回收站；删除或停用正在使用的模型即关闭语义检索
+
+#### 向量的计算
+- 范围：未删除的笔记与活跃记忆；待办和任务只用关键词检索
+- 粒度：记忆整条计算一个向量（取摘要、正文前 4000 字和标签）；笔记按语义切片，每片一个向量，以最接近的一片代表整篇，搜索摘要也显示该片
+- 笔记切片（`services/chunking.py`）不按段落或固定字数，而是求整篇代价最小的切法：
+  1. 先拆成不可再分的单元：句子、列表项、代码块、表格；标题与其后内容相连，过短的相邻单元先合并
+  2. 每个单元之间的切口有代价：标题 < 分隔线 < 段落 < 列表项 < 换行 < 句子之间；仅当一句话本身超过上限时才在分句处切，最后才硬切
+  3. 每片偏离目标大小（约 400 token，上限约 640）有代价，一片跨过标题也有代价
+  4. 用动态规划取总代价最小的方案，因此短段落会并入相邻内容，长段落会在接近中间的句末切开
+  5. 每片附带笔记标题、标签、所属标题路径，以及上文（前一句、表头或父级列表项）
+- 编辑笔记时按内容哈希复用未变的切片，只重新计算改动部分；超过 20 万字的部分仅按关键词匹配
+- 不同模型（或地址、维度）的向量不通用，切换后须全部重新计算；`model_signature` 用于区分，未重新计算的内容仅按关键词匹配
+- 重建索引每批 10 条并立即保存，可中断后继续；网页分步调用以显示进度
 
 #### 检索与降级策略
 - **未配置 / 已关闭 / 外部接口调用失败**：自动无感降级为**纯文本关键词检索**（匹配标题、正文、摘要、标签，兼容 SQLite 与 PostgreSQL，并在响应中返回 `search_mode: "keyword"`）。
@@ -134,7 +147,7 @@ flowchart TB
   - 检索时将 Query 向量化，与当前租户缓存向量计算余弦相似度，并与关键词匹配得分进行**混合融合排序（Hybrid Ranking）**，返回 `search_mode: "hybrid"`；
   - 若当次 Query 向量化超时或报错，立即回退到关键词检索，保证搜索永不中断。
 - **双库向量兼容设计**：
-  - v1 使用通用 `embeddings` 表（以紧凑 `float32` 二进制或 JSON 存储向量，并记录 `model_signature` 与 `content_hash` 避免重复计算），按租户加载计算余弦相似度；
+  - v1 使用通用 `embedding_chunks` 表（以紧凑 `float32` 二进制或 JSON 存储向量，并记录 `model_signature` 与 `content_hash` 避免重复计算），按租户加载计算余弦相似度；
   - SQLite 与 PostgreSQL 行为 100% 一致，无需强装数据库原生扩展；同时将向量存储与检索封装为独立 `VectorStore` 接口，后续可为 PostgreSQL 无缝切换 `pgvector` 实现。
 
 ### 3.5 MCP 接口与安全审计
@@ -166,8 +179,8 @@ flowchart TB
 | `note_groups` | `id`, `tenant_id`, `parent_id`, `name`, `sort_order`, `created_at`, `updated_at`, `deleted_at` | 多级树形分组（自引用 `parent_id`） |
 | `notes` | `id`, `tenant_id`, `group_id`, `title`, `note_type` (`md`/`txt`), `content`, `tags` (JSON), `is_pinned`, `source_type`, `source_key_id`, `created_at`, `updated_at`, `deleted_at` | 笔记主表 |
 | `memories` | `id`, `tenant_id`, `tier` (`short`/`mid`/`long`), `summary`, `content`, `importance`, `tags` (JSON), `status` (`active`/`promoted`/`archived`), `expires_at`, `linked_note_id`, `promoted_from_ids` (JSON), `source_type`, `source_key_id`, `access_count`, `last_accessed_at`, `created_at`, `updated_at`, `deleted_at` | 原子化分层记忆表 |
-| `tenant_embedding_configs` | `tenant_id` (PK), `base_url`, `api_key_encrypted`, `model`, `dimensions`, `is_enabled`, `last_indexed_at`, `updated_at` | 每租户独立 Embedding 模型配置 |
-| `embeddings` | `id`, `tenant_id`, `target_type` (`note`/`memory`), `target_id`, `model_signature`, `content_hash`, `vector_bytes` (LargeBinary), `dimensions`, `updated_at` | 双库通用向量缓存表 |
+| `embedding_models` | `id`, `tenant_id`, `provider`, `base_url`, `api_key_encrypted`, `model`, `dimensions`, `is_active`（每租户至多一个）, `last_indexed_at`, `deleted_at` | 每租户的 Embedding 模型 |
+| `embedding_chunks` | `id`, `tenant_id`, `target_type` (`note`/`memory`), `target_id`, `chunk_index`, `start_offset`, `end_offset`, `model_signature`, `content_hash`（本片）, `source_hash`（整篇，空表示过期）, `vector_bytes`, `dimensions`, `updated_at` | 向量缓存表，笔记每片一行，记忆一行 |
 | `mcp_api_keys` | `id`, `tenant_id`, `name`, `key_prefix`, `key_hash`, `scopes` (JSON), `last_used_at`, `expires_at`, `revoked_at`, `created_at` | 多把精细权限 MCP Key |
 | `audit_logs` | `id`, `tenant_id`, `actor_type` (`user`/`mcp`), `api_key_id`, `api_key_name`, `action`, `resource_type`, `resource_id`, `summary`, `created_at` | 操作审计日志 |
 
@@ -183,7 +196,7 @@ flowchart TB
 - **记忆 `/memories`**：`GET /`（层级/状态/标签/过期筛选）、`POST /`、`GET /{id}`、`PATCH /{id}`、`DELETE /{id}`、`POST /promote`（单条升级或多条合并提炼）、`POST /{id}/archive`
 - **检索 `/search`**：`POST /`（支持范围 `all`/`notes`/`memories`，返回 `search_mode: "hybrid" | "keyword"` 与相关性分数）
 - **回收站 `/trash`**：`GET /`、`POST /{resource_type}/{id}/restore`、`DELETE /{resource_type}/{id}`（永久删除）、`DELETE /empty`
-- **设置与 Embedding `/settings/embedding`**：`GET /`、`PUT /`、`POST /test`、`POST /reindex`
+- **设置与 Embedding `/settings/embedding`**：`GET /`、`POST /models`、`PUT /models/{id}`、`DELETE /models/{id}`、`PUT /active`、`POST /test`、`POST /reindex`
 - **MCP Key 与审计 `/mcp-keys` & `/audit-logs`**：`GET /mcp-keys`、`POST /mcp-keys`、`DELETE /mcp-keys/{id}`、`GET /audit-logs`
 
 ---
@@ -242,7 +255,7 @@ flowchart TB
 5. **全局搜索（Command Palette `Cmd/Ctrl + K` + 搜索页）**：复用已安装的 `cmdk`，展示当前检索模式角标（`混合语义检索` / `纯文本检索`），同时呈现笔记与记忆结果。
 6. **回收站（`/trash`）**：按笔记与记忆分类展示软删除项目，支持一键恢复或永久清理。
 7. **设置页（`/settings`）**：
-   - **Embedding 模型配置**：Base URL（预置 OpenRouter 快捷填充）、API Key、Model、测试连接、一键重建索引；
+   - **Embedding 模型配置**：添加 / 切换 / 删除模型、测试连接、一键重建索引；
    - **MCP 接入与 API Keys**：创建/吊销 Key、勾选权限 Scope、直接生成可复制的 MCP 客户端 JSON 配置片段（含当前服务 `/mcp` 地址）；
    - **AI 操作审计日志**：按时间轴查看每次 MCP 读写与变更记录。
 

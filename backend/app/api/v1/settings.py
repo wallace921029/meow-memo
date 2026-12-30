@@ -8,8 +8,11 @@ from app.core.database import get_db
 from app.schemas.settings import (
     AuditLogOut,
     AuditLogPageOut,
-    EmbeddingConfigOut,
-    EmbeddingConfigUpdate,
+    EmbeddingActiveUpdate,
+    EmbeddingModelIn,
+    EmbeddingModelOut,
+    EmbeddingModelTest,
+    EmbeddingOverviewOut,
     EmbeddingTestResponse,
     McpApiKeyCreate,
     McpApiKeyCreatedOut,
@@ -24,38 +27,75 @@ from app.services.audit import ActorContext
 router = APIRouter(tags=["settings"])
 
 
-@router.get("/settings/embedding", response_model=EmbeddingConfigOut)
+@router.get("/settings/embedding", response_model=EmbeddingOverviewOut)
 async def get_embedding_settings(
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
-) -> EmbeddingConfigOut:
-    return await embedding_service.get_embedding_config_out(db, actor.tenant_id)
+) -> EmbeddingOverviewOut:
+    return await embedding_service.get_embedding_overview(db, actor.tenant_id)
 
 
-@router.put("/settings/embedding", response_model=EmbeddingConfigOut)
-async def update_embedding_settings(
-    payload: EmbeddingConfigUpdate,
+@router.post(
+    "/settings/embedding/models",
+    response_model=EmbeddingModelOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_embedding_model(
+    payload: EmbeddingModelIn,
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
-) -> EmbeddingConfigOut:
-    return await embedding_service.save_embedding_config(db, actor, payload)
+) -> EmbeddingModelOut:
+    return await embedding_service.create_embedding_model(db, actor, payload)
+
+
+@router.put("/settings/embedding/models/{model_id}", response_model=EmbeddingModelOut)
+async def update_embedding_model(
+    model_id: str,
+    payload: EmbeddingModelIn,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> EmbeddingModelOut:
+    return await embedding_service.update_embedding_model(db, actor, model_id, payload)
+
+
+@router.delete("/settings/embedding/models/{model_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_embedding_model(
+    model_id: str,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    await embedding_service.delete_embedding_model(db, actor, model_id)
+
+
+@router.put("/settings/embedding/active", response_model=EmbeddingOverviewOut)
+async def use_embedding_model(
+    payload: EmbeddingActiveUpdate,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> EmbeddingOverviewOut:
+    await embedding_service.use_embedding_model(db, actor, payload.model_id)
+    return await embedding_service.get_embedding_overview(db, actor.tenant_id)
 
 
 @router.post("/settings/embedding/test", response_model=EmbeddingTestResponse)
-async def test_embedding_settings(
-    payload: EmbeddingConfigUpdate | None = None,
+async def test_embedding_model(
+    payload: EmbeddingModelTest,
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> EmbeddingTestResponse:
-    return await embedding_service.test_embedding_config(db, actor.tenant_id, override=payload)
+    return await embedding_service.test_embedding_model(db, actor.tenant_id, payload)
 
 
 @router.post("/settings/embedding/reindex", response_model=ReindexResponse)
 async def reindex_embeddings(
+    cursor: str | None = Query(default=None, max_length=64),
+    limit: int | None = Query(default=None, ge=1, le=200),
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> ReindexResponse:
-    return await embedding_service.reindex_tenant_embeddings(db, actor.tenant_id)
+    return await embedding_service.reindex_tenant_embeddings(
+        db, actor.tenant_id, cursor=cursor, limit=limit
+    )
 
 
 @router.get("/mcp-keys", response_model=list[McpApiKeyOut])
