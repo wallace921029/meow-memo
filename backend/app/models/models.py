@@ -118,6 +118,34 @@ class Note(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class NoteShare(Base):
+    """Public read-only share link configuration for a single Note."""
+
+    __tablename__ = "note_shares"
+    __table_args__ = (
+        UniqueConstraint("note_id", name="uq_note_shares_note_id"),
+        Index("ix_note_shares_tenant_enabled", "tenant_id", "is_enabled"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    note_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("notes.id", ondelete="CASCADE"), nullable=False
+    )
+    share_token: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    show_author: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    view_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
 class Memory(Base):
     """Atomic tiered memory entry (short / mid / long) with TTL & promotion lineage."""
 

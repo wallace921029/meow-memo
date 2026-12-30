@@ -4,6 +4,7 @@ import { useAuth } from "@/context/auth-context";
 import { AppShell } from "@/components/layout/app-shell";
 import { MeowLogo } from "@/components/ui/meow-logo";
 import AuthPage from "@/pages/auth";
+import PublicSharePage from "@/pages/public-share";
 import NotesPage from "@/pages/notes";
 import TodosPage from "@/pages/todos";
 import TodoEditorPage from "@/pages/todo-editor";
@@ -17,6 +18,7 @@ import SettingsPage from "@/pages/settings";
 import ProfilePage from "@/pages/settings/profile";
 import EditProfilePage from "@/pages/settings/edit-profile";
 import AppearancePage from "@/pages/settings/appearance";
+import SharesSettingsPage from "@/pages/settings/shares";
 import EmbeddingPage from "@/pages/settings/embedding";
 import McpPage from "@/pages/settings/mcp";
 import AccountPage from "@/pages/settings/account";
@@ -44,6 +46,10 @@ export const router = createBrowserRouter([
   {
     path: "/auth",
     element: <AuthPage />,
+  },
+  {
+    path: "/s/:shareToken",
+    element: <PublicSharePage />,
   },
   {
     path: "/",
@@ -84,6 +90,7 @@ export const router = createBrowserRouter([
           { path: "profile", element: <ProfilePage /> },
           { path: "profile/edit", element: <EditProfilePage /> },
           { path: "appearance", element: <AppearancePage /> },
+          { path: "shares", element: <SharesSettingsPage /> },
           { path: "embedding", element: <EmbeddingPage /> },
           { path: "mcp", element: <McpPage /> },
           { path: "account", element: <AccountPage /> },

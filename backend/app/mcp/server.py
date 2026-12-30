@@ -21,6 +21,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core import database
 from app.schemas.memories import MemoryCreate, MemoryPromoteRequest, MemoryUpdate
+from app.schemas.note_shares import NoteShareUpdate
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteGroupUpdate, NoteUpdate
 from app.schemas.search import SearchRequest
 from app.schemas.tasks import (
@@ -44,6 +45,7 @@ from app.schemas.todos import (
 )
 from app.services import mcp_keys as mcp_keys_service
 from app.services import memories as memories_service
+from app.services import note_shares as note_shares_service
 from app.services import notes as notes_service
 from app.services import search as search_service
 from app.services import tasks as tasks_service
@@ -183,7 +185,7 @@ mcp_server = ScopedMCPServer(
         "工具按「只读 / 写入」严格分离，并按当前 API Key 权限动态暴露：\n"
         "- 对话开场：优先调用 get_memory_context 拉取长期偏好与近期上下文；调用 list_todos(view='today', today='YYYY-MM-DD') 查看今日待办；调用 query_tasks(mode='projects'|'board') 查看项目看板。\n"
         "- 全局检索：unified_search 统一覆盖 notes / todos / tasks / memories（自动语义或关键词检索，并支持 note_group_id / memory_tier / tag 过滤）。\n"
-        "- 笔记：list_notes（可传 include_groups=True 获取分组树）/ get_note / manage_note / manage_note_group。\n"
+        "- 笔记：list_notes（可传 include_groups=True 获取分组树）/ get_note（附带公开分享状态 share）/ manage_note（create|update|delete|share|unshare）/ manage_note_group。\n"
         "- 待办：list_todos（传 todo_id 查单条，传 include_lists=True 附带清单）/ manage_todo / manage_todo_list / manage_todo_subtask（支持 titles 批量加子任务）。\n"
         "- 任务看板：query_tasks（mode=projects|board|list|detail）/ manage_task（create|update|move|delete）/ manage_task_project / manage_task_column / manage_task_subtask；所有项目/任务/泳道参数均同时支持 UUID 与可读标识（如项目 Key 'MEOW'、任务编号 'MEOW-3'、泳道名 '评审中'）。\n"
         "- 记忆：get_memory_context / list_memories（传 memory_id 查单条）/ manage_memory（add|update|delete）/ promote_memory（提炼升级并保留溯源）。\n"
@@ -288,16 +290,19 @@ async def list_notes(
 
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_note(note_id: str) -> dict[str, Any]:
-    """按 ID 获取指定笔记的完整 Markdown 正文与元数据。"""
+    """按 ID 获取指定笔记的完整 Markdown 正文、元数据及公开分享配置 share（若已配置）。"""
     actor = _require_actor("notes:read")
     async with _mcp_session() as db:
         note = await notes_service.get_note(db, actor.tenant_id, note_id)
-        return note.model_dump(mode="json")
+        share = await note_shares_service.get_note_share(db, actor.tenant_id, note_id)
+        payload = note.model_dump(mode="json")
+        payload["share"] = share.model_dump(mode="json") if share else None
+        return payload
 
 
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
 async def manage_note(
-    action: Literal["create", "update", "delete"],
+    action: Literal["create", "update", "delete", "share", "unshare"],
     note_id: str | None = None,
     title: str | None = None,
     content: str | None = None,
@@ -305,8 +310,12 @@ async def manage_note(
     group_id: str | None = None,
     tags: list[str] | None = None,
     is_pinned: bool | None = None,
+    expires_in_days: int | None = None,
+    password: str | None = None,
+    show_author: bool | None = None,
+    regenerate_token: bool = False,
 ) -> dict[str, Any]:
-    """创建、更新或软删除笔记：action='create' 新建（需 title）；'update' 更新（需 note_id，支持 append_content 末尾追加，传 group_id=\"\" 移回根目录）；'delete' 软删除入回收站（需 note_id）。"""
+    """创建、更新、软删除或公开分享笔记：action='create' 新建（需 title）；'update' 更新（需 note_id，支持 append_content 追加，传 group_id=\"\" 移回根目录）；'delete' 软删除入回收站；'share' 开启或更新免登录公开只读分享链接（返回 share_path，可选 expires_in_days/password/show_author/regenerate_token）；'unshare' 关闭公开分享。"""
     actor = _require_actor("notes:write")
     async with _mcp_session() as db:
         if action == "create":
@@ -328,6 +337,25 @@ async def manage_note(
 
         if not note_id:
             raise ToolError(f"action='{action}' 必须提供 note_id")
+
+        if action == "share":
+            share_fields: dict[str, Any] = {"is_enabled": True, "regenerate_token": regenerate_token}
+            if expires_in_days is not None:
+                share_fields["expires_in_days"] = expires_in_days
+            if password is not None:
+                share_fields["password"] = password
+            if show_author is not None:
+                share_fields["show_author"] = show_author
+            share = await note_shares_service.upsert_note_share(
+                db, actor, note_id, NoteShareUpdate(**share_fields)
+            )
+            return share.model_dump(mode="json")
+
+        if action == "unshare":
+            share = await note_shares_service.upsert_note_share(
+                db, actor, note_id, NoteShareUpdate(is_enabled=False)
+            )
+            return share.model_dump(mode="json")
 
         if action == "update":
             fields: dict[str, Any] = {}

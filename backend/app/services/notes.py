@@ -9,8 +9,8 @@ from fastapi import HTTPException, status
 from sqlalchemy import asc, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import utcnow
-from app.models.models import Note, NoteGroup
+from app.core.database import ensure_utc, utcnow
+from app.models.models import Note, NoteGroup, NoteShare
 from app.schemas.notes import (
     NoteCreate,
     NoteGroupCreate,
@@ -84,7 +84,7 @@ def make_excerpt(content: str, max_len: int = 160) -> str:
     return compact[: max_len - 1] + "…"
 
 
-def to_note_summary(note: Note) -> NoteSummaryOut:
+def to_note_summary(note: Note, is_shared: bool = False) -> NoteSummaryOut:
     return NoteSummaryOut(
         id=note.id,
         group_id=note.group_id,
@@ -93,6 +93,7 @@ def to_note_summary(note: Note) -> NoteSummaryOut:
         excerpt=make_excerpt(note.content),
         tags=list(note.tags or []),
         is_pinned=note.is_pinned,
+        is_shared=is_shared,
         source_type=note.source_type,
         source_label=note.source_label,
         created_at=note.created_at,
@@ -100,7 +101,7 @@ def to_note_summary(note: Note) -> NoteSummaryOut:
     )
 
 
-def to_note_out(note: Note) -> NoteOut:
+def to_note_out(note: Note, is_shared: bool = False) -> NoteOut:
     return NoteOut(
         id=note.id,
         group_id=note.group_id,
@@ -109,11 +110,33 @@ def to_note_out(note: Note) -> NoteOut:
         content=note.content,
         tags=list(note.tags or []),
         is_pinned=note.is_pinned,
+        is_shared=is_shared,
         source_type=note.source_type,
         source_label=note.source_label,
         created_at=note.created_at,
         updated_at=note.updated_at,
     )
+
+
+async def _load_active_shared_note_ids(
+    db: AsyncSession, tenant_id: str, note_ids: list[str]
+) -> set[str]:
+    if not note_ids:
+        return set()
+    now = utcnow()
+    res = await db.execute(
+        select(NoteShare.note_id, NoteShare.expires_at).where(
+            NoteShare.tenant_id == tenant_id,
+            NoteShare.note_id.in_(note_ids),
+            NoteShare.is_enabled.is_(True),
+        )
+    )
+    active: set[str] = set()
+    for nid, exp in res.all():
+        exp_utc = ensure_utc(exp)
+        if exp_utc is None or exp_utc > now:
+            active.add(nid)
+    return active
 
 
 async def _ensure_group_exists(db: AsyncSession, tenant_id: str, group_id: str) -> NoteGroup:
@@ -336,7 +359,11 @@ async def list_notes_page(
         res = await db.execute(
             select(Note).where(*conditions).order_by(*order_by).limit(limit).offset(offset)
         )
-        items = [to_note_summary(n) for n in res.scalars().all()]
+        sliced_rows = list(res.scalars().all())
+        shared_ids = await _load_active_shared_note_ids(
+            db, tenant_id, [n.id for n in sliced_rows]
+        )
+        items = [to_note_summary(n, is_shared=(n.id in shared_ids)) for n in sliced_rows]
         return NotePageOut(
             items=items,
             total=total,
@@ -363,7 +390,8 @@ async def list_notes_page(
 
     total = len(notes)
     sliced = notes[offset : offset + limit]
-    items = [to_note_summary(n) for n in sliced]
+    shared_ids = await _load_active_shared_note_ids(db, tenant_id, [n.id for n in sliced])
+    items = [to_note_summary(n, is_shared=(n.id in shared_ids)) for n in sliced]
     return NotePageOut(
         items=items,
         total=total,
@@ -407,7 +435,8 @@ async def get_note(db: AsyncSession, tenant_id: str, note_id: str) -> NoteOut:
     note = res.scalar_one_or_none()
     if note is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="笔记不存在")
-    return to_note_out(note)
+    shared_ids = await _load_active_shared_note_ids(db, tenant_id, [note.id])
+    return to_note_out(note, is_shared=(note.id in shared_ids))
 
 
 async def create_note(db: AsyncSession, actor: ActorContext, data: NoteCreate) -> NoteOut:

@@ -66,6 +66,7 @@ class NoteSummaryOut(BaseModel):
     excerpt: str
     tags: list[str]
     is_pinned: bool
+    is_shared: bool = False
     source_type: str
     source_label: str | None
     created_at: datetime
@@ -80,6 +81,7 @@ class NoteOut(BaseModel):
     content: str
     tags: list[str]
     is_pinned: bool
+    is_shared: bool = False
     source_type: str
     source_label: str | None
     created_at: datetime

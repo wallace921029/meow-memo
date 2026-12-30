@@ -60,6 +60,7 @@ export interface NoteSummary {
   excerpt: string;
   tags: string[];
   is_pinned: boolean;
+  is_shared?: boolean;
   source_type: string;
   source_label: string | null;
   created_at: string;
@@ -68,6 +69,35 @@ export interface NoteSummary {
 
 export interface Note extends Omit<NoteSummary, "excerpt"> {
   content: string;
+}
+
+export interface NoteShare {
+  id: string;
+  note_id: string;
+  note_title: string;
+  share_token: string;
+  share_path: string;
+  is_enabled: boolean;
+  has_password: boolean;
+  expires_at: string | null;
+  is_expired: boolean;
+  show_author: boolean;
+  view_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicNoteShare {
+  share_token: string;
+  requires_password: boolean;
+  title: string;
+  content: string | null;
+  tags: string[];
+  updated_at: string | null;
+  view_count: number | null;
+  author_name: string | null;
+  author_avatar: AvatarPreset | null;
+  access_token?: string | null;
 }
 
 export type MemoryTier = "short" | "mid" | "long";

@@ -9,6 +9,7 @@ import {
   Crown,
   KeyRound,
   Palette,
+  Share2,
   Shield,
   Sparkles,
 } from "lucide-react";
@@ -19,7 +20,15 @@ import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-
 import { MobileBackButton } from "@/components/layout/mobile-back-button";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 
-type SettingsSection = "profile" | "appearance" | "embedding" | "mcp" | "audit" | "account" | "admin";
+type SettingsSection =
+  | "profile"
+  | "appearance"
+  | "shares"
+  | "embedding"
+  | "mcp"
+  | "audit"
+  | "account"
+  | "admin";
 
 interface SettingsGroup {
   title: string;
@@ -43,6 +52,7 @@ export default function SettingsPage() {
     {
       title: t("settings.groupFeatures"),
       sections: [
+        { id: "shares", label: t("settings.tabShares"), icon: Share2 },
         { id: "embedding", label: t("settings.tabEmbedding"), icon: Sparkles },
         { id: "mcp", label: t("settings.tabMcp"), icon: KeyRound },
       ],

@@ -21,6 +21,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
+  Globe,
   GripVertical,
   ListTree,
   MoreHorizontal,
@@ -30,6 +31,7 @@ import {
   Plus,
   Save,
   Search,
+  Share2,
   SlidersHorizontal,
   Trash2,
   Upload,
@@ -80,6 +82,7 @@ import {
   MarkdownSlashEditor,
   type EditorScrollSyncPayload,
 } from "@/components/notes/markdown-slash-editor";
+import { NoteShareDialog } from "@/components/notes/note-share-dialog";
 
 type EditorViewMode = "edit" | "split" | "preview";
 
@@ -343,6 +346,9 @@ export default function NotesPage() {
   const [groupDialogTargetId, setGroupDialogTargetId] = useState<string | null>(null);
   const [groupDialogName, setGroupDialogName] = useState("");
   const [deleteGroupTarget, setDeleteGroupTarget] = useState<NoteGroup | null>(null);
+  const [shareDialogNote, setShareDialogNote] = useState<{ id: string; title: string } | null>(
+    null,
+  );
 
   // Note quick-action dialogs (Move & Rename from sidebar ... menu)
   const [moveNoteTarget, setMoveNoteTarget] = useState<NoteSummary | null>(null);
@@ -1011,6 +1017,13 @@ export default function NotesPage() {
             side="right"
             className="min-w-0 flex-1 text-[13.5px] leading-6 md:text-[13px]"
           />
+          {n.is_shared && (
+            <SimpleTooltip content={t("notes.sharedBadge")} side="right">
+              <span className="shrink-0 text-emerald-500/85">
+                <Globe className="size-3" />
+              </span>
+            </SimpleTooltip>
+          )}
           {n.source_type === "mcp" && (
             <SimpleTooltip
               content={t("notes.aiTooltip", { label: n.source_label || "MCP" })}
@@ -1050,6 +1063,10 @@ export default function NotesPage() {
               <DropdownMenuItem onClick={() => void handleTogglePinNote(n)}>
                 {n.is_pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
                 {n.is_pinned ? t("notes.unpinNote") : t("notes.pinNote")}
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => setShareDialogNote({ id: n.id, title: n.title })}>
+                <Share2 className="size-3.5" />
+                {t("notes.shareNote")}
               </DropdownMenuItem>
               <DropdownMenuItem onClick={() => void handleExportNoteById(n.id, n.title)}>
                 <Download className="size-3.5" />
@@ -1603,6 +1620,19 @@ export default function NotesPage() {
                         <FolderInput className="size-3.5" />
                         {t("notes.moveToGroupMenu")}
                       </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onClick={() => {
+                          if (activeNote) {
+                            setShareDialogNote({
+                              id: activeNote.id,
+                              title: title.trim() || activeNote.title,
+                            });
+                          }
+                        }}
+                      >
+                        <Share2 className="size-3.5" />
+                        {t("notes.shareNote")}
+                      </DropdownMenuItem>
                       <DropdownMenuItem onClick={() => void handleExportSingle()}>
                         <Download className="size-3.5" />
                         {t("notes.exportMd")}
@@ -1856,6 +1886,30 @@ export default function NotesPage() {
                         <Pin className="size-3.5" />
                       )}
                     </motion.span>
+                  </Button>
+                </SimpleTooltip>
+                <SimpleTooltip
+                  content={activeNote?.is_shared ? t("notes.sharedBadge") : t("notes.shareNote")}
+                  side="bottom"
+                >
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    className={`rounded-xl transition-colors ${
+                      activeNote?.is_shared
+                        ? "bg-emerald-500/12 text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-400"
+                        : "text-muted-foreground"
+                    }`}
+                    onClick={() => {
+                      if (activeNote) {
+                        setShareDialogNote({
+                          id: activeNote.id,
+                          title: title.trim() || activeNote.title,
+                        });
+                      }
+                    }}
+                  >
+                    <Share2 className="size-3.5" />
                   </Button>
                 </SimpleTooltip>
                 <SimpleTooltip content={t("notes.exportMd")} side="bottom">
@@ -2429,6 +2483,21 @@ export default function NotesPage() {
         destructive
         onConfirm={() => {
           if (deleteGroupTarget) void handleDeleteGroup(deleteGroupTarget);
+        }}
+      />
+
+      <NoteShareDialog
+        open={Boolean(shareDialogNote)}
+        onOpenChange={(open) => !open && setShareDialogNote(null)}
+        noteId={shareDialogNote?.id ?? null}
+        noteTitle={shareDialogNote?.title ?? ""}
+        onShareStatusChanged={(nid, isSharedActive) => {
+          setNotes((prev) =>
+            prev.map((item) => (item.id === nid ? { ...item, is_shared: isSharedActive } : item)),
+          );
+          setActiveNote((prev) =>
+            prev && prev.id === nid ? { ...prev, is_shared: isSharedActive } : prev,
+          );
         }}
       />
     </div>

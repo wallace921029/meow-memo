@@ -149,6 +149,7 @@ const SIDEBAR_WIDTH_KEY = "meow_memo_sidebar_width";
 const DEFAULT_SIDEBAR_WIDTH = 264;
 const MIN_SIDEBAR_WIDTH = 200;
 const MAX_SIDEBAR_WIDTH = 440;
+const COMPACT_BRAND_WIDTH = 244;
 
 function readInitialSidebarWidth(): number {
   if (typeof window === "undefined") return DEFAULT_SIDEBAR_WIDTH;
@@ -392,13 +393,13 @@ export function AppShell() {
           }`}
         >
           {/* Brand + Global Search + Language & Theme Switch */}
-          <div className="flex items-center justify-between px-1 py-0.5">
-            <div className="flex items-center gap-1.5">
+          <div className="flex items-center justify-between gap-1 px-1 py-0.5">
+            <div className="flex min-w-0 items-center gap-1.5">
               <SimpleTooltip content={t("shell.collapseSidebar")} side="right">
                 <button
                   type="button"
                   onClick={toggleSidebar}
-                  className="group/logo relative flex size-7.5 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+                  className="group/logo relative flex size-7.5 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
                 >
                   <MeowLogo
                     size={25}
@@ -407,16 +408,18 @@ export function AppShell() {
                   <PanelLeftClose className="absolute size-4 scale-90 opacity-0 transition-all duration-150 group-hover/logo:scale-100 group-hover/logo:opacity-100" />
                 </button>
               </SimpleTooltip>
-              <button
-                type="button"
-                onClick={() => navigate("/notes")}
-                className="text-left text-[14.5px] font-bold tracking-tight transition-opacity hover:opacity-80"
-              >
-                Meow Memo
-              </button>
+              {sidebarWidth >= COMPACT_BRAND_WIDTH && (
+                <button
+                  type="button"
+                  onClick={() => navigate("/notes")}
+                  className="truncate whitespace-nowrap text-left text-[14.5px] font-bold tracking-tight transition-opacity hover:opacity-80"
+                >
+                  Meow Memo
+                </button>
+              )}
             </div>
 
-            <div className="flex items-center gap-0.5">
+            <div className="flex shrink-0 items-center gap-0.5">
               <SimpleTooltip content={t("shell.globalSearchShortcut")} side="bottom">
                 <motion.button
                   type="button"
