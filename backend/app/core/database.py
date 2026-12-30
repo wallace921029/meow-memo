@@ -84,6 +84,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 
 async def init_db(target_engine: AsyncEngine | None = None) -> None:
+    from app.core.note_images import ensure_file_placement
     from app.models.models import new_uuid
     from sqlalchemy import inspect, text
 
@@ -95,6 +96,8 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
         def _ensure_sqlite_compat_columns(sync_conn) -> None:
             inspector = inspect(sync_conn)
             tables = set(inspector.get_table_names())
+            if "file_assets" in tables:
+                ensure_file_placement(sync_conn)
             if "users" in tables:
                 cols = {c["name"] for c in inspector.get_columns("users")}
                 if "is_superadmin" not in cols:

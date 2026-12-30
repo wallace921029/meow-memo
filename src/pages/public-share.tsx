@@ -24,6 +24,8 @@ import { useTheme, type ThemePreference } from "@/context/theme-context";
 import type { LanguagePreference } from "@/i18n";
 import { useCopyText } from "@/hooks/use-copy-text";
 import type { PublicNoteShare } from "@/types/api";
+import { AttachmentList } from "@/components/files/attachment-list";
+import { markdownFiles } from "@/components/files/markdown-files";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { LiquidAurora } from "@/components/ui/liquid-aurora";
 import { MeowEmptyCat, MeowLogo } from "@/components/ui/meow-logo";
@@ -114,6 +116,10 @@ export default function PublicSharePage() {
   const [activeHeadingLine, setActiveHeadingLine] = useState<number | null>(null);
 
   const articleRef = useRef<HTMLDivElement | null>(null);
+  const fileRenderers = useMemo(
+    () => markdownFiles([...(data?.attachments ?? []), ...(data?.inline_images ?? [])]),
+    [data?.attachments, data?.inline_images],
+  );
 
   const loadShare = useCallback(async () => {
     if (!shareToken.trim()) {
@@ -434,6 +440,7 @@ export default function PublicSharePage() {
                   <ReactMarkdown
                     remarkPlugins={[remarkGfm, remarkFrontmatter]}
                     components={{
+                      ...fileRenderers,
                       h1: ({ node, ...props }) => (
                         <h1
                           data-source-line={node?.position?.start?.line}
@@ -481,6 +488,12 @@ export default function PublicSharePage() {
                   <p className="text-xs text-muted-foreground">{t("notes.noPreviewContent")}</p>
                 )}
               </div>
+              {Boolean(data.attachments?.length) && (
+                <section className="mt-8 space-y-3 border-t border-border/60 pt-5 print:hidden">
+                  <h2 className="text-sm font-semibold">{t("files.attachmentsTitle")}</h2>
+                  <AttachmentList files={data.attachments ?? []} />
+                </section>
+              )}
             </article>
 
             {/* Desktop Sticky Outline TOC */}

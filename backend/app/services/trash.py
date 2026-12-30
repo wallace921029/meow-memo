@@ -14,6 +14,7 @@ from app.services.embedding import (
     delete_item_embedding,
     sync_item_embedding,
 )
+from app.services.files import cleanup_storage_objects, delete_files_for_resources
 from app.services.notes import make_excerpt
 
 
@@ -293,9 +294,11 @@ async def permanently_delete_trash_item(
         if not item:
             raise HTTPException(status_code=404, detail="回收站中未找到该笔记")
         await delete_item_embedding(db, actor.tenant_id, "note", item.id)
+        objects = await delete_files_for_resources(db, actor.tenant_id, "note", [item.id])
         await db.delete(item)
         await record_audit(db, actor, "purge_note", "note", item_id, f"永久删除笔记「{item.title}」")
         await db.commit()
+        await cleanup_storage_objects(objects)
         return
 
     if resource_type == "memory":
@@ -340,9 +343,11 @@ async def permanently_delete_trash_item(
         item = res.scalar_one_or_none()
         if not item:
             raise HTTPException(status_code=404, detail="回收站中未找到该待办")
+        objects = await delete_files_for_resources(db, actor.tenant_id, "todo", [item.id])
         await db.delete(item)
         await record_audit(db, actor, "purge_todo", "todo", item_id, f"永久删除待办「{item.title}」")
         await db.commit()
+        await cleanup_storage_objects(objects)
         return
 
     if resource_type == "todo_list":
@@ -372,9 +377,11 @@ async def permanently_delete_trash_item(
         item = res.scalar_one_or_none()
         if not item:
             raise HTTPException(status_code=404, detail="回收站中未找到该任务")
+        objects = await delete_files_for_resources(db, actor.tenant_id, "task", [item.id])
         await db.delete(item)
         await record_audit(db, actor, "purge_task", "task", item_id, f"永久删除任务「{item.title}」")
         await db.commit()
+        await cleanup_storage_objects(objects)
         return
 
     if resource_type == "task_project":
@@ -388,11 +395,14 @@ async def permanently_delete_trash_item(
         item = res.scalar_one_or_none()
         if not item:
             raise HTTPException(status_code=404, detail="回收站中未找到该任务项目")
+        task_ids = list(await db.scalars(select(TaskItem.id).where(TaskItem.project_id == item.id)))
+        objects = await delete_files_for_resources(db, actor.tenant_id, "task", task_ids)
         await db.delete(item)
         await record_audit(
             db, actor, "purge_task_project", "task_project", item_id, f"永久删除任务项目「{item.name}」"
         )
         await db.commit()
+        await cleanup_storage_objects(objects)
         return
 
     raise HTTPException(status_code=400, detail="不支持的资源类型")
@@ -448,6 +458,10 @@ async def empty_trash(db: AsyncSession, actor: ActorContext) -> int:
     )
     task_project_ids = list(task_projects_res.scalars().all())
 
+    objects = await delete_files_for_resources(db, actor.tenant_id, "note", note_ids)
+    objects += await delete_files_for_resources(db, actor.tenant_id, "todo", todo_ids)
+    objects += await delete_files_for_resources(db, actor.tenant_id, "task", task_ids)
+
     await db.execute(
         delete(Note).where(Note.tenant_id == actor.tenant_id, Note.deleted_at.is_not(None))
     )
@@ -490,4 +504,5 @@ async def empty_trash(db: AsyncSession, actor: ActorContext) -> int:
     )
     await record_audit(db, actor, "empty_trash", "trash", None, f"清空回收站（共 {total} 项）")
     await db.commit()
+    await cleanup_storage_objects(objects)
     return total

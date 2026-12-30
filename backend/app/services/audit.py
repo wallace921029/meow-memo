@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.models import AuditLog
+from app.schemas.settings import AuditLogOut, AuditLogPageOut
 
 
 @dataclass
@@ -53,6 +54,13 @@ async def record_audit(
     return log
 
 
+def _audit_log_filters(tenant_id: str, actor_type: str | None):
+    filters = [AuditLog.tenant_id == tenant_id]
+    if actor_type in ("user", "mcp"):
+        filters.append(AuditLog.actor_type == actor_type)
+    return filters
+
+
 async def list_audit_logs(
     db: AsyncSession,
     tenant_id: str,
@@ -60,9 +68,32 @@ async def list_audit_logs(
     limit: int = 50,
     offset: int = 0,
 ) -> list[AuditLog]:
-    stmt = select(AuditLog).where(AuditLog.tenant_id == tenant_id)
-    if actor_type in ("user", "mcp"):
-        stmt = stmt.where(AuditLog.actor_type == actor_type)
-    stmt = stmt.order_by(desc(AuditLog.created_at)).limit(limit).offset(offset)
+    stmt = (
+        select(AuditLog)
+        .where(*_audit_log_filters(tenant_id, actor_type))
+        .order_by(desc(AuditLog.created_at), desc(AuditLog.id))
+        .limit(limit)
+        .offset(offset)
+    )
     result = await db.execute(stmt)
     return list(result.scalars().all())
+
+
+async def list_audit_logs_page(
+    db: AsyncSession,
+    tenant_id: str,
+    actor_type: str | None = None,
+    limit: int = 10,
+    offset: int = 0,
+) -> AuditLogPageOut:
+    total = await db.scalar(
+        select(func.count()).select_from(AuditLog).where(*_audit_log_filters(tenant_id, actor_type))
+    ) or 0
+    logs = await list_audit_logs(db, tenant_id, actor_type, limit, offset)
+    return AuditLogPageOut(
+        items=[AuditLogOut.model_validate(log) for log in logs],
+        total=total,
+        limit=limit,
+        offset=offset,
+        has_more=offset + len(logs) < total,
+    )

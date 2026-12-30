@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 from datetime import timedelta
+from urllib.parse import urlencode
 
 import jwt
 from fastapi import HTTPException, status
@@ -12,8 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.database import ensure_utc, utcnow
 from app.core.security import JWT_ALGORITHM, hash_password, verify_password
-from app.models.models import Note, NoteShare, User
-from app.schemas.note_shares import NoteShareOut, NoteShareUpdate, PublicShareOut
+from app.models.models import FileAsset, Note, NoteShare, User
+from app.schemas.note_shares import (
+    NoteShareOut,
+    NoteShareUpdate,
+    PublicShareAttachmentOut,
+    PublicShareOut,
+)
 from app.services.audit import ActorContext, record_audit
 from app.services.frontmatter import parse_frontmatter
 
@@ -31,7 +37,7 @@ def _password_fingerprint(password_hash: str | None) -> str:
     return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
 
 
-def _create_share_access_token(share: NoteShare) -> str:
+def _create_share_access_token(share: NoteShare, file_id: str | None = None) -> str:
     settings = get_settings()
     now = utcnow()
     payload = {
@@ -39,13 +45,16 @@ def _create_share_access_token(share: NoteShare) -> str:
         "tok": share.share_token,
         "ph": _password_fingerprint(share.password_hash),
         "type": "share_access",
+        "file_id": file_id,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(hours=SHARE_ACCESS_TTL_HOURS)).timestamp()),
     }
     return jwt.encode(payload, settings.app_secret_key, algorithm=JWT_ALGORITHM)
 
 
-def _verify_share_access_token(raw_token: str | None, share: NoteShare) -> bool:
+def _verify_share_access_token(
+    raw_token: str | None, share: NoteShare, file_id: str | None = None
+) -> bool:
     if not raw_token or not raw_token.strip():
         return False
     settings = get_settings()
@@ -57,6 +66,7 @@ def _verify_share_access_token(raw_token: str | None, share: NoteShare) -> bool:
         return False
     return (
         payload.get("type") == "share_access"
+        and payload.get("file_id") == file_id
         and payload.get("sub") == share.id
         and payload.get("tok") == share.share_token
         and payload.get("ph") == _password_fingerprint(share.password_hash)
@@ -266,12 +276,58 @@ async def _resolve_public_share_record(
     return share, note, author
 
 
-def _build_unlocked_public_out(
+async def _load_public_note_files(
+    db: AsyncSession, share: NoteShare, note: Note
+) -> tuple[list[PublicShareAttachmentOut], list[PublicShareAttachmentOut]]:
+    rows = list(
+        (
+            await db.execute(
+                select(FileAsset)
+                .where(
+                    FileAsset.tenant_id == note.tenant_id,
+                    FileAsset.resource_type == "note",
+                    FileAsset.resource_id == note.id,
+                    FileAsset.placement.in_(("attachment", "inline")),
+                )
+                .order_by(desc(FileAsset.created_at), FileAsset.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    attachments: list[PublicShareAttachmentOut] = []
+    inline_images: list[PublicShareAttachmentOut] = []
+    for asset in rows:
+        params: dict[str, str] = {"share_token": share.share_token}
+        if share.password_hash:
+            # A copied attachment URL must not unlock the entire note.
+            params["share_access"] = _create_share_access_token(share, file_id=asset.id)
+        base_url = f"/api/v1/files/{asset.id}/content?{urlencode(params)}"
+        dl_url = f"{base_url}&download=1"
+        target = inline_images if asset.placement == "inline" else attachments
+        target.append(
+            PublicShareAttachmentOut(
+                id=asset.id,
+                original_filename=asset.original_filename,
+                mime_type=asset.mime_type,
+                category=asset.category,
+                size_bytes=int(asset.size_bytes),
+                is_image=asset.category == "image",
+                url=base_url,
+                download_url=dl_url,
+            )
+        )
+    return attachments, inline_images
+
+
+async def _build_unlocked_public_out(
+    db: AsyncSession,
     share: NoteShare,
     note: Note,
     author: User | None,
     access_token: str | None = None,
 ) -> PublicShareOut:
+    attachments, inline_images = await _load_public_note_files(db, share, note)
     # Always strip YAML frontmatter so private metadata is never leaked publicly
     _, body = parse_frontmatter(note.content)
     clean_body = body.lstrip("\r\n")
@@ -292,6 +348,8 @@ def _build_unlocked_public_out(
         author_name=author_name,
         author_avatar=author_avatar,
         access_token=access_token,
+        attachments=attachments,
+        inline_images=inline_images,
     )
 
 
@@ -315,18 +373,17 @@ async def get_public_share(
 
     share.view_count = int(share.view_count or 0) + 1
     await db.commit()
-    return _build_unlocked_public_out(share, note, author)
+    return await _build_unlocked_public_out(db, share, note, author)
 
 
 async def verify_public_share_password(
     db: AsyncSession, share_token: str, password: str
 ) -> PublicShareOut:
     share, note, author = await _resolve_public_share_record(db, share_token)
-    if share.password_hash:
-        if not verify_password(password.strip(), share.password_hash):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="访问密码错误")
+    if share.password_hash and not verify_password(password.strip(), share.password_hash):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="访问密码错误")
 
     share.view_count = int(share.view_count or 0) + 1
     await db.commit()
     signed = _create_share_access_token(share) if share.password_hash else None
-    return _build_unlocked_public_out(share, note, author, access_token=signed)
+    return await _build_unlocked_public_out(db, share, note, author, access_token=signed)

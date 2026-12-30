@@ -35,6 +35,7 @@ import {
   Rows3,
   Table,
   Trash2,
+  UploadCloud,
   type LucideIcon,
 } from "lucide-react";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
@@ -605,6 +606,8 @@ export interface EditorScrollSyncPayload {
 }
 
 interface MarkdownSlashEditorProps {
+  inputRef?: MutableRefObject<HTMLTextAreaElement | null>;
+  onFiles?: (files: FileList) => void;
   value: string;
   onChange: (nextValue: string) => void;
   className?: string;
@@ -615,6 +618,8 @@ interface MarkdownSlashEditorProps {
 }
 
 export function MarkdownSlashEditor({
+  inputRef,
+  onFiles,
   value,
   onChange,
   className = "",
@@ -626,8 +631,13 @@ export function MarkdownSlashEditor({
   const { t } = useTranslation();
   const effectivePlaceholder = placeholder ?? t("editor.placeholder");
   const slashCommands = useMemo(() => createSlashCommands(t), [t]);
+  const [draggingFiles, setDraggingFiles] = useState(false);
   const textPaneRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const setInput = useCallback((element: HTMLTextAreaElement | null) => {
+    textareaRef.current = element;
+    if (inputRef) inputRef.current = element;
+  }, [inputRef]);
   const gutterRef = useRef<HTMLDivElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
   const blockMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1504,8 +1514,26 @@ export function MarkdownSlashEditor({
 
         {/* Markdown Textarea (left padding leaves clean room for the floating mini icon) */}
         <textarea
-          ref={textareaRef}
+          ref={setInput}
           value={value}
+          onPaste={(event) => {
+            if (!onFiles || !event.clipboardData.files.length) return;
+            event.preventDefault();
+            onFiles(event.clipboardData.files);
+          }}
+          onDragOver={(event) => {
+            if (!event.dataTransfer.types.includes("Files")) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = onFiles ? "copy" : "none";
+            if (onFiles) setDraggingFiles(true);
+          }}
+          onDragLeave={() => setDraggingFiles(false)}
+          onDrop={(event) => {
+            setDraggingFiles(false);
+            if (!event.dataTransfer.files.length) return;
+            event.preventDefault();
+            onFiles?.(event.dataTransfer.files);
+          }}
           onChange={(e) => {
             const next = e.target.value;
             onChange(next);
@@ -1522,6 +1550,15 @@ export function MarkdownSlashEditor({
           placeholder={effectivePlaceholder}
           className="h-full w-full resize-none bg-transparent pt-5 pr-4 pb-[calc(env(safe-area-inset-bottom)+24px)] pl-9 font-mono text-[14px] leading-7 break-words outline-none sm:pt-6 sm:pr-6 sm:pl-10 md:pb-6"
         />
+
+        {draggingFiles && (
+          <div className="pointer-events-none absolute inset-3 z-20 grid place-items-center rounded-2xl border-2 border-dashed border-primary/50 bg-card/75 backdrop-blur-sm">
+            <div className="flex flex-col items-center gap-2 px-3 text-center text-sm font-medium text-primary">
+              <UploadCloud className="size-7" />
+              {t("files.dropIntoEditor")}
+            </div>
+          </div>
+        )}
 
         {/* Floating Slash Command Popover */}
         <AnimatePresence>

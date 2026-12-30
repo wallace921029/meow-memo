@@ -22,6 +22,7 @@ export interface User extends UserProfile {
   storage_used_bytes?: number;
   storage_quota_bytes?: number | null;
   is_storage_unlimited?: boolean;
+  max_file_bytes?: number;
   created_at: string;
 }
 
@@ -32,6 +33,8 @@ export interface UserLevelTier {
   name_en: string;
   quota_gb: number | null;
   quota_bytes: number | null;
+  max_file_mb?: number;
+  max_file_bytes?: number;
   is_hidden?: boolean;
   is_unlimited?: boolean;
 }
@@ -41,6 +44,7 @@ export interface StorageBreakdown {
   todos_bytes: number;
   tasks_bytes: number;
   memories_bytes: number;
+  files_bytes?: number;
   embeddings_bytes: number;
 }
 
@@ -51,6 +55,8 @@ export interface UserStorageInfo {
   level_name_en: string;
   quota_gb: number | null;
   quota_bytes: number | null;
+  max_file_mb?: number;
+  max_file_bytes?: number;
   is_unlimited?: boolean;
   is_hidden_tier?: boolean;
   used_bytes: number;
@@ -226,6 +232,17 @@ export interface NoteShare {
   updated_at: string;
 }
 
+export interface PublicShareAttachment {
+  id: string;
+  original_filename: string;
+  mime_type: string;
+  category: FileCategory;
+  size_bytes: number;
+  is_image: boolean;
+  url: string;
+  download_url: string;
+}
+
 export interface PublicNoteShare {
   share_token: string;
   requires_password: boolean;
@@ -237,6 +254,53 @@ export interface PublicNoteShare {
   author_name: string | null;
   author_avatar: AvatarPreset | null;
   access_token?: string | null;
+  attachments?: PublicShareAttachment[];
+  inline_images?: PublicShareAttachment[];
+}
+
+export type FileResourceType = "note" | "todo" | "task";
+export type FileCategory = "image" | "document" | "media" | "archive" | "other";
+
+export interface FileAsset {
+  placement: "attachment" | "inline" | "unlinked";
+  id: string;
+  tenant_id: string;
+  uploaded_by_user_id: string | null;
+  uploader?: UserBrief | null;
+  resource_type: FileResourceType | null;
+  resource_id: string | null;
+  resource_title?: string | null;
+  original_filename: string;
+  mime_type: string;
+  extension: string;
+  category: FileCategory;
+  size_bytes: number;
+  sha256: string;
+  storage_backend: string;
+  is_image: boolean;
+  content_url: string;
+  signed_url: string;
+  download_url: string;
+  can_delete: boolean;
+  created_at: string;
+}
+
+export interface FileListSummary {
+  total_files: number;
+  total_bytes: number;
+  max_file_bytes: number;
+  max_file_mb: number;
+  storage_backend: string;
+}
+
+export interface FileListPage {
+  items: FileAsset[];
+  inline_images: FileAsset[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  summary: FileListSummary;
 }
 
 export type MemoryTier = "short" | "mid" | "long";
@@ -552,4 +616,12 @@ export interface AuditLog {
   resource_id: string | null;
   summary: string;
   created_at: string;
+}
+
+export interface AuditLogPage {
+  items: AuditLog[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
 }

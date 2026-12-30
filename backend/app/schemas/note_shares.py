@@ -42,6 +42,17 @@ class PublicShareVerifyRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class PublicShareAttachmentOut(BaseModel):
+    id: str
+    original_filename: str
+    mime_type: str
+    category: str
+    size_bytes: int
+    is_image: bool
+    url: str
+    download_url: str
+
+
 class PublicShareOut(BaseModel):
     share_token: str
     requires_password: bool
@@ -53,3 +64,5 @@ class PublicShareOut(BaseModel):
     author_name: str | None = None
     author_avatar: str | None = None
     access_token: str | None = None
+    attachments: list[PublicShareAttachmentOut] = Field(default_factory=list)
+    inline_images: list[PublicShareAttachmentOut] = Field(default_factory=list)

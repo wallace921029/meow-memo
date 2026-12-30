@@ -1,17 +1,33 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { Bot, User as UserIcon } from "lucide-react";
-import type { AuditLog } from "@/types/api";
-import { useSettingsData } from "./use-settings-data";
+import { SettingsPagination } from "@/components/settings/settings-pagination";
+import { api, getApiError } from "@/lib/api";
+import type { AuditLogPage } from "@/types/api";
+
+const PAGE_SIZE = 10;
 
 export default function AuditPage() {
   const { t } = useTranslation();
-  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [auditFilter, setAuditFilter] = useState<"all" | "mcp" | "user">("all");
+  const [page, setPage] = useState(1);
+  const [result, setResult] = useState<{ url: string; data?: AuditLogPage; error?: string }>();
 
   const filter = auditFilter === "all" ? "" : `&actor_type=${auditFilter}`;
-  useSettingsData<AuditLog[]>(`/audit-logs?limit=100${filter}`, setAuditLogs);
+  const url = `/audit-logs/page?limit=${PAGE_SIZE}&offset=${(page - 1) * PAGE_SIZE}${filter}`;
+  const { data, error } = result?.url === url ? result : {};
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api
+      .get<AuditLogPage>(url, { signal: controller.signal })
+      .then(({ data }) => setResult({ url, data }))
+      .catch((err) => {
+        if (!controller.signal.aborted) setResult({ url, error: getApiError(err) });
+      });
+    return () => controller.abort();
+  }, [url]);
 
   return (
     <div className="space-y-5">
@@ -31,7 +47,10 @@ export default function AuditPage() {
             <button
               key={item.id}
               type="button"
-              onClick={() => setAuditFilter(item.id)}
+              onClick={() => {
+                setAuditFilter(item.id);
+                setPage(1);
+              }}
               className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
                 auditFilter === item.id
                   ? "bg-card text-foreground shadow-2xs"
@@ -45,12 +64,16 @@ export default function AuditPage() {
       </div>
 
       <div className="space-y-2">
-        {auditLogs.length === 0 ? (
+        {!data ? (
+          <div className="py-12 text-center text-xs text-muted-foreground">
+            {error || t("common.loading")}
+          </div>
+        ) : data.items.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-border p-10 text-center text-xs text-muted-foreground">
             {t("settings.auditEmpty")}
           </div>
         ) : (
-          auditLogs.map((log) => (
+          data.items.map((log) => (
             <div
               key={log.id}
               className="flex flex-col justify-between gap-1.5 rounded-xl border border-border/70 bg-secondary/50 px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:gap-3"
@@ -79,6 +102,15 @@ export default function AuditPage() {
           ))
         )}
       </div>
+      {data && (
+        <SettingsPagination
+          page={page}
+          pageSize={data.limit}
+          total={data.total}
+          rangeKey="settings.auditPaginationRange"
+          onPageChange={setPage}
+        />
+      )}
     </div>
   );
 }

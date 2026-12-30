@@ -142,6 +142,7 @@ export function StorageOverviewCard() {
     { key: "notes", label: t("nav.notes"), bytes: info.breakdown.notes_bytes },
     { key: "todos", label: t("nav.todos"), bytes: info.breakdown.todos_bytes },
     { key: "tasks", label: t("nav.tasks"), bytes: info.breakdown.tasks_bytes },
+    { key: "files", label: t("files.storageLabel"), bytes: info.breakdown.files_bytes },
     { key: "memories", label: t("nav.memories"), bytes: info.breakdown.memories_bytes },
     {
       key: "embeddings",
@@ -177,11 +178,11 @@ export function StorageOverviewCard() {
       />
 
       {/* Usage Breakdown */}
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
         {breakdownItems.map((item) => (
           <div
             key={item.key}
-            className="rounded-2xl border border-border/60 bg-secondary/45 px-3 py-2 last:col-span-2 sm:last:col-span-1"
+            className="rounded-2xl border border-border/60 bg-secondary/45 px-3 py-2"
           >
             <div className="text-[11px] text-muted-foreground">{item.label}</div>
             <div className="mt-0.5 font-mono text-xs font-semibold text-foreground tabular-nums">
@@ -229,6 +230,9 @@ export function StorageOverviewCard() {
                   <div className="mt-0.5 font-mono text-[11.5px] font-medium text-primary">
                     {tier.quotaGb} GB
                   </div>
+                  <p className="mt-1 text-[10px] text-muted-foreground">
+                    {t("files.maxPerFileHint", { maxMb: tier.maxFileMb })}
+                  </p>
                 </div>
               </div>
             );

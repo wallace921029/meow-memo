@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.models import (
     EmbeddingRecord,
+    FileAsset,
     Memory,
     Note,
     NoteGroup,
@@ -20,6 +21,7 @@ from app.models.models import (
     User,
 )
 
+MIB = 1024 * 1024
 GIB = 1024 * 1024 * 1024
 
 
@@ -31,6 +33,8 @@ class UserLevelSpec:
     name_en: str
     quota_gb: int | None
     quota_bytes: int | None
+    max_file_mb: int = 20
+    max_file_bytes: int = 20 * MIB
     is_hidden: bool = False
 
     @property
@@ -46,6 +50,8 @@ USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
         name_en="Loaf Kitten",
         quota_gb=1,
         quota_bytes=1 * GIB,
+        max_file_mb=20,
+        max_file_bytes=20 * MIB,
     ),
     2: UserLevelSpec(
         level=2,
@@ -54,6 +60,8 @@ USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
         name_en="Kneading Cat",
         quota_gb=5,
         quota_bytes=5 * GIB,
+        max_file_mb=50,
+        max_file_bytes=50 * MIB,
     ),
     3: UserLevelSpec(
         level=3,
@@ -62,6 +70,8 @@ USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
         name_en="Purring Cat",
         quota_gb=10,
         quota_bytes=10 * GIB,
+        max_file_mb=100,
+        max_file_bytes=100 * MIB,
     ),
     4: UserLevelSpec(
         level=4,
@@ -70,6 +80,8 @@ USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
         name_en="Belly-Up Cat",
         quota_gb=50,
         quota_bytes=50 * GIB,
+        max_file_mb=200,
+        max_file_bytes=200 * MIB,
     ),
     5: UserLevelSpec(
         level=5,
@@ -78,6 +90,8 @@ USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
         name_en="Cosmic Tabby",
         quota_gb=100,
         quota_bytes=100 * GIB,
+        max_file_mb=500,
+        max_file_bytes=500 * MIB,
     ),
     6: UserLevelSpec(
         level=6,
@@ -86,6 +100,8 @@ USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
         name_en="Meow Creator",
         quota_gb=None,
         quota_bytes=None,
+        max_file_mb=1024,
+        max_file_bytes=1024 * MIB,
         is_hidden=True,
     ),
 }
@@ -123,6 +139,7 @@ class StorageBreakdown:
     todos_bytes: int = 0
     tasks_bytes: int = 0
     memories_bytes: int = 0
+    files_bytes: int = 0
     embeddings_bytes: int = 0
 
     @property
@@ -132,6 +149,7 @@ class StorageBreakdown:
             + self.todos_bytes
             + self.tasks_bytes
             + self.memories_bytes
+            + self.files_bytes
             + self.embeddings_bytes
         )
 
@@ -240,6 +258,15 @@ async def compute_bulk_storage_breakdowns(
         .where(Memory.tenant_id.in_(tenant_ids))
         .group_by(Memory.tenant_id),
         "memories_bytes",
+    )
+    await _accumulate(
+        select(
+            FileAsset.tenant_id,
+            func.coalesce(func.sum(FileAsset.size_bytes), 0),
+        )
+        .where(FileAsset.tenant_id.in_(tenant_ids))
+        .group_by(FileAsset.tenant_id),
+        "files_bytes",
     )
     await _accumulate(
         select(

@@ -12,6 +12,36 @@
 
 详细产品与技术设计见 [docs/v1-design.md](docs/v1-design.md)。
 
+## 文件与附件
+
+在笔记中使用「插入图片」、粘贴或拖入图片会生成 Markdown 插图，正文图片不计入附件数。通过「附件」面板上传的图片会保留为附件，插入正文并保存后转为正文图片。拖入其他文件会添加附件并插入下载链接。
+
+公开分享包含已保存的正文图片和所有附件。附件上传和删除立即生效，设有密码的分享需要先解锁。移除正文中的图片并保存后，该图不再随笔记公开分享。未被正文引用的图片仍占用空间，可在「文件管理」中清理。
+
+待办和任务详情支持添加、预览及下载附件。新建时选择的文件会在记录保存后上传。已有记录的附件独立保存。只读协作者可以查看和下载，编辑者可以上传和删除。文件计入资源所有者的存储空间，单文件上限也按所有者等级计算。
+
+| 等级 | Lv.1 | Lv.2 | Lv.3 | Lv.4 | Lv.5 | Lv.6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 单文件上限 | 20 MB | 50 MB | 100 MB | 200 MB | 500 MB | 1024 MB |
+
+「设置 → 文件管理」可以按模块、类型和文件名查找图片和附件，查看占用或永久删除。删除文件会使原有链接失效。移入回收站会保留附件并继续占用配额，永久删除记录时一并清理。
+
+### 配置存储
+
+在 `backend/.env` 中配置，修改后重启后端。默认使用 `STORAGE_BACKEND=local`，从 `backend` 启动时，文件保存在 `backend/data/uploads`。可用 `STORAGE_LOCAL_DIR` 指向持久化目录。备份和迁移时要同时保留数据库及实际文件。
+
+使用远程存储时，创建私有桶，按 [backend/.env.example](backend/.env.example) 设置 `S3_BUCKET`、`S3_ACCESS_KEY_ID`、`S3_SECRET_ACCESS_KEY` 和可选的 `S3_PREFIX`。后端需要有权读、写和删除该前缀下的对象。
+
+| 存储 | `STORAGE_BACKEND` | `S3_ENDPOINT_URL` | `S3_REGION` | `S3_FORCE_PATH_STYLE` |
+| --- | --- | --- | --- | --- |
+| AWS S3 | `s3` | 留空 | 桶所在区域 | `false` |
+| MinIO | `s3` | 例如 `http://127.0.0.1:9000` | 服务配置的区域 | `true` |
+| [阿里云 OSS](https://www.alibabacloud.com/help/en/oss/developer-reference/use-aws-sdks-to-access-oss) | `oss` | 例如 `https://s3.oss-cn-hangzhou.aliyuncs.com` | `cn-hangzhou` | `false` |
+| [Cloudflare R2](https://developers.cloudflare.com/r2/api/s3/api/) | `r2` | `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` | `auto` | `true` |
+
+- 本地与远程之间切换只改变新文件的写入位置。保留原目录和远程配置才能继续访问旧文件。所有远程文件共用一套 S3 配置，更换远程桶、服务商或前缀前，需先按原对象键迁移文件。
+- 生产环境请更换默认 `APP_SECRET_KEY`，使用 HTTPS，并为反向代理设置足够的请求体上限和上传超时。应用通过后端提供文件，请勿把上传目录公开映射成静态站点。私有预览和下载链接签名有效期为 15 分钟，避免记录含签名或分享凭证的查询参数。
+
 ## 快速启动
 
 ### 一键启动（本地默认 SQLite）

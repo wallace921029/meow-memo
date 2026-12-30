@@ -3,7 +3,6 @@ import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import {
   Check,
-  ChevronLeft,
   ChevronRight,
   Crown,
   HardDrive,
@@ -17,18 +16,8 @@ import { cn } from "cn";
 import { api, getApiError } from "@/lib/api";
 import { useAuth } from "@/context/auth-context";
 import { USER_LEVELS, formatBytes, getUserLevelMeta } from "@/lib/user-levels";
-import { Button } from "@/components/ui/button";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { Input } from "@/components/ui/input";
-import {
-  Pagination,
-  PaginationContent,
-  PaginationEllipsis,
-  PaginationItem,
-  PaginationLink,
-  PaginationNext,
-  PaginationPrevious,
-} from "@/components/ui/pagination";
 import {
   Select,
   SelectContent,
@@ -54,24 +43,11 @@ import {
 } from "@/components/ui/table";
 import { toast } from "@/components/ui/toast";
 import { CatPawLevelIcon } from "@/components/settings/cat-paw-icon";
+import { SettingsPagination } from "@/components/settings/settings-pagination";
 import { UserLevelBadge } from "@/components/settings/user-level-badge";
 import type { AdminUserItem, AdminUsersPage, AdminUsersSummary } from "@/types/api";
 
 const PAGE_SIZE = 10;
-
-function getPaginationPages(current: number, totalPages: number): Array<number | "ellipsis"> {
-  if (totalPages <= 7) {
-    return Array.from({ length: totalPages }, (_, i) => i + 1);
-  }
-  const pages: Array<number | "ellipsis"> = [1];
-  const start = Math.max(2, current - 1);
-  const end = Math.min(totalPages - 1, current + 1);
-  if (start > 2) pages.push("ellipsis");
-  for (let p = start; p <= end; p++) pages.push(p);
-  if (end < totalPages - 1) pages.push("ellipsis");
-  pages.push(totalPages);
-  return pages;
-}
 
 function getStorageDisplay(u: AdminUserItem) {
   const levelMeta = getUserLevelMeta(u.level);
@@ -142,8 +118,6 @@ export default function UsersAdminPage() {
     void loadUsers();
   }, [loadUsers]);
 
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const paginationPages = getPaginationPages(page, totalPages);
   const selectedUser = selectedUserId
     ? users.find((item) => item.id === selectedUserId) ?? null
     : null;
@@ -417,6 +391,7 @@ export default function UsersAdminPage() {
                     `${t("nav.todos")}: ${formatBytes(u.breakdown.todos_bytes)}`,
                     `${t("nav.tasks")}: ${formatBytes(u.breakdown.tasks_bytes)}`,
                     `${t("nav.memories")}: ${formatBytes(u.breakdown.memories_bytes)}`,
+                    `${t("files.storageLabel")}: ${formatBytes(u.breakdown.files_bytes)}`,
                     `${t("levels.breakdownEmbeddings")}: ${formatBytes(u.breakdown.embeddings_bytes)}`,
                   ].join(" · ");
 
@@ -531,103 +506,14 @@ export default function UsersAdminPage() {
           </Table>
         </div>
 
-        {/* Pagination Footer */}
-        {!loading && total > 0 && (
-          <div className="flex flex-col items-center justify-between gap-2.5 border-t border-border/60 bg-secondary/25 px-3.5 py-3 sm:flex-row sm:px-4">
-            <span className="text-center text-xs text-muted-foreground tabular-nums sm:text-left">
-              {t("levels.paginationRange", {
-                start: (page - 1) * PAGE_SIZE + 1,
-                end: Math.min(page * PAGE_SIZE, total),
-                total,
-              })}
-            </span>
-
-            {totalPages > 1 && (
-              <>
-                {/* Compact Mobile Pagination */}
-                <div className="flex w-full items-center justify-between gap-2 sm:hidden">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={page <= 1}
-                    onClick={() => setPage((p) => Math.max(1, p - 1))}
-                    className="h-9 rounded-xl px-3 text-xs"
-                  >
-                    <ChevronLeft className="mr-1 size-3.5" />
-                    {t("todos.paginationPrev")}
-                  </Button>
-                  <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                    {t("levels.pageIndicator", { page, total: totalPages })}
-                  </span>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={page >= totalPages}
-                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                    className="h-9 rounded-xl px-3 text-xs"
-                  >
-                    {t("todos.paginationNext")}
-                    <ChevronRight className="ml-1 size-3.5" />
-                  </Button>
-                </div>
-
-                {/* Desktop Pagination */}
-                <Pagination className="mx-0 hidden w-auto sm:flex">
-                  <PaginationContent>
-                    <PaginationItem>
-                      <PaginationPrevious
-                        href={`#page-${Math.max(1, page - 1)}`}
-                        text={t("todos.paginationPrev")}
-                        aria-disabled={page <= 1}
-                        tabIndex={page <= 1 ? -1 : undefined}
-                        className={page <= 1 ? "pointer-events-none opacity-45" : undefined}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          if (page > 1) setPage(page - 1);
-                        }}
-                      />
-                    </PaginationItem>
-                    {paginationPages.map((p, idx) =>
-                      p === "ellipsis" ? (
-                        <PaginationItem key={`ellipsis-${idx}`}>
-                          <PaginationEllipsis />
-                        </PaginationItem>
-                      ) : (
-                        <PaginationItem key={p}>
-                          <PaginationLink
-                            href={`#page-${p}`}
-                            isActive={p === page}
-                            className="tabular-nums"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              setPage(p);
-                            }}
-                          >
-                            {p}
-                          </PaginationLink>
-                        </PaginationItem>
-                      ),
-                    )}
-                    <PaginationItem>
-                      <PaginationNext
-                        href={`#page-${Math.min(totalPages, page + 1)}`}
-                        text={t("todos.paginationNext")}
-                        aria-disabled={page >= totalPages}
-                        tabIndex={page >= totalPages ? -1 : undefined}
-                        className={page >= totalPages ? "pointer-events-none opacity-45" : undefined}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          if (page < totalPages) setPage(page + 1);
-                        }}
-                      />
-                    </PaginationItem>
-                  </PaginationContent>
-                </Pagination>
-              </>
-            )}
-          </div>
+        {!loading && (
+          <SettingsPagination
+            page={page}
+            pageSize={PAGE_SIZE}
+            total={total}
+            rangeKey="levels.paginationRange"
+            onPageChange={setPage}
+          />
         )}
       </div>
 
@@ -660,6 +546,7 @@ export default function UsersAdminPage() {
                   label: t("nav.memories"),
                   bytes: selectedUser.breakdown.memories_bytes,
                 },
+                { key: "files", label: t("files.storageLabel"), bytes: selectedUser.breakdown.files_bytes },
                 {
                   key: "embeddings",
                   label: t("levels.breakdownEmbeddings"),
@@ -731,7 +618,7 @@ export default function UsersAdminPage() {
                         {breakdownItems.map((item) => (
                           <div
                             key={item.key}
-                            className="flex items-center justify-between rounded-xl border border-border/60 bg-secondary/35 px-3 py-2 text-xs last:col-span-2"
+                            className="flex items-center justify-between rounded-xl border border-border/60 bg-secondary/35 px-3 py-2 text-xs"
                           >
                             <span className="text-muted-foreground">{item.label}</span>
                             <span className="font-mono font-semibold text-foreground tabular-nums">

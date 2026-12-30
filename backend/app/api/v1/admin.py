@@ -50,6 +50,7 @@ def _to_admin_user_out(u: User, breakdown: StorageBreakdown) -> AdminUserOut:
             todos_bytes=breakdown.todos_bytes,
             tasks_bytes=breakdown.tasks_bytes,
             memories_bytes=breakdown.memories_bytes,
+            files_bytes=breakdown.files_bytes,
             embeddings_bytes=breakdown.embeddings_bytes,
         ),
         created_at=u.created_at,

@@ -15,6 +15,8 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { AttachmentPanel } from "@/components/files/attachment-panel";
+import { useAttachments } from "@/components/files/use-attachments";
 import { LinkedNotePicker } from "@/components/memories/linked-note-picker";
 import { getListDotClass, getListDotStyle } from "@/components/todos/todo-editor";
 import { CatAvatar } from "@/components/ui/cat-avatar";
@@ -187,6 +189,7 @@ export function TaskEditor({
   }, [projectId]);
 
   const isReadOnly = myRole === "viewer" || task?.my_role === "viewer";
+  const attachments = useAttachments("task", task?.id, myRole === "editor");
   const selectedAssignee = projectMembers.find((m) => m.id === assigneeUserId) ?? null;
 
   const todayStr = dayjs().format("YYYY-MM-DD");
@@ -249,7 +252,7 @@ export function TaskEditor({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving || !title.trim()) return;
+    if (isReadOnly || saving || attachments.progress !== null || !title.trim()) return;
     const form = event.currentTarget;
     const parsedTags = tags
       .split(/[,，]/)
@@ -286,6 +289,7 @@ export function TaskEditor({
           linked_note_id: linkedNoteId || null,
           subtasks: draftSubtasks,
         });
+        await attachments.saveDrafts(res.data.id);
         toast.add({ title: t("tasks.createdToast", { key: res.data.issue_key }), type: "success" });
       }
       if (form.isConnected) onSaved();
@@ -300,8 +304,8 @@ export function TaskEditor({
     ? `${task.issue_key} · ${t("tasks.editDialogTitle")}`
     : t("tasks.createDialogTitle");
 
-  const saveButton = (
-    <Button type="submit" className="rounded-xl px-4" disabled={saving || !title.trim()}>
+  const saveButton = isReadOnly ? null : (
+    <Button type="submit" className="rounded-xl px-4" disabled={saving || attachments.progress !== null || !title.trim()}>
       {saving ? t("common.saving") : t("common.save")}
     </Button>
   );
@@ -686,6 +690,8 @@ export function TaskEditor({
               </div>
             </div>
           </div>
+
+          <AttachmentPanel attachments={attachments} readOnly={isReadOnly || saving} />
 
           {/* Linked Note Tree Picker */}
           <LinkedNotePicker value={linkedNoteId} onChange={setLinkedNoteId} />

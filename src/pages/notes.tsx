@@ -24,6 +24,8 @@ import {
   FolderPlus,
   Globe,
   GripVertical,
+  ImagePlus,
+  LoaderCircle,
   ListTree,
   MoreHorizontal,
   Pencil,
@@ -50,7 +52,7 @@ import {
   upsertFrontmatterProperty,
   type FrontmatterEntry,
 } from "@/lib/frontmatter";
-import type { AccessRole, Note, NoteGroup, NoteSummary, UserBrief } from "@/types/api";
+import type { AccessRole, FileAsset, Note, NoteGroup, NoteSummary, UserBrief } from "@/types/api";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { CollaboratorsDialog } from "@/components/collaboration/collaborators-dialog";
 import { Button } from "@/components/ui/button";
@@ -87,6 +89,11 @@ import {
   MarkdownSlashEditor,
   type EditorScrollSyncPayload,
 } from "@/components/notes/markdown-slash-editor";
+import { NoteAttachments } from "@/components/files/attachment-panel";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { useAttachments } from "@/components/files/use-attachments";
+import { markdownFiles } from "@/components/files/markdown-files";
+import { buildMarkdownReference } from "@/lib/files";
 import { NoteShareDialog } from "@/components/notes/note-share-dialog";
 
 type EditorViewMode = "edit" | "split" | "preview";
@@ -226,6 +233,7 @@ export default function NotesPage() {
   const [groupId, setGroupId] = useState<string>("");
   const [isPinned, setIsPinned] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [insertedImages, setInsertedImages] = useState<Set<string>>(() => new Set());
   const [saving, setSaving] = useState(false);
   const [viewMode, setViewMode] = useState<EditorViewMode>(() =>
     typeof window !== "undefined" && window.innerWidth < 768 ? "edit" : "split",
@@ -610,6 +618,100 @@ export default function NotesPage() {
   const pinnedNotes = useMemo(() => notes.filter((n) => n.is_pinned), [notes]);
   const ownRootNotes = useMemo(() => notesByGroup.get(null) || [], [notesByGroup]);
   const isReadOnlyNote = activeNote?.my_role === "viewer";
+  const attachments = useAttachments("note", activeNote?.id);
+  const fileRenderers = useMemo(
+    () =>
+      markdownFiles([...(attachments.data?.items ?? []), ...(attachments.data?.inline_images ?? [])]),
+    [attachments.data],
+  );
+  const reloadFiles = attachments.reload;
+  const imageInput = useRef<HTMLInputElement>(null);
+  const bodyInput = useRef<HTMLTextAreaElement>(null);
+
+  function insertAttachments(files: FileAsset[], input = bodyInput.current) {
+    if (!files.length || isReadOnlyNote || (input && !input.isConnected)) return;
+    const promoted = files.filter((file) => file.is_image && file.placement === "attachment");
+    if (promoted.length) {
+      setInsertedImages((ids) => new Set([...ids, ...promoted.map((file) => file.id)]));
+    }
+    const markup = files.map(buildMarkdownReference).join("\n");
+    const body = input?.value ?? editorBody;
+    const start = input?.selectionStart ?? body.length;
+    const end = input?.selectionEnd ?? start;
+    const before = body.slice(0, start);
+    const after = body.slice(end);
+    // Keep an existing Markdown block intact when inserting at the start of a line.
+    const atLineStart = !before || before.endsWith("\n");
+    const separator = atLineStart && /^(?:#{1,6}|>|[-*+]|\d+\.)\s/.test(after) ? "\n" : "";
+    const next = before + markup + separator + after;
+    setContent((current) => replaceFrontmatterBody(current, next));
+    setDirty(true);
+    if (input) {
+      requestAnimationFrame(() => {
+        input.focus();
+        input.setSelectionRange(start + markup.length, start + markup.length);
+      });
+    }
+  }
+
+  async function uploadToEditor(files: FileList) {
+    const input = bodyInput.current;
+    if (!input || !activeNote || isReadOnlyNote) return;
+    const uploaded = await attachments.add(files, true);
+    // A navigation or mode switch unmounts the original editor.
+    if (input.isConnected) insertAttachments(uploaded, input);
+  }
+
+  const isMobile = useIsMobile();
+  // Reflect an image inserted from the panel while the draft is still unsaved.
+  const visibleAttachments = attachments.files.filter(
+    (file) => !insertedImages.has(file.id) || !editorBody.includes(buildMarkdownReference(file)),
+  );
+  const attachmentButton = activeNote && (
+    <>
+      {!isReadOnlyNote && viewMode !== "preview" && (
+        <>
+          <input
+            ref={imageInput}
+            type="file"
+            hidden
+            multiple
+            accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp,image/x-icon"
+            onChange={({ currentTarget }) => {
+              if (currentTarget.files?.length) void uploadToEditor(currentTarget.files);
+              currentTarget.value = "";
+            }}
+          />
+          <SimpleTooltip content={t("files.insertImage")} side="bottom">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="shrink-0 rounded-xl text-muted-foreground"
+              aria-label={t("files.insertImage")}
+              disabled={attachments.progress !== null}
+              onClick={() => imageInput.current?.click()}
+            >
+              {attachments.fromEditor ? (
+                <LoaderCircle className="size-4 animate-spin" />
+              ) : (
+                <ImagePlus className="size-4" />
+              )}
+            </Button>
+          </SimpleTooltip>
+        </>
+      )}
+      <NoteAttachments
+        key={activeNote.id}
+        mobile={isMobile}
+        attachments={{ ...attachments, files: visibleAttachments }}
+        shared={activeNote.is_shared}
+        readOnly={isReadOnlyNote}
+        onInsert={viewMode === "preview" ? undefined : (asset) => insertAttachments([asset])}
+      />
+    </>
+  );
+
   const canDeleteActiveNote =
     activeNote?.my_role === "owner" ||
     (activeNote?.my_role === "editor" && Boolean(activeNote?.group_id));
@@ -679,6 +781,7 @@ export default function NotesPage() {
         setIsPinned(n.is_pinned);
         setActiveHeadingLine(null);
         setDirty(false);
+        setInsertedImages(new Set());
         if (n.my_role === "viewer") {
           setViewMode("preview");
         }
@@ -737,7 +840,7 @@ export default function NotesPage() {
 
   const handleSave = useCallback(
     async (forceOverwrite = false) => {
-      if (!activeNote || saving || activeNote.my_role === "viewer") return;
+      if (!activeNote || saving || attachments.progress !== null || activeNote.my_role === "viewer") return;
       setSaving(true);
       try {
         const fm = parseFrontmatter(content);
@@ -759,10 +862,12 @@ export default function NotesPage() {
         }
         const res = await api.patch<Note>(`/notes/${activeNote.id}`, payload);
         setActiveNote(res.data);
+        reloadFiles();
         setTitle(
           isUntitledPlaceholder(res.data.title) && !res.data.content.trim() ? "" : res.data.title,
         );
         setDirty(false);
+        setInsertedImages(new Set());
         setConflictState(null);
         setStatusMsg(t("notes.savedAt", { time: dayjs().format("HH:mm") }));
         await Promise.all([loadNotes(), loadGroups()]);
@@ -792,7 +897,7 @@ export default function NotesPage() {
         setSaving(false);
       }
     },
-    [activeNote, saving, title, content, groupId, isPinned, loadNotes, loadGroups, t],
+    [activeNote, saving, attachments.progress, reloadFiles, title, content, groupId, isPinned, loadNotes, loadGroups, t],
   );
 
   useEffect(() => {
@@ -1817,7 +1922,7 @@ export default function NotesPage() {
                     <Button
                       size="sm"
                       className="h-8 shrink-0 rounded-[10px] px-2.5 text-xs"
-                      disabled={saving || !dirty}
+                      disabled={saving || attachments.progress !== null || !dirty}
                       onClick={() => void handleSave()}
                     >
                       <Save className="size-3.5" />
@@ -1869,12 +1974,13 @@ export default function NotesPage() {
                     placeholder={deriveTitleFromContent(content) || t("notes.untitledPlaceholder")}
                     className="min-w-0 flex-1 rounded-lg bg-transparent py-0.5 text-[15px] leading-snug font-semibold text-foreground transition-colors outline-none placeholder:font-normal placeholder:text-muted-foreground/55 focus:bg-secondary/80 focus:px-2"
                   />
+                  {isMobile && attachmentButton}
                 </div>
               </div>
             </div>
 
             {/* Desktop Ultra-Clean Single-Row Sheet Top Bar */}
-            <div className="hidden h-12.5 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-5 md:flex">
+            <div className="@container/toolbar hidden h-12.5 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3 md:flex lg:px-5">
               <div className="flex min-w-0 flex-1 items-center gap-1.5">
                 {/* Collapsed Sidebar Mini Logo -> Hover to Expand */}
                 <SidebarExpandLogoButton />
@@ -1905,7 +2011,7 @@ export default function NotesPage() {
                     {currentGroupTrail.map((seg, idx) => (
                       <span
                         key={`${seg}-${idx}`}
-                        className="hidden shrink-0 items-center gap-1 text-muted-foreground lg:inline-flex"
+                        className="hidden min-w-0 items-center gap-1 text-muted-foreground @4xl/toolbar:inline-flex"
                       >
                         <TruncatedText text={seg} side="bottom" className="max-w-28" />
                         <span className="text-muted-foreground/45">/</span>
@@ -1952,7 +2058,7 @@ export default function NotesPage() {
                 </div>
               </div>
 
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-0.5 @xl/toolbar:gap-1.5">
                 {/* Markdown View Mode Switcher */}
                 <div className="glass-pill flex rounded-[11px] p-0.5">
                   {(
@@ -1967,8 +2073,11 @@ export default function NotesPage() {
                       <button
                         key={id}
                         type="button"
+                        aria-label={label}
+                        title={label}
+                        aria-pressed={active}
                         onClick={() => setViewMode(id)}
-                        className={`relative inline-flex items-center gap-1 rounded-[8px] px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                        className={`relative inline-flex items-center gap-1 rounded-[8px] px-2 py-1 @2xl/toolbar:px-2.5 text-[11.5px] font-medium transition-colors ${
                           active ? "text-foreground" : "text-muted-foreground hover:text-foreground"
                         }`}
                       >
@@ -1980,7 +2089,7 @@ export default function NotesPage() {
                           />
                         )}
                         <Icon className="relative z-10 size-3" />
-                        <span className="relative z-10">{label}</span>
+                        <span className="relative z-10 hidden @2xl/toolbar:inline">{label}</span>
                       </button>
                     );
                   })}
@@ -1994,7 +2103,7 @@ export default function NotesPage() {
                     <Button
                       variant="ghost"
                       size="sm"
-                      className={`inline-flex h-7.5 rounded-[9px] px-2.5 text-xs transition-colors ${
+                      className={`inline-flex h-7.5 rounded-[9px] px-2 text-xs @3xl/toolbar:px-2.5 transition-colors ${
                         outlineOpen
                           ? "bg-accent text-accent-foreground hover:bg-accent/80"
                           : "text-muted-foreground hover:text-foreground"
@@ -2002,7 +2111,7 @@ export default function NotesPage() {
                       onClick={() => setOutlineOpen((prev) => !prev)}
                     >
                       <ListTree className="size-3.5" />
-                      <span className="hidden lg:inline">{t("notes.outlineTitle")}</span>
+                      <span className="hidden @3xl/toolbar:inline">{t("notes.outlineTitle")}</span>
                     </Button>
                   </SimpleTooltip>
                 )}
@@ -2014,7 +2123,7 @@ export default function NotesPage() {
                   <Button
                     variant="ghost"
                     size="sm"
-                    className={`h-7.5 rounded-[9px] px-2.5 text-xs transition-colors ${
+                    className={`h-7.5 rounded-[9px] px-2 text-xs @3xl/toolbar:px-2.5 transition-colors ${
                       metaExpanded
                         ? "bg-accent text-accent-foreground hover:bg-accent/80"
                         : "text-muted-foreground hover:text-foreground"
@@ -2022,10 +2131,11 @@ export default function NotesPage() {
                     onClick={() => setMetaExpanded((prev) => !prev)}
                   >
                     <SlidersHorizontal className="size-3.5" />
-                    <span className="hidden lg:inline">{t("notes.metaLabel")}</span>
+                    <span className="hidden @3xl/toolbar:inline">{t("notes.metaLabel")}</span>
                   </Button>
                 </SimpleTooltip>
 
+                {!isMobile && attachmentButton}
                 <SimpleTooltip
                   content={isPinned ? t("notes.unpinNote") : t("notes.pinShort")}
                   side="bottom"
@@ -2111,12 +2221,13 @@ export default function NotesPage() {
                 ) : (
                   <Button
                     size="sm"
-                    className="h-7.5 rounded-[9px] px-3 text-xs"
-                    disabled={saving || !dirty}
+                    aria-label={dirty ? t("common.save") : t("common.saved")}
+                    className="h-7.5 rounded-[9px] px-2 text-xs @xl/toolbar:px-3"
+                    disabled={saving || attachments.progress !== null || !dirty}
                     onClick={() => void handleSave()}
                   >
                     <Save className="size-3.5" />
-                    <span>{dirty ? t("common.save") : t("common.saved")}</span>
+                    <span className="hidden @xl/toolbar:inline">{dirty ? t("common.save") : t("common.saved")}</span>
                   </Button>
                 )}
               </div>
@@ -2409,6 +2520,8 @@ export default function NotesPage() {
             >
               {(viewMode === "edit" || viewMode === "split") && (
                 <MarkdownSlashEditor
+                  inputRef={bodyInput}
+                  onFiles={isReadOnlyNote ? undefined : uploadToEditor}
                   value={editorBody}
                   onChange={(nextBody) => {
                     setContent(replaceFrontmatterBody(content, nextBody));
@@ -2444,6 +2557,7 @@ export default function NotesPage() {
                     <ReactMarkdown
                       remarkPlugins={[remarkGfm, remarkFrontmatter]}
                       components={{
+                        ...fileRenderers,
                         h1: ({ node, ...props }) => (
                           <h1 data-source-line={node?.position?.start?.line} {...props} />
                         ),
@@ -2799,6 +2913,8 @@ export default function NotesPage() {
                 setGroupId(latest.group_id || "");
                 setIsPinned(latest.is_pinned);
                 setDirty(false);
+                setInsertedImages(new Set());
+                reloadFiles();
                 setConflictState(null);
               }}
             >

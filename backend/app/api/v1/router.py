@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from app.api.v1 import (
     admin,
     auth,
+    files,
     friends,
     memories,
     note_groups,
@@ -20,6 +21,7 @@ from app.api.v1 import (
 api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(auth.router)
 api_router.include_router(admin.router)
+api_router.include_router(files.router)
 api_router.include_router(friends.router)
 api_router.include_router(note_groups.router)
 api_router.include_router(note_shares.router)

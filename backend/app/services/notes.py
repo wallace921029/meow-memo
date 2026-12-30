@@ -10,7 +10,8 @@ from sqlalchemy import asc, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import ensure_utc, utcnow
-from app.models.models import Note, NoteGroup, NoteShare
+from app.core.note_images import inline_image_ids
+from app.models.models import FileAsset, Note, NoteGroup, NoteShare
 from app.schemas.friends import AccessRole, UserBriefOut
 from app.schemas.notes import (
     NoteCreate,
@@ -771,6 +772,23 @@ async def update_note(
         note.source_type = "mcp"
         note.source_label = actor.source_label
         note.source_key_id = actor.api_key_id
+
+    if "content" in fields_set or append_content:
+        ids = inline_image_ids(note.content)
+        images = await db.scalars(
+            select(FileAsset).where(
+                FileAsset.tenant_id == note.tenant_id,
+                FileAsset.resource_type == "note",
+                FileAsset.resource_id == note.id,
+                FileAsset.category == "image",
+            )
+        )
+        for image in images:
+            if image.id in ids:
+                image.placement = "inline"
+            elif image.placement == "inline":
+                # Removing a reference must not expose the image as a shared attachment.
+                image.placement = "unlinked"
 
     note.version = current_ver + 1
     note.updated_by_user_id = actor.tenant_id

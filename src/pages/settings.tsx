@@ -7,6 +7,7 @@ import {
   type LucideIcon,
   ChevronRight,
   Crown,
+  Files,
   KeyRound,
   Palette,
   Share2,
@@ -24,6 +25,7 @@ import { CatAvatar } from "@/components/ui/cat-avatar";
 type SettingsSection =
   | "profile"
   | "appearance"
+  | "files"
   | "shares"
   | "embedding"
   | "mcp"
@@ -54,6 +56,7 @@ export default function SettingsPage() {
     {
       title: t("settings.groupFeatures"),
       sections: [
+        { id: "files", label: t("files.title"), icon: Files },
         { id: "shares", label: t("settings.tabShares"), icon: Share2 },
         { id: "embedding", label: t("settings.tabEmbedding"), icon: Sparkles },
         { id: "mcp", label: t("settings.tabMcp"), icon: KeyRound },

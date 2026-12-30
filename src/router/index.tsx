@@ -23,6 +23,7 @@ import SharesSettingsPage from "@/pages/settings/shares";
 import EmbeddingPage from "@/pages/settings/embedding";
 import McpPage from "@/pages/settings/mcp";
 import AccountPage from "@/pages/settings/account";
+import FilesPage from "@/pages/settings/files";
 import AuditPage from "@/pages/settings/audit";
 import UsersAdminPage from "@/pages/settings/users";
 import AdminPage from "@/pages/settings/admin";
@@ -93,6 +94,7 @@ export const router = createBrowserRouter([
           { path: "profile", element: <ProfilePage /> },
           { path: "profile/edit", element: <EditProfilePage /> },
           { path: "appearance", element: <AppearancePage /> },
+          { path: "files", element: <FilesPage /> },
           { path: "shares", element: <SharesSettingsPage /> },
           { path: "embedding", element: <EmbeddingPage /> },
           { path: "mcp", element: <McpPage /> },

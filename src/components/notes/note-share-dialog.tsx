@@ -226,6 +226,7 @@ export function NoteShareDialog({
         </div>
       ) : (
         <div className="space-y-4">
+          <p className="text-xs text-muted-foreground">{t("files.shareHint")}</p>
           {/* Target note pill + primary enable toggle */}
           <div className="flex items-center justify-between gap-3 rounded-2xl border border-border/70 bg-secondary/50 px-3.5 py-3">
             <div className="min-w-0 flex-1">

@@ -2,6 +2,8 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { Calendar, Check, ChevronLeft, Flag, Plus, Trash2, UserCheck, X } from "lucide-react";
+import { AttachmentPanel } from "@/components/files/attachment-panel";
+import { useAttachments } from "@/components/files/use-attachments";
 import { LinkedNotePicker } from "@/components/memories/linked-note-picker";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { Button } from "@/components/ui/button";
@@ -153,6 +155,7 @@ export function TodoEditor({
     activeList && (activeList.is_shared_with_me || (activeList.collaborator_count ?? 0) > 0),
   );
   const isReadOnly = todo?.my_role === "viewer" || activeList?.my_role === "viewer";
+  const attachments = useAttachments("todo", todo?.id, Boolean(activeList?.is_shared_with_me));
   const editableLists = todo ? lists : lists.filter((l) => l.my_role !== "viewer");
 
   useEffect(() => {
@@ -234,7 +237,7 @@ export function TodoEditor({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving || !title.trim()) return;
+    if (isReadOnly || saving || attachments.progress !== null || !title.trim()) return;
     const form = event.currentTarget;
     const parsedTags = tags
       .split(/[,，]/)
@@ -261,7 +264,7 @@ export function TodoEditor({
         await api.patch(`/todos/${todo.id}`, patchPayload);
         toast.add({ title: t("todos.updatedToast"), type: "success" });
       } else {
-        await api.post("/todos", {
+        const res = await api.post<TodoItem>("/todos", {
           title: title.trim(),
           description: description.trim(),
           priority,
@@ -272,6 +275,7 @@ export function TodoEditor({
           linked_note_id: linkedNoteId || null,
           subtasks: draftSubtasks,
         });
+        await attachments.saveDrafts(res.data.id);
         toast.add({ title: t("todos.createdToast"), type: "success" });
       }
       if (form.isConnected) onSaved();
@@ -284,7 +288,7 @@ export function TodoEditor({
 
   const headerTitle = t(todo ? "todos.editDialogTitle" : "todos.createDialogTitle");
   const saveButton = isReadOnly ? null : (
-    <Button type="submit" className="rounded-xl px-4" disabled={saving || !title.trim()}>
+    <Button type="submit" className="rounded-xl px-4" disabled={saving || attachments.progress !== null || !title.trim()}>
       {saving ? t("common.saving") : t("common.save")}
     </Button>
   );
@@ -642,6 +646,8 @@ export function TodoEditor({
               </div>
             </div>
           </div>
+
+          <AttachmentPanel attachments={attachments} readOnly={isReadOnly || saving} />
 
           {/* Linked Note Tree Picker */}
           <LinkedNotePicker value={linkedNoteId} onChange={setLinkedNoteId} />

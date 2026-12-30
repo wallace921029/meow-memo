@@ -3,6 +3,8 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import field_validator
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +22,34 @@ class Settings(BaseSettings):
     jwt_refresh_token_expire_days: int = 14
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     default_short_memory_ttl_days: int = 7
+
+    # Built-in file storage: "local" (default) or "s3" (S3 / MinIO / Aliyun OSS / Cloudflare R2)
+    storage_backend: str = "local"
+    storage_local_dir: str = "./data/uploads"
+    s3_endpoint_url: str | None = None
+    s3_bucket: str | None = None
+    s3_region: str = "us-east-1"
+    s3_access_key_id: str | None = None
+    s3_secret_access_key: str | None = None
+    s3_prefix: str = "meow-memo"
+    s3_force_path_style: bool = True
+
+    @field_validator("storage_backend")
+    @classmethod
+    def validate_storage_backend(cls, value: str) -> str:
+        kind = value.strip().lower()
+        if kind not in {"local", "s3", "oss", "r2"}:
+            raise ValueError("STORAGE_BACKEND must be local, s3, oss or r2")
+        return kind
+
+    @property
+    def normalized_storage_backend(self) -> str:
+        return "local" if self.storage_backend == "local" else "s3"
+
+    def ensure_upload_dir(self) -> Path:
+        root = Path(self.storage_local_dir).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        return root
 
     @property
     def normalized_database_url(self) -> str:

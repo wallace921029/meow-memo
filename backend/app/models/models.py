@@ -4,6 +4,7 @@ import uuid
 from datetime import date, datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Date,
     DateTime,
@@ -580,4 +581,41 @@ class AuditLog(Base):
     resource_type: Mapped[str] = mapped_column(String(32), nullable=False)
     resource_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     summary: Mapped[str] = mapped_column(String(500), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class FileAsset(Base):
+    """Uploaded file/attachment belonging to a tenant and optionally attached to a note/todo/task."""
+
+    __tablename__ = "file_assets"
+    __table_args__ = (
+        Index("ix_file_assets_tenant_created", "tenant_id", "created_at"),
+        Index("ix_file_assets_resource", "resource_type", "resource_id"),
+        Index("ix_file_assets_tenant_category", "tenant_id", "category"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    uploaded_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    resource_type: Mapped[str | None] = mapped_column(
+        String(16), nullable=True
+    )  # note | todo | task
+    resource_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    placement: Mapped[str] = mapped_column(
+        String(16), default="attachment", server_default="attachment", nullable=False
+    )
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    extension: Mapped[str] = mapped_column(String(24), default="", nullable=False)
+    category: Mapped[str] = mapped_column(
+        String(16), default="other", nullable=False
+    )  # image | document | media | archive | other
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_backend: Mapped[str] = mapped_column(String(16), default="local", nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(512), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

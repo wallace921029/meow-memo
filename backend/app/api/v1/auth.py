@@ -52,6 +52,7 @@ async def _build_user_out(db: AsyncSession, user: User) -> UserOut:
             "storage_used_bytes": breakdown.total_bytes,
             "storage_quota_bytes": spec.quota_bytes,
             "is_storage_unlimited": spec.is_unlimited,
+            "max_file_bytes": spec.max_file_bytes,
         }
     )
 
@@ -211,6 +212,8 @@ async def get_my_storage(
         level_name_en=spec.name_en,
         quota_gb=spec.quota_gb,
         quota_bytes=spec.quota_bytes,
+        max_file_mb=spec.max_file_mb,
+        max_file_bytes=spec.max_file_bytes,
         is_unlimited=spec.is_unlimited,
         is_hidden_tier=spec.is_hidden,
         used_bytes=used,
@@ -220,6 +223,7 @@ async def get_my_storage(
             todos_bytes=breakdown.todos_bytes,
             tasks_bytes=breakdown.tasks_bytes,
             memories_bytes=breakdown.memories_bytes,
+            files_bytes=breakdown.files_bytes,
             embeddings_bytes=breakdown.embeddings_bytes,
         ),
         tiers=[
@@ -230,6 +234,8 @@ async def get_my_storage(
                 name_en=s.name_en,
                 quota_gb=s.quota_gb,
                 quota_bytes=s.quota_bytes,
+                max_file_mb=s.max_file_mb,
+                max_file_bytes=s.max_file_bytes,
                 is_hidden=s.is_hidden,
                 is_unlimited=s.is_unlimited,
             )

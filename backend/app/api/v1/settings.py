@@ -7,6 +7,7 @@ from app.api.deps import get_current_actor
 from app.core.database import get_db
 from app.schemas.settings import (
     AuditLogOut,
+    AuditLogPageOut,
     EmbeddingConfigOut,
     EmbeddingConfigUpdate,
     EmbeddingTestResponse,
@@ -105,3 +106,16 @@ async def get_audit_logs(
         db, actor.tenant_id, actor_type=actor_type, limit=limit, offset=offset
     )
     return [AuditLogOut.model_validate(item) for item in logs]
+
+
+@router.get("/audit-logs/page", response_model=AuditLogPageOut)
+async def get_audit_logs_page(
+    actor_type: str | None = Query(default=None),
+    limit: int = Query(default=10, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> AuditLogPageOut:
+    return await audit_service.list_audit_logs_page(
+        db, actor.tenant_id, actor_type=actor_type, limit=limit, offset=offset
+    )
