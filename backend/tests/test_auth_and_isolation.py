@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core import database
 from app.core.config import Settings
-from tests.conftest import register_and_headers
+from tests.conftest import new_invite_code, register_and_headers
 
 
 def test_database_url_normalization_sqlite_and_postgres():
@@ -56,50 +56,17 @@ async def test_auth_superadmin_reusable_invite_code_and_multi_tenant_isolation(c
     )
     assert bad_code.status_code == 400
 
-    # Superadmin fetches invite code
-    invite_info = (await client.get("/api/v1/admin/invite-code", headers=headers_a)).json()
-    code_v1 = invite_info["invite_code"]
-    assert code_v1.startswith("MEOW-")
-    assert invite_info["usage_count"] == 0
-
-    # Reusable invite code: Bob AND Carol can both register using code_v1
+    # A code without limits can be reused, whatever the letter case
+    code = await new_invite_code(client, headers_a)
+    assert code.startswith("MEOW-")
     headers_b, body_b = await register_and_headers(
-        client, "bob", "bob@example.com", invite_code=code_v1
+        client, "bob", "bob@example.com", invite_code=code
     )
     assert body_b["user"]["is_superadmin"] is False
-
     _, body_c = await register_and_headers(
-        client, "carol", "carol@example.com", invite_code=code_v1.lower()
+        client, "carol", "carol@example.com", invite_code=code.lower()
     )
     assert body_c["user"]["is_superadmin"] is False
-
-    invite_after_two = (await client.get("/api/v1/admin/invite-code", headers=headers_a)).json()
-    assert invite_after_two["usage_count"] == 2
-
-    # Non-superadmin cannot view or refresh invite code
-    assert (await client.get("/api/v1/admin/invite-code", headers=headers_b)).status_code == 403
-    assert (
-        await client.post("/api/v1/admin/invite-code/refresh", headers=headers_b)
-    ).status_code == 403
-
-    # Superadmin refreshes invite code -> old code stops working, new code works
-    refreshed = (
-        await client.post("/api/v1/admin/invite-code/refresh", headers=headers_a)
-    ).json()
-    code_v2 = refreshed["invite_code"]
-    assert code_v2 != code_v1
-    assert refreshed["usage_count"] == 0
-
-    old_code_attempt = await client.post(
-        "/api/v1/auth/register",
-        json={"email": "dave@example.com", "password": "secret123", "invite_code": code_v1},
-    )
-    assert old_code_attempt.status_code == 400
-
-    _, body_d = await register_and_headers(
-        client, "dave", "dave@example.com", invite_code=code_v2
-    )
-    assert body_d["user"]["is_superadmin"] is False
 
     # Login by email & refresh token
     login_resp = await client.post(
@@ -152,9 +119,9 @@ async def test_profile_presets_and_nickname_are_private_and_persistent(client):
     headers, initial = await register_and_headers(client, "alice", "alice@example.com")
     assert initial["user"]["nickname"] is None
     assert initial["user"]["avatar"] == "lilac"
-    invite = (await client.get("/api/v1/admin/invite-code", headers=headers)).json()
+    invite = await new_invite_code(client, headers)
     other, bob = await register_and_headers(
-        client, "bob", "bob@example.com", invite_code=invite["invite_code"]
+        client, "bob", "bob@example.com", invite_code=invite
     )
 
     user_uuid = initial["user"]["uuid"]
@@ -204,9 +171,9 @@ async def test_profile_presets_and_nickname_are_private_and_persistent(client):
 async def test_signup_retries_colliding_public_id(client):
     with patch("app.core.public_ids.secrets.randbelow", side_effect=[0, 0, 89_999_999]):
         headers, alice = await register_and_headers(client, "alice", "alice@example.com")
-        invite = (await client.get("/api/v1/admin/invite-code", headers=headers)).json()
+        invite = await new_invite_code(client, headers)
         _, bob = await register_and_headers(
-            client, "bob", "bob@example.com", invite_code=invite["invite_code"]
+            client, "bob", "bob@example.com", invite_code=invite
         )
     assert alice["user"]["public_id"] == "10000000"
     assert bob["user"]["public_id"] == "99999999"

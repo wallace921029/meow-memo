@@ -143,9 +143,3 @@ class AuthTokenResponse(BaseModel):
 class RegistrationStatusOut(BaseModel):
     has_users: bool
     requires_invite_code: bool
-
-
-class InviteCodeOut(BaseModel):
-    invite_code: str
-    usage_count: int
-    updated_at: datetime

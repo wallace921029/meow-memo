@@ -84,6 +84,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 
 async def init_db(target_engine: AsyncEngine | None = None) -> None:
+    from app.core.invite_codes import move_platform_invite_code
     from app.core.note_images import ensure_file_placement
     from app.core.soft_delete import ensure_soft_delete_columns
     from app.models.models import new_uuid
@@ -100,6 +101,7 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
             if "file_assets" in tables:
                 ensure_file_placement(sync_conn)
             ensure_soft_delete_columns(sync_conn)
+            move_platform_invite_code(sync_conn)
             if "users" in tables:
                 cols = {c["name"] for c in inspector.get_columns("users")}
                 if "is_superadmin" not in cols:

@@ -18,6 +18,7 @@ TrashResourceType = Literal[
     "task_column",
     "task_subtask",
     "file",
+    "invite_code",
 ]
 
 

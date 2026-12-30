@@ -68,3 +68,9 @@ async def register_and_headers(
     assert resp.status_code == 201, resp.text
     body = resp.json()
     return {"Authorization": f"Bearer {body['access_token']}"}, body
+
+
+async def new_invite_code(client: httpx.AsyncClient, headers: dict[str, str], **limits) -> str:
+    resp = await client.post("/api/v1/admin/invite-codes", json=limits, headers=headers)
+    assert resp.status_code == 201, resp.text
+    return resp.json()[0]["code"]

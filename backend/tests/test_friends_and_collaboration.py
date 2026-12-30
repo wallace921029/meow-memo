@@ -5,7 +5,7 @@ from datetime import date
 
 import pytest
 
-from tests.conftest import register_and_headers
+from tests.conftest import new_invite_code, register_and_headers
 
 
 async def _mcp_rpc(client, api_key: str, method: str, params: dict | None = None, req_id: int = 1):
@@ -31,9 +31,7 @@ def _tool_json(resp) -> dict:
 
 async def _setup_two_friends(client):
     headers_a, user_a_resp = await register_and_headers(client, "alice", "alice@example.com")
-    invite_code = (await client.get("/api/v1/admin/invite-code", headers=headers_a)).json()[
-        "invite_code"
-    ]
+    invite_code = await new_invite_code(client, headers_a)
     headers_b, user_b_resp = await register_and_headers(
         client, "bob", "bob@example.com", invite_code=invite_code
     )
@@ -56,9 +54,7 @@ async def _setup_two_friends(client):
 @pytest.mark.asyncio
 async def test_friends_search_requests_remarks_and_unfriend_cascade(client):
     headers_a, user_a_resp = await register_and_headers(client, "fa", "fa@example.com")
-    invite_code = (await client.get("/api/v1/admin/invite-code", headers=headers_a)).json()[
-        "invite_code"
-    ]
+    invite_code = await new_invite_code(client, headers_a)
     headers_b, user_b_resp = await register_and_headers(
         client, "fb", "fb@example.com", invite_code=invite_code
     )

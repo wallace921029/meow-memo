@@ -26,7 +26,7 @@ import AccountPage from "@/pages/settings/account";
 import FilesPage from "@/pages/settings/files";
 import AuditPage from "@/pages/settings/audit";
 import UsersAdminPage from "@/pages/settings/users";
-import AdminPage from "@/pages/settings/admin";
+import InviteCodesPage from "@/pages/settings/invite-codes";
 
 function ProtectedLayout() {
   const { t } = useTranslation();
@@ -101,7 +101,7 @@ export const router = createBrowserRouter([
           { path: "account", element: <AccountPage /> },
           { path: "audit", element: <AuditPage /> },
           { path: "users", element: <UsersAdminPage /> },
-          { path: "admin", element: <AdminPage /> },
+          { path: "invite-codes", element: <InviteCodesPage /> },
           { path: "*", element: <Navigate to="/settings" replace /> },
         ],
       },

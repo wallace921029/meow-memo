@@ -6,13 +6,13 @@ import {
   CircleUserRound,
   type LucideIcon,
   ChevronRight,
-  Crown,
   Files,
   KeyRound,
   Palette,
   Share2,
   Shield,
   Sparkles,
+  Ticket,
   Users,
 } from "lucide-react";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -32,7 +32,7 @@ type SettingsSection =
   | "audit"
   | "account"
   | "users"
-  | "admin";
+  | "invite-codes";
 
 interface SettingsGroup {
   title: string;
@@ -70,7 +70,7 @@ export default function SettingsPage() {
         ...(user?.is_superadmin
           ? [
               { id: "users" as const, label: t("settings.tabUsers"), icon: Users },
-              { id: "admin" as const, label: t("settings.tabAdmin"), icon: Crown },
+              { id: "invite-codes" as const, label: t("invites.title"), icon: Ticket },
             ]
           : []),
       ],

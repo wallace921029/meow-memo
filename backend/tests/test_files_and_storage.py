@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
+from tests.conftest import new_invite_code
 from app.core.config import Settings, get_settings
 from app.services import storage as storage_svc
 from app.services.file_storage import (
@@ -247,9 +248,7 @@ async def test_per_tier_single_file_limit_and_collaboration_and_public_share(
     try:
         admin = await _register_with_invite(client, "owner@example.com")
         admin_h = _auth(admin["access_token"])
-        invite_code = (await client.get("/api/v1/admin/invite-code", headers=admin_h)).json()[
-            "invite_code"
-        ]
+        invite_code = await new_invite_code(client, admin_h)
 
         alice = await _register_with_invite(client, "alice@example.com", invite_code=invite_code)
         bob = await _register_with_invite(client, "bob@example.com", invite_code=invite_code)

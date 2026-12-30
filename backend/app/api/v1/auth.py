@@ -32,7 +32,7 @@ from app.schemas.auth import (
 )
 from app.services import account as account_service
 from app.services.audit import ActorContext
-from app.services.platform import get_or_create_platform_settings
+from app.services.invite_codes import check_invite_code, claim_invite_code
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -71,20 +71,9 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
     existing_user_count = int(count_res.scalar_one() or 0)
     is_first_user = existing_user_count == 0
 
-    platform_settings = None
-    if not is_first_user:
-        platform_settings = await get_or_create_platform_settings(db)
-        submitted_code = (payload.invite_code or "").strip().upper()
-        if not submitted_code:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="平台已开启邀请注册，请输入邀请码",
-            )
-        if not secrets.compare_digest(submitted_code, platform_settings.invite_code.upper()):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="邀请码无效或已刷新",
-            )
+    invite_code = (
+        None if is_first_user else await check_invite_code(db, payload.invite_code)
+    )
 
     username = await _derive_unique_username(db, email)
     # Let the unique index arbitrate concurrent signups. Each retry generates a new public_id.
@@ -101,18 +90,14 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
         .on_conflict_do_nothing(index_elements=[User.public_id])
         .returning(User)
     )
+    if invite_code is not None:
+        await claim_invite_code(db, invite_code)
     for _ in range(10):
         user = await db.scalar(statement)
         if user is not None:
             break
     else:
         raise HTTPException(status_code=503, detail="暂时无法分配用户 ID，请稍后重试")
-
-    if is_first_user:
-        # Initialize platform invite code owned by the first superadmin
-        await get_or_create_platform_settings(db, updated_by=user.id)
-    elif platform_settings is not None:
-        platform_settings.invite_code_usage_count += 1
 
     await db.commit()
     await db.refresh(user)

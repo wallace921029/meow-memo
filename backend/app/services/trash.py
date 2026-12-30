@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import ensure_utc, utcnow
 from app.models.models import (
     FileAsset,
+    InviteCode,
     Memory,
     Note,
     NoteGroup,
@@ -29,12 +30,13 @@ from app.services.embedding import (
 from app.services.files import cleanup_storage_objects, delete_files_for_resources
 from app.services.notes import make_excerpt
 
-# Parts of a larger record: resource type -> (model, name column, label used in messages).
+# Records restored and purged without side effects on others: resource type -> (model, name column, label used in messages).
 CHILD_RESOURCES = {
     "todo_subtask": (TodoSubtask, "title", "待办子任务"),
     "task_subtask": (TaskSubtask, "title", "任务子任务"),
     "task_column": (TaskColumn, "name", "泳道"),
     "file": (FileAsset, "original_filename", "文件"),
+    "invite_code": (InviteCode, "code", "邀请码"),
 }
 
 
@@ -76,6 +78,22 @@ async def _list_deleted_children(db: AsyncSession, tenant_id: str) -> list[Trash
             extra={"module": asset.resource_type, "size_bytes": asset.size_bytes},
         )
         for asset in files.all()
+    )
+    codes = await db.scalars(
+        select(InviteCode).where(
+            InviteCode.tenant_id == tenant_id, InviteCode.deleted_at.is_not(None)
+        )
+    )
+    items.extend(
+        TrashItemOut(
+            resource_type="invite_code",
+            id=code.id,
+            title=code.code,
+            preview=code.note or "注册邀请码",
+            deleted_at=code.deleted_at,
+            extra={"used_count": code.used_count, "max_uses": code.max_uses},
+        )
+        for code in codes.all()
     )
     return items
 

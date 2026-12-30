@@ -9,7 +9,7 @@ from sqlalchemy import update
 from app.core import database
 from app.core.database import utcnow
 from app.models.models import NoteShare
-from tests.conftest import register_and_headers
+from tests.conftest import new_invite_code, register_and_headers
 
 
 async def _mcp_rpc(client, api_key: str, method: str, params: dict | None = None, req_id: int = 1):
@@ -36,9 +36,7 @@ def _tool_json(resp) -> dict:
 @pytest.mark.asyncio
 async def test_public_note_share_anonymous_read_password_expiry_trash_and_privacy(client):
     headers_a, user_a = await register_and_headers(client, "sharea", "sharea@example.com")
-    invite_code = (await client.get("/api/v1/admin/invite-code", headers=headers_a)).json()[
-        "invite_code"
-    ]
+    invite_code = await new_invite_code(client, headers_a)
     headers_b, _ = await register_and_headers(
         client, "shareb", "shareb@example.com", invite_code=invite_code
     )

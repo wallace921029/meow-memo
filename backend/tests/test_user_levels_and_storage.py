@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from app.services import storage as storage_service
-from tests.conftest import register_and_headers
+from tests.conftest import new_invite_code, register_and_headers
 
 
 @pytest.mark.asyncio
@@ -18,9 +18,7 @@ async def test_user_levels_storage_breakdown_admin_upgrade_hidden_lv6_and_quota(
     assert admin_user["storage_quota_bytes"] is None
     assert admin_user["is_storage_unlimited"] is True
 
-    invite_code = (await client.get("/api/v1/admin/invite-code", headers=headers_admin)).json()[
-        "invite_code"
-    ]
+    invite_code = await new_invite_code(client, headers_admin)
 
     # Second registered user is normal -> Lv.1 (揣手小猫, 1 GB)
     headers_u, u_resp = await register_and_headers(

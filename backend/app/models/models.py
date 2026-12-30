@@ -48,20 +48,26 @@ class User(Base):
     )
 
 
-class PlatformSettings(Base):
-    """Singleton platform configuration including reusable registration invite code."""
+class InviteCode(Base):
+    """Registration invite code. `max_uses` and `expires_at` are optional limits; NULL means none."""
 
-    __tablename__ = "platform_settings"
+    __tablename__ = "invite_codes"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
-    invite_code: Mapped[str] = mapped_column(String(64), nullable=False)
-    invite_code_usage_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    invite_code_updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utcnow, nullable=False
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    # The superadmin who created the code; deleted codes go to this account's trash.
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
-    invite_code_updated_by: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    code: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    note: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    max_uses: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    used_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class NoteGroup(Base):

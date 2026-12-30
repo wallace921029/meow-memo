@@ -29,7 +29,11 @@ interface SettingsPaginationProps {
   page: number;
   pageSize: number;
   total: number;
-  rangeKey: "levels.paginationRange" | "settings.auditPaginationRange" | "files.paginationRange";
+  rangeKey:
+    | "levels.paginationRange"
+    | "invites.paginationRange"
+    | "settings.auditPaginationRange"
+    | "files.paginationRange";
   onPageChange: (page: number) => void;
 }
 

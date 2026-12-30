@@ -15,6 +15,7 @@ import {
   ListTodo,
   Paperclip,
   RotateCcw,
+  Ticket,
   Trash2,
 } from "lucide-react";
 import { useAuth } from "@/context/auth-context";
@@ -44,6 +45,7 @@ const TYPE_ICONS = {
   memory: Brain,
   note_group: Folder,
   file: Paperclip,
+  invite_code: Ticket,
 } satisfies Record<TrashType, unknown>;
 
 function filterOf(type: TrashType): TrashFilter {
@@ -52,7 +54,7 @@ function filterOf(type: TrashType): TrashFilter {
 
 export default function TrashPage() {
   const { t } = useTranslation();
-  const { refreshMe } = useAuth();
+  const { user, refreshMe } = useAuth();
   const [items, setItems] = useState<TrashItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<TrashFilter>("all");
@@ -128,6 +130,9 @@ export default function TrashPage() {
       { id: "memory", label: t("trash.filterMemories"), icon: Brain },
       { id: "note_group", label: t("trash.filterGroups"), icon: Folder },
       { id: "file", label: t("trash.filterFiles"), icon: Paperclip },
+      ...(user?.is_superadmin
+        ? ([{ id: "invite_code", label: t("trash.typeInviteCode"), icon: Ticket }] as const)
+        : []),
     ] as const
   ).map((tab) => ({ ...tab, count: countOf(tab.id) }));
 
@@ -142,6 +147,7 @@ export default function TrashPage() {
     task_subtask: t("trash.typeSubtask"),
     note_group: t("trash.typeGroup"),
     file: t("trash.typeFile"),
+    invite_code: t("trash.typeInviteCode"),
   };
 
   return (

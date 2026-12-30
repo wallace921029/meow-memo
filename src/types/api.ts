@@ -101,10 +101,34 @@ export interface RegistrationStatus {
   requires_invite_code: boolean;
 }
 
-export interface InviteCodeInfo {
-  invite_code: string;
-  usage_count: number;
-  updated_at: string;
+export type InviteCodeStatus = "active" | "used_up" | "expired";
+
+export interface InviteCode {
+  id: string;
+  code: string;
+  note: string | null;
+  status: InviteCodeStatus;
+  /** null = unlimited */
+  max_uses: number | null;
+  used_count: number;
+  /** null = never expires */
+  expires_at: string | null;
+  created_at: string;
+}
+
+export interface InviteCodesSummary {
+  total_codes: number;
+  active_codes: number;
+  total_registrations: number;
+}
+
+export interface InviteCodesPage {
+  items: InviteCode[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  summary: InviteCodesSummary;
 }
 
 export interface AuthTokenResponse {
@@ -556,7 +580,8 @@ export interface TrashItem {
     | "task_project"
     | "task_column"
     | "task_subtask"
-    | "file";
+    | "file"
+    | "invite_code";
   id: string;
   title: string;
   preview: string;

@@ -1,14 +1,21 @@
+from sqlalchemy import delete
+
 from app.core import database
 from app.models.models import AuditLog
-from tests.conftest import register_and_headers
+from tests.conftest import new_invite_code, register_and_headers
 
 
 async def test_audit_log_pagination_and_actor_filter(client):
     headers, owner = await register_and_headers(client, "owner", "owner@example.com")
-    invite = (await client.get("/api/v1/admin/invite-code", headers=headers)).json()
+    invite = await new_invite_code(client, headers)
     _, other = await register_and_headers(
-        client, "other", "other@example.com", invite_code=invite["invite_code"]
+        client, "other", "other@example.com", invite_code=invite
     )
+
+    # Start from an empty log: creating the invite code above was recorded too.
+    async with database.AsyncSessionLocal() as db:
+        await db.execute(delete(AuditLog))
+        await db.commit()
 
     # Equal timestamps exercise the tie-breaker across the page boundary.
     timestamp = database.utcnow()

@@ -5,7 +5,7 @@ from datetime import date, timedelta
 
 import pytest
 
-from tests.conftest import register_and_headers
+from tests.conftest import new_invite_code, register_and_headers
 
 # Cross-module read tools, visible to any key that can read notes, todos or tasks.
 SHARED_READ_TOOLS = {"list_files", "list_trash", "list_people"}
@@ -35,9 +35,7 @@ def _tool_json(resp) -> dict:
 @pytest.mark.asyncio
 async def test_todos_lists_subtasks_views_trash_search_and_isolation(client):
     headers_a, _ = await register_and_headers(client, "todoa", "todoa@example.com")
-    invite_code = (await client.get("/api/v1/admin/invite-code", headers=headers_a)).json()[
-        "invite_code"
-    ]
+    invite_code = await new_invite_code(client, headers_a)
     headers_b, _ = await register_and_headers(
         client, "todob", "todob@example.com", invite_code=invite_code
     )

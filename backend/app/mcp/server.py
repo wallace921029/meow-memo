@@ -33,6 +33,7 @@ from app.schemas.friends import (
     FriendRequestCreate,
     ShareableResourceType,
 )
+from app.schemas.invite_codes import InviteCodesCreate, InviteCodeStatus, InviteCodeUpdate
 from app.schemas.memories import MemoryCreate, MemoryOut, MemoryPromoteRequest, MemoryUpdate
 from app.schemas.note_shares import NoteShareUpdate
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteGroupUpdate, NoteUpdate
@@ -62,6 +63,7 @@ from app.services import audit as audit_service
 from app.services import embedding as embedding_service
 from app.services import files as files_service
 from app.services import friends as friends_service
+from app.services import invite_codes as invite_codes_service
 from app.services import mcp_keys as mcp_keys_service
 from app.services import memories as memories_service
 from app.services import note_shares as note_shares_service
@@ -110,7 +112,7 @@ TOOL_REQUIRED_SCOPES: dict[str, str | tuple[str, ...]] = {
     "manage_memory": "memories:write",
     "list_files": CONTENT_READ_SCOPES,
     "manage_file": ("notes:write", "todos:write", "tasks:write"),
-    "list_trash": (*CONTENT_READ_SCOPES, "memories:read"),
+    "list_trash": (*CONTENT_READ_SCOPES, "memories:read", "account:read"),
     "list_people": (*CONTENT_READ_SCOPES, "friends:read"),
     "manage_friend": "friends:write",
     "manage_collaborator": "friends:write",
@@ -262,6 +264,7 @@ RESOURCE_SCOPE_FAMILY: dict[str, str] = {
     "todo_subtask": "todos",
     "task_subtask": "tasks",
     "memory": "memories",
+    "invite_code": "account",
 }
 
 Limit = Annotated[int, Field(description="每页条数，最大 200")]
@@ -1532,7 +1535,7 @@ async def list_trash(
     limit: Limit = 50,
     offset: Offset = 0,
 ) -> dict[str, Any]:
-    """查看回收站 trash 中已删除的内容（笔记、待办、任务、记忆、附件、子任务、泳道及各类容器），最近删除的在前。恢复时将 id 传给对应 manage_* 工具的 restore 操作。"""
+    """查看回收站 trash 中已删除的内容（笔记、待办、任务、记忆、附件、子任务、泳道、邀请码及各类容器），最近删除的在前。恢复时将 id 传给对应 manage_* 工具的 restore 操作。"""
     actor = _require_actor()
 
     def scopes_of(kind: TrashResourceType, module: str | None = None) -> tuple[str, ...]:
@@ -1725,9 +1728,9 @@ async def _require_superadmin(db: AsyncSession, actor: ActorContext) -> None:
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def query_account(
     section: Annotated[
-        Literal["profile", "audit_logs", "embedding", "mcp_keys", "users", "invite_code"],
+        Literal["profile", "audit_logs", "embedding", "mcp_keys", "users", "invite_codes"],
         Field(
-            description="profile 用户信息与存储用量；audit_logs 操作日志；embedding 语义检索配置；mcp_keys 已签发的 API Key；users 平台用户、invite_code 注册邀请码（仅超级管理员）"
+            description="profile 用户信息与存储用量；audit_logs 操作日志；embedding 语义检索配置；mcp_keys 已签发的 API Key；users 平台用户、invite_codes 注册邀请码（仅超级管理员）"
         ),
     ] = "profile",
     actor_type: Annotated[
@@ -1735,10 +1738,15 @@ async def query_account(
         Field(description="仅 audit_logs：user 人工操作，mcp AI 操作"),
     ] = None,
     q: Annotated[
-        str | None, Field(description="仅 users：用户名 / 昵称 / 邮箱 / 用户 ID 包含的文字")
+        str | None,
+        Field(description="users：用户名 / 昵称 / 邮箱 / 用户 ID 包含的文字；invite_codes：邀请码或备注"),
+    ] = None,
+    status: Annotated[
+        InviteCodeStatus | None,
+        Field(description="仅 invite_codes：active 可用，used_up 次数用完，expired 已过期"),
     ] = None,
     level: Annotated[int | None, Field(description="仅 users：用户等级 1~6")] = None,
-    limit: Annotated[int, Field(description="audit_logs / users 每页条数，最大 100")] = 20,
+    limit: Annotated[int, Field(description="audit_logs / users / invite_codes 每页条数，最大 100")] = 20,
     offset: Offset = 0,
 ) -> dict[str, Any]:
     """查看账户 account：个人资料、存储空间 storage、操作审计日志 audit log、语义检索 embedding 配置、API Key 列表；超级管理员还可查看平台用户与邀请码。"""
@@ -1767,7 +1775,9 @@ async def query_account(
         await _require_superadmin(db, actor)
         if section == "users":
             return _dump(await admin_service.list_platform_users(db, q=q, level=level, **page))
-        return _dump(await admin_service.get_invite_code(db, actor))
+        return _dump(
+            await invite_codes_service.list_invite_codes(db, q=q, status_filter=status, **page)
+        )
 
 
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
@@ -1781,10 +1791,13 @@ async def manage_account(
             "reindex_embedding",
             "create_mcp_key",
             "delete_mcp_key",
-            "refresh_invite_code",
+            "create_invite_codes",
+            "update_invite_code",
+            "delete_invite_code",
+            "restore_invite_code",
             "set_user_level",
         ],
-        Field(description="refresh_invite_code 与 set_user_level 仅超级管理员"),
+        Field(description="*_invite_code(s) 与 set_user_level 仅超级管理员"),
     ],
     nickname: Annotated[str | None, Field(description="update_profile：昵称；\"\" 清除")] = None,
     avatar: Annotated[
@@ -1814,13 +1827,28 @@ async def manage_account(
         Field(description="create_mcp_key：权限，不能超出当前 Key；省略则与当前 Key 相同"),
     ] = None,
     expires_in_days: Annotated[
-        int | None, Field(description="create_mcp_key：有效天数，不能晚于当前 Key；省略为永久")
+        int | None,
+        Field(
+            description="有效天数，从现在算起。create_mcp_key：不能晚于当前 Key；create_invite_codes：省略为永久；update_invite_code：0 改为永久"
+        ),
     ] = None,
     key_id: Annotated[str | None, Field(description="delete_mcp_key：API Key 的 id")] = None,
+    invite_code_id: Annotated[
+        str | None, Field(description="update / delete / restore_invite_code：邀请码的 id（不是码本身）")
+    ] = None,
+    count: Annotated[
+        int, Field(description="create_invite_codes：生成个数，最大 100；以下限制对每个码分别生效")
+    ] = 1,
+    max_uses: Annotated[
+        int | None, Field(description="*_invite_code(s)：每个码可注册的人数；省略为不限，更新时 0 改为不限")
+    ] = None,
+    note: Annotated[
+        str | None, Field(description="*_invite_code(s)：备注，如发给谁；更新时 \"\" 清除")
+    ] = None,
     user_id: Annotated[str | None, Field(description="set_user_level：目标用户 id")] = None,
     level: Annotated[int | None, Field(description="set_user_level：等级 1~6")] = None,
 ) -> dict[str, Any]:
-    """修改账户 account 设置：昵称头像、登录密码 password、语义检索 embedding（配置 / 测试 / 重建索引）、签发或删除 API Key（删除后立即失效且不可恢复）；超级管理员还可刷新邀请码、调整用户等级。"""
+    """修改账户 account 设置：昵称头像、登录密码 password、语义检索 embedding（配置 / 测试 / 重建索引）、签发或删除 API Key（删除后立即失效且不可恢复）；超级管理员还可批量创建、修改、删除邀请码 invite code，调整用户等级。"""
     actor = _require_actor("account:write")
     async with _mcp_session() as db:
         if action == "update_profile":
@@ -1878,8 +1906,29 @@ async def manage_account(
             return {"status": "deleted", "key_id": ref}
 
         await _require_superadmin(db, actor)
-        if action == "refresh_invite_code":
-            return _dump(await admin_service.refresh_invite_code(db, actor))
+        if action == "create_invite_codes":
+            created = await invite_codes_service.create_invite_codes(
+                db,
+                actor,
+                InviteCodesCreate(
+                    count=count, max_uses=max_uses, expires_in_days=expires_in_days, note=note
+                ),
+            )
+            return {"items": [_dump(code) for code in created]}
+        if action.endswith("_invite_code"):
+            code_id = _need(invite_code_id, f"action='{action}' 必须提供 invite_code_id")
+            if action == "delete_invite_code":
+                await invite_codes_service.delete_invite_code(db, actor, code_id)
+                return {"status": "deleted", "invite_code_id": code_id}
+            if action == "restore_invite_code":
+                return await _restore(db, actor, "invite_code", code_id)
+            changes = _given(max_uses=max_uses, expires_in_days=expires_in_days, note=note)
+            limits = {name: value or None for name, value in changes.items()}
+            return _dump(
+                await invite_codes_service.update_invite_code(
+                    db, actor, code_id, InviteCodeUpdate(**limits)
+                )
+            )
         if level is None:
             raise ToolError("action='set_user_level' 必须提供 level")
         return _dump(

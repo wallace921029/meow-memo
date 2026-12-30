@@ -13,15 +13,9 @@ from app.schemas.auth import (
     AdminUserOut,
     AdminUsersPageOut,
     AdminUsersSummaryOut,
-    InviteCodeOut,
     StorageBreakdownOut,
 )
 from app.services.audit import ActorContext, record_audit
-from app.services.platform import (
-    generate_invite_code,
-    get_or_create_platform_settings,
-    to_invite_code_out,
-)
 from app.services.storage import (
     StorageBreakdown,
     compute_bulk_storage_breakdowns,
@@ -54,32 +48,6 @@ def _to_admin_user_out(u: User, breakdown: StorageBreakdown) -> AdminUserOut:
         ),
         created_at=u.created_at,
     )
-
-
-async def get_invite_code(db: AsyncSession, actor: ActorContext) -> InviteCodeOut:
-    settings = await get_or_create_platform_settings(db, updated_by=actor.tenant_id)
-    await db.commit()
-    return to_invite_code_out(settings)
-
-
-async def refresh_invite_code(db: AsyncSession, actor: ActorContext) -> InviteCodeOut:
-    settings = await get_or_create_platform_settings(db, updated_by=actor.tenant_id)
-    settings.invite_code = generate_invite_code()
-    settings.invite_code_usage_count = 0
-    settings.invite_code_updated_at = utcnow()
-    settings.invite_code_updated_by = actor.tenant_id
-
-    await record_audit(
-        db,
-        actor,
-        "refresh_invite_code",
-        "platform_settings",
-        "1",
-        "超级管理员刷新了平台注册邀请码",
-    )
-    await db.commit()
-    await db.refresh(settings)
-    return to_invite_code_out(settings)
 
 
 async def list_platform_users(

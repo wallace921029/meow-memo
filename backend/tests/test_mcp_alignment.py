@@ -11,7 +11,7 @@ from app.core.config import get_settings
 from app.core.security import VALID_MCP_SCOPES
 from app.main import create_app
 from app.mcp.server import TOOL_REQUIRED_SCOPES, mcp_server
-from tests.conftest import register_and_headers
+from tests.conftest import new_invite_code, register_and_headers
 
 V1 = "/api/v1"
 
@@ -103,7 +103,7 @@ COVERED |= {
     "GET /settings/embedding": "query_account",
     "GET /mcp-keys": "query_account",
     "GET /admin/users": "query_account",
-    "GET /admin/invite-code": "query_account",
+    "GET /admin/invite-codes": "query_account",
     "PUT /auth/me": "manage_account:update_profile",
     "PUT /auth/password": "manage_account:change_password",
     "PUT /settings/embedding": "manage_account:update_embedding",
@@ -111,7 +111,9 @@ COVERED |= {
     "POST /settings/embedding/reindex": "manage_account:reindex_embedding",
     "POST /mcp-keys": "manage_account:create_mcp_key",
     "DELETE /mcp-keys/{key_id}": "manage_account:delete_mcp_key",
-    "POST /admin/invite-code/refresh": "manage_account:refresh_invite_code",
+    "POST /admin/invite-codes": "manage_account:create_invite_codes",
+    "PATCH /admin/invite-codes/{code_id}": "manage_account:update_invite_code",
+    "DELETE /admin/invite-codes/{code_id}": "manage_account:delete_invite_code",
     "PATCH /admin/users/{user_id}/level": "manage_account:set_user_level",
 }
 
@@ -179,9 +181,9 @@ async def _key(client, headers, scopes=VALID_MCP_SCOPES) -> str:
 
 async def _two_users(client):
     headers_a, a = await register_and_headers(client, "alice", "alice@example.com")
-    invite = (await client.get("/api/v1/admin/invite-code", headers=headers_a)).json()
+    invite = await new_invite_code(client, headers_a)
     headers_b, b = await register_and_headers(
-        client, "bob", "bob@example.com", invite_code=invite["invite_code"]
+        client, "bob", "bob@example.com", invite_code=invite
     )
     return headers_a, a["user"], headers_b, b["user"]
 
@@ -209,6 +211,8 @@ async def test_every_rest_endpoint_is_covered_or_deliberately_excluded():
         actions = tool.input_schema["properties"].get("action", {}).get("enum", [])
         if "delete" in actions:
             assert "restore" in actions, name
+        if "delete_invite_code" in actions:
+            assert "restore_invite_code" in actions, name
 
 
 async def test_tools_are_documented_compact_and_scoped():
@@ -615,19 +619,39 @@ async def test_account_and_platform_administration(client):
     await _ok(client, admin_key, "manage_account", action="delete_mcp_key", key_id=child["id"])
 
     # Platform administration belongs to the superadmin only.
-    code = await _ok(client, admin_key, "query_account", section="invite_code")
-    fresh = await _ok(client, admin_key, "manage_account", action="refresh_invite_code")
-    assert fresh["invite_code"] != code["invite_code"]
+    made = await _ok(
+        client, admin_key, "manage_account",
+        action="create_invite_codes", count=3, max_uses=1, expires_in_days=7, note="群友",
+    )
+    assert len({c["code"] for c in made["items"]}) == 3
+    code = {"invite_code_id": made["items"][0]["id"]}
+    edited = await _ok(
+        client, admin_key, "manage_account",
+        action="update_invite_code", **code, max_uses=0, expires_in_days=0,
+    )
+    assert (edited["max_uses"], edited["expires_at"], edited["note"]) == (None, None, "群友")
+    await _ok(client, admin_key, "manage_account", action="delete_invite_code", **code)
+    listed = await _ok(client, admin_key, "query_account", section="invite_codes", q="群友", limit=1)
+    assert (len(listed["items"]), listed["total"], listed["has_more"]) == (1, 2, True)
+    trash = await _ok(client, admin_key, "list_trash", resource_type="invite_code")
+    assert [i["id"] for i in trash["items"]] == [code["invite_code_id"]]
+    await _ok(client, admin_key, "manage_account", action="restore_invite_code", **code)
+    active = await _ok(client, admin_key, "query_account", section="invite_codes", status="active")
+    assert active["total"] == 4  # including the one Bob registered with
     leveled = await _ok(
         client, admin_key, "manage_account", action="set_user_level", user_id=bob["id"], level=3
     )
     assert leveled["level"] == 3
     assert (await _ok(client, admin_key, "query_account", section="users"))["total"] == 2
-    for section in ("users", "invite_code"):
+    for section in ("users", "invite_codes"):
         assert "超级管理员" in await _err(client, user_key, "query_account", section=section)
-    for action in ("refresh_invite_code", "set_user_level"):
+    for action in (
+        "create_invite_codes", "update_invite_code", "delete_invite_code",
+        "restore_invite_code", "set_user_level",
+    ):
         assert "超级管理员" in await _err(
-            client, user_key, "manage_account", action=action, user_id=bob["id"], level=6
+            client, user_key, "manage_account",
+            action=action, user_id=bob["id"], level=6, **code,
         )
 
     logs = await _ok(
@@ -635,7 +659,8 @@ async def test_account_and_platform_administration(client):
     )
     assert {
         "update_profile", "update_embedding_config", "delete_mcp_key",
-        "refresh_invite_code", "update_user_level",
+        "create_invite_codes", "update_invite_code", "delete_invite_code",
+        "restore_invite_code", "update_user_level",
     } <= {log["action"] for log in logs["items"]}
 
 

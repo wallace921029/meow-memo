@@ -205,7 +205,7 @@ flowchart TB
 | 附件 | `list_files` | `manage_file`（upload / create_upload_url / delete / restore） |
 | 回收站 | `list_trash` | 各 `manage_*` 的 `restore` |
 | 好友协作 `friends:*` | `list_people` | `manage_friend`、`manage_collaborator` |
-| 账户与平台 `account:*` | `query_account`（用户信息 / 审计日志 / Embedding / API Key / 平台用户 / 邀请码） | `manage_account` |
+| 账户与平台 `account:*` | `query_account`（用户信息 / 审计日志 / Embedding / API Key / 平台用户 / 邀请码） | `manage_account`（含邀请码批量创建、修改、删除与恢复） |
 
 - 附件与回收站没有独立 Scope，按所属对象的模块校验：只有 `notes:read` 的 Key 只能看到笔记的附件和已删除笔记。
 - `manage_collaborator` 需要 `friends:write` 加上对应模块的写权限；`list_people` 查看某对象的成员只需该模块的读权限。
