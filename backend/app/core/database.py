@@ -101,6 +101,13 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
                     sync_conn.execute(
                         text("ALTER TABLE users ADD COLUMN is_superadmin BOOLEAN NOT NULL DEFAULT 0")
                     )
+                if "level" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE users ADD COLUMN level INTEGER NOT NULL DEFAULT 1")
+                    )
+                    sync_conn.execute(
+                        text("UPDATE users SET level = 6 WHERE is_superadmin = 1")
+                    )
                 if sync_conn.dialect.name == "sqlite":
                     if "nickname" not in cols:
                         sync_conn.execute(text("ALTER TABLE users ADD COLUMN nickname VARCHAR(32)"))
@@ -135,6 +142,48 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
                 if "key_encrypted" not in cols:
                     sync_conn.execute(
                         text("ALTER TABLE mcp_api_keys ADD COLUMN key_encrypted TEXT")
+                    )
+            if "notes" in tables:
+                cols = {c["name"] for c in inspector.get_columns("notes")}
+                if "version" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE notes ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+                    )
+                if "created_by_user_id" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE notes ADD COLUMN created_by_user_id VARCHAR(36)")
+                    )
+                if "updated_by_user_id" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE notes ADD COLUMN updated_by_user_id VARCHAR(36)")
+                    )
+            if "todo_items" in tables:
+                cols = {c["name"] for c in inspector.get_columns("todo_items")}
+                if "assignee_user_id" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE todo_items ADD COLUMN assignee_user_id VARCHAR(36)")
+                    )
+                if "created_by_user_id" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE todo_items ADD COLUMN created_by_user_id VARCHAR(36)")
+                    )
+                if "updated_by_user_id" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE todo_items ADD COLUMN updated_by_user_id VARCHAR(36)")
+                    )
+            if "task_items" in tables:
+                cols = {c["name"] for c in inspector.get_columns("task_items")}
+                if "assignee_user_id" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE task_items ADD COLUMN assignee_user_id VARCHAR(36)")
+                    )
+                if "created_by_user_id" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE task_items ADD COLUMN created_by_user_id VARCHAR(36)")
+                    )
+                if "updated_by_user_id" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE task_items ADD COLUMN updated_by_user_id VARCHAR(36)")
                     )
 
         await conn.run_sync(_ensure_sqlite_compat_columns)

@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.schemas.friends import AccessRole
+
 
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=500)
@@ -32,6 +34,9 @@ class SearchHit(BaseModel):
     project_id: str | None = None
     column_name: str | None = None
     issue_type: str | None = None
+    is_shared_with_me: bool = False
+    my_role: AccessRole = "owner"
+    owner_name: str | None = None
     updated_at: datetime
 
 

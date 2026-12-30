@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.schemas.friends import AccessRole, UserBriefOut
+
 TodoPriority = Literal["low", "medium", "high"]
 TodoSmartView = Literal["inbox", "today", "upcoming", "all", "completed"]
 
@@ -60,6 +62,7 @@ class TodoListCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     color: str | None = Field(default=None, max_length=24)
     sort_order: int = 0
+    collaborator_ids: list[str] = Field(default_factory=list)
 
     @field_validator("name")
     @classmethod
@@ -95,6 +98,10 @@ class TodoListOut(BaseModel):
     sort_order: int
     pending_count: int = 0
     total_count: int = 0
+    owner: UserBriefOut | None = None
+    my_role: AccessRole = "owner"
+    is_shared_with_me: bool = False
+    collaborator_count: int = 0
     created_at: datetime
     updated_at: datetime
 
@@ -138,6 +145,7 @@ class TodoCreate(BaseModel):
     list_id: str | None = None
     tags: list[str] = Field(default_factory=list)
     linked_note_id: str | None = None
+    assignee_user_id: str | None = None
     subtasks: list[str] = Field(default_factory=list)
 
     @field_validator("title")
@@ -155,6 +163,7 @@ class TodoUpdate(BaseModel):
     list_id: str | None = None
     tags: list[str] | None = None
     linked_note_id: str | None = None
+    assignee_user_id: str | None = None
     sort_order: int | None = None
 
     @field_validator("title")
@@ -176,6 +185,12 @@ class TodoOut(BaseModel):
     is_overdue: bool = False
     tags: list[str]
     linked_note_id: str | None
+    owner: UserBriefOut | None = None
+    my_role: AccessRole = "owner"
+    is_shared_with_me: bool = False
+    assignee_user_id: str | None = None
+    assignee: UserBriefOut | None = None
+    last_edited_by: UserBriefOut | None = None
     source_type: str
     source_label: str | None
     sort_order: int

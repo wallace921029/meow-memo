@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.schemas.friends import AccessRole, UserBriefOut
+
 
 class NoteGroupCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
@@ -24,6 +26,10 @@ class NoteGroupOut(BaseModel):
     name: str
     sort_order: int
     note_count: int = 0
+    owner: UserBriefOut | None = None
+    my_role: AccessRole = "owner"
+    is_shared_with_me: bool = False
+    collaborator_count: int = 0
     created_at: datetime
     updated_at: datetime
     children: list[NoteGroupOut] = Field(default_factory=list)
@@ -56,6 +62,7 @@ class NoteUpdate(BaseModel):
     group_id: str | None = None
     tags: list[str] | None = None
     is_pinned: bool | None = None
+    expected_version: int | None = None
 
 
 class NoteSummaryOut(BaseModel):
@@ -67,6 +74,12 @@ class NoteSummaryOut(BaseModel):
     tags: list[str]
     is_pinned: bool
     is_shared: bool = False
+    version: int = 1
+    owner: UserBriefOut | None = None
+    my_role: AccessRole = "owner"
+    is_shared_with_me: bool = False
+    collaborator_count: int = 0
+    last_edited_by: UserBriefOut | None = None
     source_type: str
     source_label: str | None
     created_at: datetime
@@ -82,6 +95,12 @@ class NoteOut(BaseModel):
     tags: list[str]
     is_pinned: bool
     is_shared: bool = False
+    version: int = 1
+    owner: UserBriefOut | None = None
+    my_role: AccessRole = "owner"
+    is_shared_with_me: bool = False
+    collaborator_count: int = 0
+    last_edited_by: UserBriefOut | None = None
     source_type: str
     source_label: str | None
     created_at: datetime

@@ -18,7 +18,76 @@ export interface User extends UserProfile {
   username: string;
   email: string;
   is_superadmin: boolean;
+  level?: number;
+  storage_used_bytes?: number;
+  storage_quota_bytes?: number | null;
+  is_storage_unlimited?: boolean;
   created_at: string;
+}
+
+export interface UserLevelTier {
+  level: number;
+  code: string;
+  name_zh: string;
+  name_en: string;
+  quota_gb: number | null;
+  quota_bytes: number | null;
+  is_hidden?: boolean;
+  is_unlimited?: boolean;
+}
+
+export interface StorageBreakdown {
+  notes_bytes: number;
+  todos_bytes: number;
+  tasks_bytes: number;
+  memories_bytes: number;
+  embeddings_bytes: number;
+}
+
+export interface UserStorageInfo {
+  level: number;
+  level_code: string;
+  level_name_zh: string;
+  level_name_en: string;
+  quota_gb: number | null;
+  quota_bytes: number | null;
+  is_unlimited?: boolean;
+  is_hidden_tier?: boolean;
+  used_bytes: number;
+  usage_percent: number;
+  breakdown: StorageBreakdown;
+  tiers: UserLevelTier[];
+}
+
+export interface AdminUserItem {
+  id: string;
+  public_id: string;
+  username: string;
+  nickname: string | null;
+  avatar: AvatarPreset;
+  email: string;
+  is_superadmin: boolean;
+  level: number;
+  storage_used_bytes: number;
+  storage_quota_bytes: number | null;
+  is_storage_unlimited?: boolean;
+  breakdown: StorageBreakdown;
+  created_at: string;
+}
+
+export interface AdminUsersSummary {
+  total_users: number;
+  total_storage_bytes: number;
+  unlimited_users: number;
+}
+
+export interface AdminUsersPage {
+  items: AdminUserItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  summary: AdminUsersSummary;
 }
 
 export interface RegistrationStatus {
@@ -39,12 +108,76 @@ export interface AuthTokenResponse {
   user: User;
 }
 
+export type AccessRole = "owner" | "editor" | "viewer";
+export type CollaboratorRole = "editor" | "viewer";
+export type ShareableResourceType = "note" | "note_group" | "todo_list" | "task_project";
+
+export interface UserBrief {
+  id: string;
+  public_id: string;
+  username: string;
+  nickname: string | null;
+  remark?: string | null;
+  display_name: string;
+  avatar: AvatarPreset;
+}
+
+export interface FriendUserSearch {
+  found: boolean;
+  user: UserBrief | null;
+  relation: "self" | "friend" | "outgoing_pending" | "incoming_pending" | "none";
+  request_id: string | null;
+}
+
+export interface FriendItem {
+  id: string;
+  friend: UserBrief;
+  remark: string | null;
+  created_at: string;
+}
+
+export interface FriendRequest {
+  id: string;
+  direction: "incoming" | "outgoing";
+  peer: UserBrief;
+  message: string | null;
+  status: "pending" | "accepted" | "rejected" | "cancelled";
+  created_at: string;
+  responded_at: string | null;
+}
+
+export interface FriendSummary {
+  friend_count: number;
+  pending_incoming_count: number;
+}
+
+export interface CollaboratorItem {
+  id: string;
+  user: UserBrief;
+  role: CollaboratorRole;
+  created_at: string;
+}
+
+export interface ResourceCollaborators {
+  resource_type: ShareableResourceType;
+  resource_id: string;
+  owner: UserBrief;
+  my_role: AccessRole;
+  collaborators: CollaboratorItem[];
+  inherited_from_group_id?: string | null;
+  inherited_from_group_name?: string | null;
+}
+
 export interface NoteGroup {
   id: string;
   parent_id: string | null;
   name: string;
   sort_order: number;
   note_count: number;
+  owner?: UserBrief | null;
+  my_role?: AccessRole;
+  is_shared_with_me?: boolean;
+  collaborator_count?: number;
   created_at: string;
   updated_at: string;
   children: NoteGroup[];
@@ -61,6 +194,12 @@ export interface NoteSummary {
   tags: string[];
   is_pinned: boolean;
   is_shared?: boolean;
+  version?: number;
+  owner?: UserBrief | null;
+  my_role?: AccessRole;
+  is_shared_with_me?: boolean;
+  collaborator_count?: number;
+  last_edited_by?: UserBrief | null;
   source_type: string;
   source_label: string | null;
   created_at: string;
@@ -146,6 +285,10 @@ export interface TodoList {
   sort_order: number;
   pending_count: number;
   total_count: number;
+  owner?: UserBrief | null;
+  my_role?: AccessRole;
+  is_shared_with_me?: boolean;
+  collaborator_count?: number;
   created_at: string;
   updated_at: string;
 }
@@ -173,6 +316,12 @@ export interface TodoItem {
   is_overdue: boolean;
   tags: string[];
   linked_note_id: string | null;
+  owner?: UserBrief | null;
+  my_role?: AccessRole;
+  is_shared_with_me?: boolean;
+  assignee_user_id?: string | null;
+  assignee?: UserBrief | null;
+  last_edited_by?: UserBrief | null;
   source_type: string;
   source_label: string | null;
   sort_order: number;
@@ -226,6 +375,10 @@ export interface TaskProject {
   sort_order: number;
   open_count: number;
   total_count: number;
+  owner?: UserBrief | null;
+  my_role?: AccessRole;
+  is_shared_with_me?: boolean;
+  collaborator_count?: number;
   columns: TaskColumn[];
   created_at: string;
   updated_at: string;
@@ -263,6 +416,12 @@ export interface TaskItem {
   completed_at: string | null;
   tags: string[];
   linked_note_id: string | null;
+  owner?: UserBrief | null;
+  my_role?: AccessRole;
+  is_shared_with_me?: boolean;
+  assignee_user_id?: string | null;
+  assignee?: UserBrief | null;
+  last_edited_by?: UserBrief | null;
   source_type: string;
   source_label: string | null;
   sort_order: number;
@@ -307,6 +466,9 @@ export interface SearchHit {
   project_id?: string | null;
   column_name?: string | null;
   issue_type?: TaskIssueType | null;
+  is_shared_with_me?: boolean;
+  my_role?: AccessRole;
+  owner_name?: string | null;
   updated_at: string;
 }
 

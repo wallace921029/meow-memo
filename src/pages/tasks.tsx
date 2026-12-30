@@ -29,11 +29,13 @@ import {
   Plus,
   Search,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
 import { SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import type {
+  FriendItem,
   TaskBoard,
   TaskColumn,
   TaskColumnCategory,
@@ -43,6 +45,8 @@ import type {
   TaskProject,
   TaskSubtask,
 } from "@/types/api";
+import { CollaboratorsDialog } from "@/components/collaboration/collaborators-dialog";
+import { CatAvatar } from "@/components/ui/cat-avatar";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
 import {
   TASK_ISSUE_TYPE_META,
@@ -156,6 +160,9 @@ export default function TasksPage() {
   const [projKey, setProjKey] = useState("");
   const [projDesc, setProjDesc] = useState("");
   const [projColor, setProjColor] = useState("violet");
+  const [projFriends, setProjFriends] = useState<FriendItem[]>([]);
+  const [selectedProjCollabIds, setSelectedProjCollabIds] = useState<string[]>([]);
+  const [collabProjectTarget, setCollabProjectTarget] = useState<TaskProject | null>(null);
   const [deleteProjectTarget, setDeleteProjectTarget] = useState<TaskProject | null>(null);
 
   // Swimlane Dialog
@@ -272,6 +279,15 @@ export default function TasksPage() {
     () => projects.find((p) => p.id === selectedProjectId) ?? board?.project ?? null,
     [board?.project, projects, selectedProjectId],
   );
+  const ownProjects = useMemo(
+    () => projects.filter((p) => !p.is_shared_with_me && (p.collaborator_count ?? 0) === 0),
+    [projects],
+  );
+  const sharedProjects = useMemo(
+    () => projects.filter((p) => p.is_shared_with_me || (p.collaborator_count ?? 0) > 0),
+    [projects],
+  );
+  const isBoardReadOnly = activeProject?.my_role === "viewer";
 
   const reloadAll = useCallback(async () => {
     await loadProjects();
@@ -279,6 +295,18 @@ export default function TasksPage() {
       await loadBoard(selectedProjectId, true);
     }
   }, [loadBoard, loadProjects, selectedProjectId]);
+
+  // Silent auto-refresh on focus & short interval for multi-friend board collaboration
+  useEffect(() => {
+    if (!showingBoard || !selectedProjectId) return;
+    const onFocus = () => void reloadAll();
+    const timer = window.setInterval(() => void reloadAll(), 20000);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [reloadAll, selectedProjectId, showingBoard]);
 
   function openTaskEditor(task?: TaskItem, defaultColumnId?: string | null) {
     if (!activeProject) return;
@@ -304,7 +332,12 @@ export default function TasksPage() {
     setProjKey("");
     setProjDesc("");
     setProjColor("violet");
+    setSelectedProjCollabIds([]);
     setProjectDialogOpen(true);
+    api
+      .get<FriendItem[]>("/friends")
+      .then((res) => setProjFriends(res.data))
+      .catch(() => setProjFriends([]));
   }
 
   function openEditProject(p: TaskProject) {
@@ -313,6 +346,7 @@ export default function TasksPage() {
     setProjKey(p.key);
     setProjDesc(p.description || "");
     setProjColor(p.color || "violet");
+    setSelectedProjCollabIds([]);
     setProjectDialogOpen(true);
   }
 
@@ -336,6 +370,7 @@ export default function TasksPage() {
           key: projKey.trim() ? projKey.trim().toUpperCase() : null,
           description: projDesc.trim(),
           color: projColor,
+          collaborator_ids: selectedProjCollabIds,
         });
         setProjectDialogOpen(false);
         setSelectedProjectId(res.data.id);
@@ -632,11 +667,17 @@ export default function TasksPage() {
     return (
       <article
         key={task.id}
-        draggable={!isMobile}
-        onDragStart={(e) => onCardDragStart(e, task)}
+        draggable={!isMobile && !isBoardReadOnly}
+        onDragStart={(e) => {
+          if (!isBoardReadOnly) onCardDragStart(e, task);
+        }}
         onDragEnd={onCardDragEnd}
-        onDragOver={(e) => onCardDragOver(e, laneId, task.id)}
-        onDrop={(e) => onDropIntoLane(e, laneId, task.id)}
+        onDragOver={(e) => {
+          if (!isBoardReadOnly) onCardDragOver(e, laneId, task.id);
+        }}
+        onDrop={(e) => {
+          if (!isBoardReadOnly) onDropIntoLane(e, laneId, task.id);
+        }}
         onClick={() => openTaskEditor(task)}
         className={`glass-card group relative cursor-pointer rounded-2xl p-3.5 transition-all hover:border-primary/45 ${
           isDragging ? "scale-[0.98] opacity-40" : ""
@@ -674,9 +715,9 @@ export default function TasksPage() {
               <DropdownMenuContent align="end" className="w-40">
                 <DropdownMenuItem onClick={() => openTaskEditor(task)}>
                   <Pencil className="size-3.5" />
-                  {t("common.edit")}
+                  {isBoardReadOnly ? t("notes.viewPreview") : t("common.edit")}
                 </DropdownMenuItem>
-                {board && board.lanes.length > 1 && (
+                {!isBoardReadOnly && board && board.lanes.length > 1 && (
                   <DropdownMenuSub>
                     <DropdownMenuSubTrigger>
                       <ArrowRight className="size-3.5" />
@@ -700,14 +741,18 @@ export default function TasksPage() {
                     </DropdownMenuSubContent>
                   </DropdownMenuSub>
                 )}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  variant="destructive"
-                  onClick={() => void handleDeleteTask(task)}
-                >
-                  <Trash2 className="size-3.5" />
-                  {t("common.delete")}
-                </DropdownMenuItem>
+                {!isBoardReadOnly && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      variant="destructive"
+                      onClick={() => void handleDeleteTask(task)}
+                    >
+                      <Trash2 className="size-3.5" />
+                      {t("common.delete")}
+                    </DropdownMenuItem>
+                  </>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
@@ -833,6 +878,13 @@ export default function TasksPage() {
             </button>
           )}
 
+          {task.assignee && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10.5px] font-medium text-foreground">
+              <CatAvatar preset={task.assignee.avatar} className="size-3.5" />
+              <span className="max-w-20 truncate">{task.assignee.display_name}</span>
+            </span>
+          )}
+
           {task.tags.slice(0, 2).map((tg) => (
             <span
               key={tg}
@@ -905,12 +957,12 @@ export default function TasksPage() {
               </SimpleTooltip>
             </div>
 
-            {projects.length === 0 && !loadingProjects ? (
+            {ownProjects.length === 0 && !loadingProjects ? (
               <div className="px-2.5 py-2 text-[11.5px] text-muted-foreground/75">
                 {t("tasks.projectEmptyHint")}
               </div>
             ) : (
-              projects.map((proj) => {
+              ownProjects.map((proj) => {
                 const active = selectedProjectId === proj.id;
                 return (
                   <div
@@ -954,7 +1006,11 @@ export default function TasksPage() {
                         >
                           <MoreHorizontal className="size-3.5" />
                         </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" className="w-36">
+                        <DropdownMenuContent align="end" className="w-40">
+                          <DropdownMenuItem onClick={() => setCollabProjectTarget(proj)}>
+                            <Users className="size-3.5" />
+                            {t("collab.manageMembersBtn")}
+                          </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => openEditProject(proj)}>
                             <Pencil className="size-3.5" />
                             {t("tasks.editProject")}
@@ -975,6 +1031,95 @@ export default function TasksPage() {
               })
             )}
           </div>
+
+          {/* Shared with Me Projects */}
+          {sharedProjects.length > 0 && (
+            <div className="space-y-0.5 border-t border-border/50 pt-3">
+              <div className="flex items-center gap-1.5 px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
+                <Users className="size-3 text-primary/80" />
+                <span>{t("collab.sharedWithMeSection")}</span>
+              </div>
+              {sharedProjects.map((proj) => {
+                const active = selectedProjectId === proj.id;
+                return (
+                  <div
+                    key={proj.id}
+                    className={`group relative flex h-9 items-center rounded-[11px] border border-transparent px-2.5 text-[13px] transition-colors ${
+                      active
+                        ? "font-semibold text-foreground"
+                        : "text-muted-foreground hover:bg-foreground/[0.045] hover:text-foreground"
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="tasks-project-pill"
+                        transition={SPRING_SNAPPY}
+                        className="glass-active-row pointer-events-none absolute inset-0 rounded-[11px]"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedProjectId(proj.id)}
+                      className="relative z-10 flex min-w-0 flex-1 items-center gap-2 text-left"
+                    >
+                      <span
+                        className={`size-2 shrink-0 rounded-full ${getListDotClass(proj.color)}`}
+                        style={getListDotStyle(proj.color)}
+                      />
+                      <span className="shrink-0 rounded bg-secondary/90 px-1 py-0.5 font-mono text-[10px] font-semibold text-muted-foreground">
+                        {proj.key}
+                      </span>
+                      <TruncatedText
+                        text={
+                          proj.is_shared_with_me && proj.owner
+                            ? `${proj.name} · ${proj.owner.display_name}`
+                            : proj.name
+                        }
+                        side="right"
+                        className="min-w-0 flex-1"
+                      />
+                    </button>
+
+                    <div className="relative z-10 flex h-6 w-7 shrink-0 items-center justify-end">
+                      <span className="text-[11px] text-muted-foreground/75 tabular-nums transition-opacity group-hover:opacity-0 group-focus-within:opacity-0 group-has-[[data-popup-open]]:opacity-0">
+                        {proj.open_count}
+                      </span>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger
+                          aria-label={t("tasks.cardActions")}
+                          className="absolute inset-0 flex items-center justify-end text-muted-foreground opacity-0 outline-none transition-opacity hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 group-has-[[data-popup-open]]:opacity-100"
+                        >
+                          <MoreHorizontal className="size-3.5" />
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-40">
+                          <DropdownMenuItem onClick={() => setCollabProjectTarget(proj)}>
+                            <Users className="size-3.5" />
+                            {t("collab.manageMembersBtn")}
+                          </DropdownMenuItem>
+                          {proj.my_role === "owner" && (
+                            <>
+                              <DropdownMenuItem onClick={() => openEditProject(proj)}>
+                                <Pencil className="size-3.5" />
+                                {t("tasks.editProject")}
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant="destructive"
+                                onClick={() => setDeleteProjectTarget(proj)}
+                              >
+                                <Trash2 className="size-3.5" />
+                                {t("tasks.deleteProject")}
+                              </DropdownMenuItem>
+                            </>
+                          )}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           {/* Issue Type Quick Filter */}
           <div className="space-y-0.5">
@@ -1129,6 +1274,23 @@ export default function TasksPage() {
             <Button
               size="sm"
               variant="outline"
+              className="h-8 rounded-[10px] px-2.5 text-xs"
+              onClick={() => setCollabProjectTarget(activeProject)}
+            >
+              <Users className="size-3.5 text-primary" />
+              <span className="hidden sm:inline">{t("collab.membersShort")}</span>
+              {(activeProject.collaborator_count ?? 0) > 0 && (
+                <span className="rounded-full bg-primary/12 px-1.5 text-[10.5px] font-semibold text-primary tabular-nums">
+                  {(activeProject.collaborator_count ?? 0) + 1}
+                </span>
+              )}
+            </Button>
+          )}
+
+          {activeProject && !isBoardReadOnly && (
+            <Button
+              size="sm"
+              variant="outline"
               className="hidden h-8 rounded-[10px] px-2.5 text-xs md:inline-flex"
               onClick={openCreateLane}
             >
@@ -1137,17 +1299,19 @@ export default function TasksPage() {
             </Button>
           )}
 
-          <Button
-            size="sm"
-            aria-label={activeProject ? t("tasks.newTask") : t("tasks.newProject")}
-            className="size-8 shrink-0 rounded-[10px] p-0 text-xs md:w-auto md:px-3"
-            onClick={() => (activeProject ? openTaskEditor() : openCreateProject())}
-          >
-            <Plus className="size-4 md:size-3.5" />
-            <span className="hidden md:inline">
-              {activeProject ? t("tasks.newTask") : t("tasks.newProject")}
-            </span>
-          </Button>
+          {(!activeProject || !isBoardReadOnly) && (
+            <Button
+              size="sm"
+              aria-label={activeProject ? t("tasks.newTask") : t("tasks.newProject")}
+              className="size-8 shrink-0 rounded-[10px] p-0 text-xs md:w-auto md:px-3"
+              onClick={() => (activeProject ? openTaskEditor() : openCreateProject())}
+            >
+              <Plus className="size-4 md:size-3.5" />
+              <span className="hidden md:inline">
+                {activeProject ? t("tasks.newTask") : t("tasks.newProject")}
+              </span>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -1323,56 +1487,58 @@ export default function TasksPage() {
                         )}
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-0.5">
-                        <SimpleTooltip content={t("tasks.newTask")} side="top">
-                          <button
-                            type="button"
-                            onClick={() => openTaskEditor(undefined, col.id)}
-                            className="flex size-6.5 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
-                          >
-                            <Plus className="size-3.5" />
-                          </button>
-                        </SimpleTooltip>
+                      {!isBoardReadOnly && (
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <SimpleTooltip content={t("tasks.newTask")} side="top">
+                            <button
+                              type="button"
+                              onClick={() => openTaskEditor(undefined, col.id)}
+                              className="flex size-6.5 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+                            >
+                              <Plus className="size-3.5" />
+                            </button>
+                          </SimpleTooltip>
 
-                        <DropdownMenu>
-                          <DropdownMenuTrigger
-                            aria-label={t("tasks.cardActions")}
-                            className="flex size-6.5 items-center justify-center rounded-lg text-muted-foreground transition-colors outline-none hover:bg-foreground/[0.06] hover:text-foreground"
-                          >
-                            <MoreHorizontal className="size-3.5" />
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end" className="w-40">
-                            <DropdownMenuItem onClick={() => openEditLane(col)}>
-                              <Pencil className="size-3.5" />
-                              {t("tasks.editLane")}
-                            </DropdownMenuItem>
-                            {laneIdx > 0 && (
-                              <DropdownMenuItem onClick={() => void handleShiftLane(col, -1)}>
-                                <ArrowLeft className="size-3.5" />
-                                {t("tasks.moveLaneLeft")}
+                          <DropdownMenu>
+                            <DropdownMenuTrigger
+                              aria-label={t("tasks.cardActions")}
+                              className="flex size-6.5 items-center justify-center rounded-lg text-muted-foreground transition-colors outline-none hover:bg-foreground/[0.06] hover:text-foreground"
+                            >
+                              <MoreHorizontal className="size-3.5" />
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" className="w-40">
+                              <DropdownMenuItem onClick={() => openEditLane(col)}>
+                                <Pencil className="size-3.5" />
+                                {t("tasks.editLane")}
                               </DropdownMenuItem>
-                            )}
-                            {laneIdx < board.lanes.length - 1 && (
-                              <DropdownMenuItem onClick={() => void handleShiftLane(col, 1)}>
-                                <ArrowRight className="size-3.5" />
-                                {t("tasks.moveLaneRight")}
-                              </DropdownMenuItem>
-                            )}
-                            {board.lanes.length > 1 && (
-                              <>
-                                <DropdownMenuSeparator />
-                                <DropdownMenuItem
-                                  variant="destructive"
-                                  onClick={() => setDeleteLaneTarget(col)}
-                                >
-                                  <Trash2 className="size-3.5" />
-                                  {t("tasks.deleteLane")}
+                              {laneIdx > 0 && (
+                                <DropdownMenuItem onClick={() => void handleShiftLane(col, -1)}>
+                                  <ArrowLeft className="size-3.5" />
+                                  {t("tasks.moveLaneLeft")}
                                 </DropdownMenuItem>
-                              </>
-                            )}
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      </div>
+                              )}
+                              {laneIdx < board.lanes.length - 1 && (
+                                <DropdownMenuItem onClick={() => void handleShiftLane(col, 1)}>
+                                  <ArrowRight className="size-3.5" />
+                                  {t("tasks.moveLaneRight")}
+                                </DropdownMenuItem>
+                              )}
+                              {board.lanes.length > 1 && (
+                                <>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem
+                                    variant="destructive"
+                                    onClick={() => setDeleteLaneTarget(col)}
+                                  >
+                                    <Trash2 className="size-3.5" />
+                                    {t("tasks.deleteLane")}
+                                  </DropdownMenuItem>
+                                </>
+                              )}
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
+                      )}
                     </div>
 
                     {/* Swimlane Cards Scrollable Body */}
@@ -1387,73 +1553,77 @@ export default function TasksPage() {
                     </div>
 
                     {/* Swimlane Footer Inline Quick-Add */}
-                    <div className="shrink-0 border-t border-border/45 p-2">
-                      {quickAddLaneId === col.id ? (
-                        <form
-                          onSubmit={(e) => void handleQuickAddInLane(e, col.id)}
-                          className="space-y-2 rounded-xl bg-card p-2 shadow-xs"
-                        >
-                          <Input
-                            autoFocus
-                            value={quickAddTitle}
-                            onChange={(e) => setQuickAddTitle(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Escape") {
-                                setQuickAddLaneId(null);
-                                setQuickAddTitle("");
-                              }
-                            }}
-                            placeholder={t("tasks.titlePlaceholder")}
-                            className="h-8.5 rounded-lg bg-secondary text-xs"
-                          />
-                          <div className="flex items-center justify-end gap-1.5">
-                            <Button
-                              type="button"
-                              size="xs"
-                              variant="ghost"
-                              onClick={() => {
-                                setQuickAddLaneId(null);
-                                setQuickAddTitle("");
+                    {!isBoardReadOnly && (
+                      <div className="shrink-0 border-t border-border/45 p-2">
+                        {quickAddLaneId === col.id ? (
+                          <form
+                            onSubmit={(e) => void handleQuickAddInLane(e, col.id)}
+                            className="space-y-2 rounded-xl bg-card p-2 shadow-xs"
+                          >
+                            <Input
+                              autoFocus
+                              value={quickAddTitle}
+                              onChange={(e) => setQuickAddTitle(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Escape") {
+                                  setQuickAddLaneId(null);
+                                  setQuickAddTitle("");
+                                }
                               }}
-                            >
-                              {t("common.cancel")}
-                            </Button>
-                            <Button
-                              type="submit"
-                              size="xs"
-                              disabled={quickAdding || !quickAddTitle.trim()}
-                            >
-                              {t("todos.quickAddButton")}
-                            </Button>
-                          </div>
-                        </form>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setQuickAddLaneId(col.id);
-                            setQuickAddTitle("");
-                          }}
-                          className="flex h-8 w-full items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-card/80 hover:text-foreground"
-                        >
-                          <Plus className="size-3.5" />
-                          <span>{t("tasks.quickAddInLane")}</span>
-                        </button>
-                      )}
-                    </div>
+                              placeholder={t("tasks.titlePlaceholder")}
+                              className="h-8.5 rounded-lg bg-secondary text-xs"
+                            />
+                            <div className="flex items-center justify-end gap-1.5">
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                onClick={() => {
+                                  setQuickAddLaneId(null);
+                                  setQuickAddTitle("");
+                                }}
+                              >
+                                {t("common.cancel")}
+                              </Button>
+                              <Button
+                                type="submit"
+                                size="xs"
+                                disabled={quickAdding || !quickAddTitle.trim()}
+                              >
+                                {t("todos.quickAddButton")}
+                              </Button>
+                            </div>
+                          </form>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuickAddLaneId(col.id);
+                              setQuickAddTitle("");
+                            }}
+                            className="flex h-8 w-full items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-card/80 hover:text-foreground"
+                          >
+                            <Plus className="size-3.5" />
+                            <span>{t("tasks.quickAddInLane")}</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </section>
                 );
               })}
 
               {/* Add Swimlane Column Card */}
-              <button
-                type="button"
-                onClick={openCreateLane}
-                className="flex h-12 w-56 shrink-0 items-center justify-center gap-2 rounded-2xl border border-dashed border-border/75 bg-secondary/25 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:bg-secondary/50 hover:text-foreground"
-              >
-                <Plus className="size-3.5" />
-                <span>{t("tasks.newLane")}</span>
-              </button>
+              {!isBoardReadOnly && (
+                <button
+                  type="button"
+                  onClick={openCreateLane}
+                  className="flex h-12 w-56 shrink-0 items-center justify-center gap-2 rounded-2xl border border-dashed border-border/75 bg-secondary/25 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:bg-secondary/50 hover:text-foreground"
+                >
+                  <Plus className="size-3.5" />
+                  <span>{t("tasks.newLane")}</span>
+                </button>
+              )}
             </div>
           </div>
         </>
@@ -1486,7 +1656,7 @@ export default function TasksPage() {
                 </button>
               </div>
 
-              {projects.map((proj) => {
+              {ownProjects.map((proj) => {
                 const active = selectedProjectId === proj.id;
                 return (
                   <div
@@ -1525,7 +1695,16 @@ export default function TasksPage() {
                       >
                         <MoreHorizontal className="size-3.5" />
                       </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end" className="w-36">
+                      <DropdownMenuContent align="end" className="w-40">
+                        <DropdownMenuItem
+                          onClick={() => {
+                            setMobileDrawerOpen(false);
+                            setCollabProjectTarget(proj);
+                          }}
+                        >
+                          <Users className="size-3.5" />
+                          {t("collab.manageMembersBtn")}
+                        </DropdownMenuItem>
                         <DropdownMenuItem
                           onClick={() => {
                             setMobileDrawerOpen(false);
@@ -1552,6 +1731,92 @@ export default function TasksPage() {
                 );
               })}
             </div>
+
+            {sharedProjects.length > 0 && (
+              <div className="space-y-1 border-t border-border/60 pt-4">
+                <div className="flex items-center gap-1.5 px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
+                  <Users className="size-3 text-primary/80" />
+                  <span>{t("collab.sharedWithMeSection")}</span>
+                </div>
+                {sharedProjects.map((proj) => {
+                  const active = selectedProjectId === proj.id;
+                  return (
+                    <div
+                      key={proj.id}
+                      className={`flex h-10 items-center rounded-xl px-2.5 text-[13.5px] transition-colors ${
+                        active
+                          ? "glass-active-row font-semibold text-foreground"
+                          : "text-muted-foreground active:bg-foreground/[0.06]"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedProjectId(proj.id);
+                          setMobileDrawerOpen(false);
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        <span
+                          className={`size-2 shrink-0 rounded-full ${getListDotClass(proj.color)}`}
+                          style={getListDotStyle(proj.color)}
+                        />
+                        <span className="shrink-0 rounded bg-secondary px-1 py-0.5 font-mono text-[10px] font-semibold text-muted-foreground">
+                          {proj.key}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{proj.name}</span>
+                        <span className="shrink-0 text-xs text-muted-foreground/75 tabular-nums">
+                          {proj.open_count}
+                        </span>
+                      </button>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger
+                          aria-label={t("tasks.cardActions")}
+                          className="ml-1 flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none"
+                        >
+                          <MoreHorizontal className="size-3.5" />
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-40">
+                          <DropdownMenuItem
+                            onClick={() => {
+                              setMobileDrawerOpen(false);
+                              setCollabProjectTarget(proj);
+                            }}
+                          >
+                            <Users className="size-3.5" />
+                            {t("collab.manageMembersBtn")}
+                          </DropdownMenuItem>
+                          {proj.my_role === "owner" && (
+                            <>
+                              <DropdownMenuItem
+                                onClick={() => {
+                                  setMobileDrawerOpen(false);
+                                  openEditProject(proj);
+                                }}
+                              >
+                                <Pencil className="size-3.5" />
+                                {t("tasks.editProject")}
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant="destructive"
+                                onClick={() => {
+                                  setMobileDrawerOpen(false);
+                                  setDeleteProjectTarget(proj);
+                                }}
+                              >
+                                <Trash2 className="size-3.5" />
+                                {t("tasks.deleteProject")}
+                              </DropdownMenuItem>
+                            </>
+                          )}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             {/* Filters inside Drawer */}
             <div className="space-y-3 border-t border-border/60 pt-4">
@@ -1725,6 +1990,39 @@ export default function TasksPage() {
                 </div>
               </label>
             </div>
+
+            {!editingProject && projFriends.length > 0 && (
+              <div className="space-y-2 border-t border-border/60 pt-3">
+                <Label className="inline-flex items-center gap-1.5 text-xs">
+                  <Users className="size-3.5 text-primary" />
+                  {t("collab.shareWithFriendsOptional")}
+                </Label>
+                <div className="max-h-32 space-y-1 overflow-y-auto rounded-xl border border-border/60 bg-secondary/40 p-2">
+                  {projFriends.map((f) => {
+                    const checked = selectedProjCollabIds.includes(f.friend.id);
+                    return (
+                      <label
+                        key={f.friend.id}
+                        className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-xs hover:bg-background/70"
+                      >
+                        <Checkbox
+                          checked={checked}
+                          onCheckedChange={(v) => {
+                            setSelectedProjCollabIds((prev) =>
+                              v
+                                ? [...prev, f.friend.id]
+                                : prev.filter((id) => id !== f.friend.id),
+                            );
+                          }}
+                        />
+                        <CatAvatar preset={f.friend.avatar} className="size-5 shrink-0" />
+                        <span className="truncate font-medium">{f.friend.display_name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
           <DialogFooter>
             <Button
@@ -1881,6 +2179,21 @@ export default function TasksPage() {
         destructive
         onConfirm={() => {
           if (deleteLaneTarget) void handleDeleteLane(deleteLaneTarget);
+        }}
+      />
+
+      <CollaboratorsDialog
+        open={Boolean(collabProjectTarget)}
+        onOpenChange={(open) => !open && setCollabProjectTarget(null)}
+        resourceType="task_project"
+        resourceId={collabProjectTarget?.id ?? null}
+        resourceTitle={collabProjectTarget?.name ?? ""}
+        onChanged={() => void reloadAll()}
+        onLeft={() => {
+          if (selectedProjectId && collabProjectTarget?.id === selectedProjectId) {
+            setSelectedProjectId(null);
+          }
+          void reloadAll();
         }}
       />
     </div>

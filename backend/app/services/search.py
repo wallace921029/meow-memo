@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import re
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import utcnow
@@ -18,6 +18,7 @@ from app.models.models import (
     TodoItem,
     TodoSubtask,
 )
+from app.schemas.friends import AccessRole
 from app.schemas.search import SearchHit, SearchRequest, SearchResponse
 from app.services.embedding import (
     build_model_signature,
@@ -25,6 +26,14 @@ from app.services.embedding import (
     fetch_embedding,
     get_active_embedding_credentials,
     unpack_vector,
+)
+from app.services.friends import (
+    get_direct_shared_note_roles,
+    get_shared_note_group_scope,
+    get_shared_task_project_roles,
+    get_shared_todo_list_roles,
+    load_user_briefs,
+    pick_higher_role,
 )
 from app.services.memories import is_memory_expired
 
@@ -103,29 +112,67 @@ async def unified_search(
             return False
         return True
 
-    # Load candidate notes, todos, and memories for this tenant
+    owner_ids_needed: set[str] = set()
+
+    # Load candidate notes (own + shared)
     notes: list[Note] = []
+    note_roles: dict[str, AccessRole] = {}
+    note_visible_groups: dict[str, str | None] = {}
     if _scope_enabled("notes"):
-        stmt = select(Note).where(Note.tenant_id == tenant_id, Note.deleted_at.is_(None))
+        group_scope = await get_shared_note_group_scope(db, tenant_id)
+        direct_note_roles = await get_direct_shared_note_roles(db, tenant_id)
+
+        access_filters = [Note.tenant_id == tenant_id]
+        if direct_note_roles:
+            access_filters.append(Note.id.in_(list(direct_note_roles.keys())))
+        if group_scope.group_roles:
+            access_filters.append(Note.group_id.in_(list(group_scope.group_roles.keys())))
+
+        stmt = select(Note).where(Note.deleted_at.is_(None), or_(*access_filters))
         if req.note_group_id:
             stmt = stmt.where(Note.group_id == req.note_group_id)
         notes = list((await db.execute(stmt)).scalars().all())
         if req.tag:
             tl = req.tag.strip().lower()
             notes = [n for n in notes if any(t.lower() == tl for t in (n.tags or []))]
+        for n in notes:
+            if n.tenant_id == tenant_id:
+                note_roles[n.id] = "owner"
+                note_visible_groups[n.id] = n.group_id
+            else:
+                owner_ids_needed.add(n.tenant_id)
+                d_r = direct_note_roles.get(n.id)
+                g_r = group_scope.group_roles.get(n.group_id) if n.group_id else None
+                note_roles[n.id] = pick_higher_role(d_r, g_r) or "viewer"  # type: ignore[arg-type]
+                note_visible_groups[n.id] = (
+                    n.group_id if (n.group_id and n.group_id in group_scope.group_roles) else None
+                )
 
+    # Load candidate todos (own + shared lists)
     todos: list[TodoItem] = []
     todo_subtasks_text: dict[str, str] = {}
+    shared_todo_list_roles: dict[str, str] = {}
     if _scope_enabled("todos"):
-        stmt = select(TodoItem).where(TodoItem.tenant_id == tenant_id, TodoItem.deleted_at.is_(None))
+        shared_todo_list_roles = await get_shared_todo_list_roles(db, tenant_id)
+        todo_access = (
+            or_(
+                TodoItem.tenant_id == tenant_id,
+                TodoItem.list_id.in_(list(shared_todo_list_roles.keys())),
+            )
+            if shared_todo_list_roles
+            else (TodoItem.tenant_id == tenant_id)
+        )
+        stmt = select(TodoItem).where(todo_access, TodoItem.deleted_at.is_(None))
         todos = list((await db.execute(stmt)).scalars().all())
         if req.tag:
             tl = req.tag.strip().lower()
             todos = [t for t in todos if any(tg.lower() == tl for tg in (t.tags or []))]
+        for t in todos:
+            if t.tenant_id != tenant_id:
+                owner_ids_needed.add(t.tenant_id)
         if todos:
             sub_res = await db.execute(
                 select(TodoSubtask.todo_id, TodoSubtask.title).where(
-                    TodoSubtask.tenant_id == tenant_id,
                     TodoSubtask.todo_id.in_([t.id for t in todos]),
                 )
             )
@@ -134,17 +181,26 @@ async def unified_search(
                 grouped_subs.setdefault(tid, []).append(stitle)
             todo_subtasks_text = {tid: " · ".join(titles) for tid, titles in grouped_subs.items()}
 
+    # Load candidate tasks (own + shared projects)
     tasks: list[TaskItem] = []
     task_subtasks_text: dict[str, str] = {}
     task_proj_map: dict[str, TaskProject] = {}
     task_col_map: dict[str, TaskColumn] = {}
+    shared_task_proj_roles: dict[str, str] = {}
     if _scope_enabled("tasks"):
+        shared_task_proj_roles = await get_shared_task_project_roles(db, tenant_id)
+        proj_access = (
+            or_(
+                TaskProject.tenant_id == tenant_id,
+                TaskProject.id.in_(list(shared_task_proj_roles.keys())),
+            )
+            if shared_task_proj_roles
+            else (TaskProject.tenant_id == tenant_id)
+        )
         proj_rows = list(
             (
                 await db.execute(
-                    select(TaskProject).where(
-                        TaskProject.tenant_id == tenant_id, TaskProject.deleted_at.is_(None)
-                    )
+                    select(TaskProject).where(proj_access, TaskProject.deleted_at.is_(None))
                 )
             )
             .scalars()
@@ -156,7 +212,6 @@ async def unified_search(
                 (
                     await db.execute(
                         select(TaskColumn).where(
-                            TaskColumn.tenant_id == tenant_id,
                             TaskColumn.project_id.in_(list(task_proj_map.keys())),
                         )
                     )
@@ -166,7 +221,6 @@ async def unified_search(
             )
             task_col_map = {c.id: c for c in col_rows}
             stmt = select(TaskItem).where(
-                TaskItem.tenant_id == tenant_id,
                 TaskItem.project_id.in_(list(task_proj_map.keys())),
                 TaskItem.deleted_at.is_(None),
             )
@@ -174,10 +228,12 @@ async def unified_search(
             if req.tag:
                 tl = req.tag.strip().lower()
                 tasks = [t for t in tasks if any(tg.lower() == tl for tg in (t.tags or []))]
+            for t in tasks:
+                if t.tenant_id != tenant_id:
+                    owner_ids_needed.add(t.tenant_id)
             if tasks:
                 sub_res = await db.execute(
                     select(TaskSubtask.task_id, TaskSubtask.title).where(
-                        TaskSubtask.tenant_id == tenant_id,
                         TaskSubtask.task_id.in_([t.id for t in tasks]),
                     )
                 )
@@ -188,6 +244,7 @@ async def unified_search(
                     tid: " · ".join(titles) for tid, titles in grouped_tsubs.items()
                 }
 
+    # Memories are strictly private (never shared)
     memories: list[Memory] = []
     if _scope_enabled("memories"):
         stmt = select(Memory).where(
@@ -206,6 +263,8 @@ async def unified_search(
                 if not any(t.lower() == tl for t in (m.tags or [])):
                     continue
             memories.append(m)
+
+    owner_briefs = await load_user_briefs(db, tenant_id, owner_ids_needed)
 
     # Attempt semantic embedding if tenant configured & enabled it
     search_mode = "keyword"
@@ -241,7 +300,11 @@ async def unified_search(
                     )
             search_mode = "hybrid"
         except Exception as exc:
-            logger.warning("Semantic search failed for tenant %s, falling back to keyword: %s", tenant_id, exc)
+            logger.warning(
+                "Semantic search failed for tenant %s, falling back to keyword: %s",
+                tenant_id,
+                exc,
+            )
             search_mode = "keyword"
             fallback_reason = f"embedding_error: {exc}"
 
@@ -250,12 +313,12 @@ async def unified_search(
     for note in notes:
         kw = _keyword_score(query, note.title, note.content, list(note.tags or []))
         sem = 0.0
-        if query_vec is not None:
+        if query_vec is not None and note.tenant_id == tenant_id:
             vec = embed_map.get(("note", note.id))
             if vec is not None:
                 sem = max(0.0, cosine_similarity(query_vec, vec))
 
-        if search_mode == "hybrid":
+        if search_mode == "hybrid" and note.tenant_id == tenant_id:
             final_score = 0.65 * sem + 0.35 * kw
             if kw == 0.0 and sem < 0.25:
                 continue
@@ -264,6 +327,8 @@ async def unified_search(
             if final_score <= 0.0:
                 continue
 
+        is_shared = note.tenant_id != tenant_id
+        owner_b = owner_briefs.get(note.tenant_id) if is_shared else None
         hits.append(
             SearchHit(
                 resource_type="note",
@@ -273,7 +338,10 @@ async def unified_search(
                 score=round(final_score, 4),
                 tags=list(note.tags or []),
                 note_type=note.note_type,
-                group_id=note.group_id,
+                group_id=note_visible_groups.get(note.id),
+                is_shared_with_me=is_shared,
+                my_role=note_roles.get(note.id, "owner"),
+                owner_name=owner_b.display_name if owner_b else None,
                 updated_at=note.updated_at,
             )
         )
@@ -286,6 +354,13 @@ async def unified_search(
         if kw <= 0.0:
             continue
         final_score = kw if not todo.is_completed else kw * 0.85
+        is_shared = todo.tenant_id != tenant_id
+        owner_b = owner_briefs.get(todo.tenant_id) if is_shared else None
+        role: AccessRole = (
+            "owner"
+            if not is_shared
+            else (shared_todo_list_roles.get(todo.list_id or "", "viewer"))  # type: ignore[assignment]
+        )
         hits.append(
             SearchHit(
                 resource_type="todo",
@@ -297,6 +372,9 @@ async def unified_search(
                 priority=todo.priority,
                 is_completed=todo.is_completed,
                 due_date=todo.due_date.isoformat() if todo.due_date else None,
+                is_shared_with_me=is_shared,
+                my_role=role,
+                owner_name=owner_b.display_name if owner_b else None,
                 updated_at=todo.updated_at,
             )
         )
@@ -316,6 +394,13 @@ async def unified_search(
             continue
         is_done = col.category == "done"
         final_score = kw if not is_done else kw * 0.85
+        is_shared = task.tenant_id != tenant_id
+        owner_b = owner_briefs.get(task.tenant_id) if is_shared else None
+        role = (
+            "owner"
+            if not is_shared
+            else (shared_task_proj_roles.get(task.project_id, "viewer"))  # type: ignore[assignment]
+        )
         hits.append(
             SearchHit(
                 resource_type="task",
@@ -331,6 +416,9 @@ async def unified_search(
                 project_id=task.project_id,
                 column_name=col.name,
                 issue_type=task.issue_type,
+                is_shared_with_me=is_shared,
+                my_role=role,
+                owner_name=owner_b.display_name if owner_b else None,
                 updated_at=task.updated_at,
             )
         )
@@ -353,7 +441,6 @@ async def unified_search(
             if final_score <= 0.0:
                 continue
 
-        # Slight importance boost (up to +0.06)
         final_score = min(1.0, final_score + (mem.importance - 3) * 0.015)
 
         hits.append(
@@ -365,6 +452,9 @@ async def unified_search(
                 score=round(final_score, 4),
                 tags=list(mem.tags or []),
                 tier=mem.tier,
+                is_shared_with_me=False,
+                my_role="owner",
+                owner_name=None,
                 updated_at=mem.updated_at,
             )
         )

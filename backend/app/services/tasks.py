@@ -9,7 +9,14 @@ from sqlalchemy import asc, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import ensure_utc, utcnow
-from app.models.models import Note, TaskColumn, TaskItem, TaskProject, TaskSubtask
+from app.models.models import (
+    ResourceCollaborator,
+    TaskColumn,
+    TaskItem,
+    TaskProject,
+    TaskSubtask,
+)
+from app.schemas.friends import AccessRole, UserBriefOut
 from app.schemas.tasks import (
     DEFAULT_TASK_COLUMNS,
     TaskBoardLaneOut,
@@ -30,7 +37,18 @@ from app.schemas.tasks import (
     TaskUpdate,
 )
 from app.services.audit import ActorContext, record_audit
+from app.services.friends import (
+    are_friends,
+    get_shared_task_project_roles,
+    load_collaborator_counts,
+    load_user_briefs,
+    resolve_note_access,
+    resolve_task_project_access,
+    role_at_least,
+    validate_assignee_for_resource,
+)
 from app.services.notes import normalize_tags
+from app.services.storage import check_storage_quota, text_bytes
 
 
 def _today_date(today: date | None = None) -> date:
@@ -98,6 +116,12 @@ def to_task_out(
     column: TaskColumn,
     subtasks: list[TaskSubtask] | None = None,
     today: date | None = None,
+    *,
+    owner: UserBriefOut | None = None,
+    my_role: AccessRole = "owner",
+    is_shared_with_me: bool = False,
+    assignee: UserBriefOut | None = None,
+    last_edited_by: UserBriefOut | None = None,
 ) -> TaskOut:
     ref_today = _today_date(today)
     is_done = column.category == "done"
@@ -122,6 +146,12 @@ def to_task_out(
         completed_at=ensure_utc(item.completed_at),
         tags=list(item.tags or []),
         linked_note_id=item.linked_note_id,
+        owner=owner,
+        my_role=my_role,
+        is_shared_with_me=is_shared_with_me,
+        assignee_user_id=item.assignee_user_id,
+        assignee=assignee,
+        last_edited_by=last_edited_by,
         source_type=item.source_type,
         source_label=item.source_label,
         sort_order=item.sort_order,
@@ -131,51 +161,22 @@ def to_task_out(
     )
 
 
-async def _ensure_project_exists(
-    db: AsyncSession, tenant_id: str, project_id_or_key: str
-) -> TaskProject:
-    cleaned = project_id_or_key.strip()
-    res = await db.execute(
-        select(TaskProject).where(
-            TaskProject.id == cleaned,
-            TaskProject.tenant_id == tenant_id,
-            TaskProject.deleted_at.is_(None),
-        )
-    )
-    project = res.scalar_one_or_none()
-    if project is None and cleaned:
-        res_by_key = await db.execute(
-            select(TaskProject).where(
-                func.upper(TaskProject.key) == cleaned.upper(),
-                TaskProject.tenant_id == tenant_id,
-                TaskProject.deleted_at.is_(None),
-            )
-        )
-        project = res_by_key.scalar_one_or_none()
-    if project is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务项目不存在")
-    return project
-
-
-async def _load_project_columns(
-    db: AsyncSession, tenant_id: str, project_id: str
-) -> list[TaskColumn]:
+async def _load_project_columns(db: AsyncSession, project_id: str) -> list[TaskColumn]:
     res = await db.execute(
         select(TaskColumn)
-        .where(TaskColumn.tenant_id == tenant_id, TaskColumn.project_id == project_id)
+        .where(TaskColumn.project_id == project_id)
         .order_by(asc(TaskColumn.sort_order), asc(TaskColumn.created_at), TaskColumn.id)
     )
     return list(res.scalars().all())
 
 
 async def _ensure_column_exists(
-    db: AsyncSession, tenant_id: str, project_id: str, column_id_or_name: str
+    db: AsyncSession, project_id: str, column_id_or_name: str
 ) -> TaskColumn:
     cleaned = column_id_or_name.strip()
     res = await db.execute(
         select(TaskColumn).where(
             TaskColumn.id == cleaned,
-            TaskColumn.tenant_id == tenant_id,
             TaskColumn.project_id == project_id,
         )
     )
@@ -185,7 +186,6 @@ async def _ensure_column_exists(
             select(TaskColumn)
             .where(
                 func.lower(TaskColumn.name) == cleaned.lower(),
-                TaskColumn.tenant_id == tenant_id,
                 TaskColumn.project_id == project_id,
             )
             .order_by(asc(TaskColumn.sort_order), TaskColumn.id)
@@ -208,26 +208,23 @@ def _match_column_in_list(cols: list[TaskColumn], column_id_or_name: str) -> Tas
     return None
 
 
-async def _validate_linked_note(db: AsyncSession, tenant_id: str, note_id: str | None) -> None:
+async def _validate_linked_note(db: AsyncSession, viewer_id: str, note_id: str | None) -> None:
     if not note_id:
         return
-    res = await db.execute(
-        select(Note.id).where(
-            Note.id == note_id, Note.tenant_id == tenant_id, Note.deleted_at.is_(None)
-        )
-    )
-    if res.scalar_one_or_none() is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="关联笔记不存在")
+    try:
+        await resolve_note_access(db, viewer_id, note_id)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="关联笔记不存在") from exc
+        raise
 
 
-async def _load_subtasks_map(
-    db: AsyncSession, tenant_id: str, task_ids: list[str]
-) -> dict[str, list[TaskSubtask]]:
+async def _load_subtasks_map(db: AsyncSession, task_ids: list[str]) -> dict[str, list[TaskSubtask]]:
     if not task_ids:
         return {}
     res = await db.execute(
         select(TaskSubtask)
-        .where(TaskSubtask.tenant_id == tenant_id, TaskSubtask.task_id.in_(task_ids))
+        .where(TaskSubtask.task_id.in_(task_ids))
         .order_by(asc(TaskSubtask.sort_order), asc(TaskSubtask.created_at), TaskSubtask.id)
     )
     grouped: dict[str, list[TaskSubtask]] = defaultdict(list)
@@ -236,25 +233,157 @@ async def _load_subtasks_map(
     return grouped
 
 
+async def _resolve_task_access(
+    db: AsyncSession, viewer_id: str, task_id_or_key: str
+) -> tuple[TaskItem, TaskProject, AccessRole]:
+    cleaned = task_id_or_key.strip()
+    if not cleaned:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
+
+    # 1. Lookup by UUID
+    item = (
+        await db.execute(
+            select(TaskItem).where(TaskItem.id == cleaned, TaskItem.deleted_at.is_(None))
+        )
+    ).scalar_one_or_none()
+    if item is not None:
+        project, role = await resolve_task_project_access(db, viewer_id, item.project_id)
+        return item, project, role
+
+    # 2. Lookup by KEY-NUM
+    match = _ISSUE_KEY_RE.match(cleaned)
+    if match:
+        proj_key, issue_num_str = match.group(1).upper(), match.group(2)
+        issue_num = int(issue_num_str)
+        # Prefer own project
+        own_row = (
+            await db.execute(
+                select(TaskItem, TaskProject)
+                .join(TaskProject, TaskItem.project_id == TaskProject.id)
+                .where(
+                    TaskItem.tenant_id == viewer_id,
+                    TaskItem.deleted_at.is_(None),
+                    TaskProject.tenant_id == viewer_id,
+                    TaskProject.deleted_at.is_(None),
+                    func.upper(TaskProject.key) == proj_key,
+                    TaskItem.issue_number == issue_num,
+                )
+            )
+        ).first()
+        if own_row is not None:
+            return own_row[0], own_row[1], "owner"
+
+        shared_roles = await get_shared_task_project_roles(db, viewer_id)
+        if shared_roles:
+            shared_row = (
+                await db.execute(
+                    select(TaskItem, TaskProject)
+                    .join(TaskProject, TaskItem.project_id == TaskProject.id)
+                    .where(
+                        TaskItem.deleted_at.is_(None),
+                        TaskProject.id.in_(list(shared_roles.keys())),
+                        TaskProject.deleted_at.is_(None),
+                        func.upper(TaskProject.key) == proj_key,
+                        TaskItem.issue_number == issue_num,
+                    )
+                )
+            ).first()
+            if shared_row is not None:
+                return shared_row[0], shared_row[1], shared_roles[shared_row[1].id]
+
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
+
+
+async def _build_task_outs(
+    db: AsyncSession,
+    viewer_id: str,
+    items: list[TaskItem],
+    proj_map: dict[str, TaskProject],
+    col_map: dict[str, TaskColumn],
+    sub_map: dict[str, list[TaskSubtask]],
+    role_by_project: dict[str, AccessRole],
+    ref_today: date | None = None,
+) -> list[TaskOut]:
+    if not items:
+        return []
+    user_ids: set[str] = set()
+    for t in items:
+        user_ids.add(t.tenant_id)
+        if t.assignee_user_id:
+            user_ids.add(t.assignee_user_id)
+        if t.updated_by_user_id:
+            user_ids.add(t.updated_by_user_id)
+    briefs = await load_user_briefs(db, viewer_id, user_ids)
+
+    outs: list[TaskOut] = []
+    for t in items:
+        proj = proj_map.get(t.project_id)
+        col = col_map.get(t.column_id)
+        if proj is None or col is None:
+            continue
+        role = role_by_project.get(t.project_id, "owner" if t.tenant_id == viewer_id else "viewer")
+        outs.append(
+            to_task_out(
+                t,
+                proj,
+                col,
+                sub_map.get(t.id, []),
+                ref_today,
+                owner=briefs.get(t.tenant_id),
+                my_role=role,
+                is_shared_with_me=(t.tenant_id != viewer_id),
+                assignee=briefs.get(t.assignee_user_id) if t.assignee_user_id else None,
+                last_edited_by=briefs.get(t.updated_by_user_id or t.tenant_id),
+            )
+        )
+    return outs
+
+
 # ---------------------------------------------------------------------------
 # Projects & Swimlane Columns
 # ---------------------------------------------------------------------------
 
 
 async def list_projects(db: AsyncSession, tenant_id: str) -> list[TaskProjectOut]:
-    proj_res = await db.execute(
-        select(TaskProject)
-        .where(TaskProject.tenant_id == tenant_id, TaskProject.deleted_at.is_(None))
-        .order_by(asc(TaskProject.sort_order), asc(TaskProject.created_at), TaskProject.id)
+    own_projects = list(
+        (
+            await db.execute(
+                select(TaskProject)
+                .where(TaskProject.tenant_id == tenant_id, TaskProject.deleted_at.is_(None))
+                .order_by(asc(TaskProject.sort_order), asc(TaskProject.created_at), TaskProject.id)
+            )
+        )
+        .scalars()
+        .all()
     )
-    projects = list(proj_res.scalars().all())
+    shared_roles = await get_shared_task_project_roles(db, tenant_id)
+    shared_projects: list[TaskProject] = []
+    if shared_roles:
+        shared_projects = list(
+            (
+                await db.execute(
+                    select(TaskProject)
+                    .where(
+                        TaskProject.id.in_(list(shared_roles.keys())),
+                        TaskProject.deleted_at.is_(None),
+                    )
+                    .order_by(
+                        asc(TaskProject.sort_order), asc(TaskProject.created_at), TaskProject.id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    projects = own_projects + shared_projects
     if not projects:
         return []
 
     project_ids = [p.id for p in projects]
     cols_res = await db.execute(
         select(TaskColumn)
-        .where(TaskColumn.tenant_id == tenant_id, TaskColumn.project_id.in_(project_ids))
+        .where(TaskColumn.project_id.in_(project_ids))
         .order_by(asc(TaskColumn.sort_order), asc(TaskColumn.created_at), TaskColumn.id)
     )
     cols_by_project: dict[str, list[TaskColumn]] = defaultdict(list)
@@ -266,7 +395,6 @@ async def list_projects(db: AsyncSession, tenant_id: str) -> list[TaskProjectOut
     counts_res = await db.execute(
         select(TaskItem.project_id, TaskItem.column_id, func.count(TaskItem.id))
         .where(
-            TaskItem.tenant_id == tenant_id,
             TaskItem.project_id.in_(project_ids),
             TaskItem.deleted_at.is_(None),
         )
@@ -282,9 +410,14 @@ async def list_projects(db: AsyncSession, tenant_id: str) -> list[TaskProjectOut
         if col_category_map.get(cid) != "done":
             proj_open[pid] += c
 
+    collab_counts = await load_collaborator_counts(db, "task_project", project_ids)
+    briefs = await load_user_briefs(db, tenant_id, [p.tenant_id for p in projects])
+
     result: list[TaskProjectOut] = []
     for p in projects:
         p_cols = [to_column_out(col, col_counts.get(col.id, 0)) for col in cols_by_project[p.id]]
+        is_shared = p.tenant_id != tenant_id
+        role: AccessRole = "owner" if not is_shared else shared_roles.get(p.id, "viewer")  # type: ignore[assignment]
         result.append(
             TaskProjectOut(
                 id=p.id,
@@ -295,6 +428,10 @@ async def list_projects(db: AsyncSession, tenant_id: str) -> list[TaskProjectOut
                 sort_order=p.sort_order,
                 open_count=proj_open.get(p.id, 0),
                 total_count=proj_total.get(p.id, 0),
+                owner=briefs.get(p.tenant_id),
+                my_role=role,
+                is_shared_with_me=is_shared,
+                collaborator_count=collab_counts.get(p.id, 0),
                 columns=p_cols,
                 created_at=ensure_utc(p.created_at) or p.created_at,
                 updated_at=ensure_utc(p.updated_at) or p.updated_at,
@@ -306,6 +443,14 @@ async def list_projects(db: AsyncSession, tenant_id: str) -> list[TaskProjectOut
 async def create_project(
     db: AsyncSession, actor: ActorContext, data: TaskProjectCreate
 ) -> TaskProjectOut:
+    collab_ids: list[str] = []
+    for cid in dict.fromkeys(data.collaborator_ids or []):
+        if cid == actor.tenant_id:
+            continue
+        if not await are_friends(db, actor.tenant_id, cid):
+            raise HTTPException(status_code=400, detail="只能邀请好友进行协作")
+        collab_ids.append(cid)
+
     existing_keys_res = await db.execute(
         select(TaskProject.key).where(
             TaskProject.tenant_id == actor.tenant_id, TaskProject.deleted_at.is_(None)
@@ -334,6 +479,20 @@ async def create_project(
     )
     db.add(project)
     await db.flush()
+
+    now = utcnow()
+    for cid in collab_ids:
+        db.add(
+            ResourceCollaborator(
+                resource_type="task_project",
+                resource_id=project.id,
+                owner_id=actor.tenant_id,
+                user_id=cid,
+                role="editor",
+                created_at=now,
+                updated_at=now,
+            )
+        )
 
     col_specs = data.columns if data.columns else None
     created_cols: list[TaskColumn] = []
@@ -377,6 +536,7 @@ async def create_project(
     for col in created_cols:
         await db.refresh(col)
 
+    briefs = await load_user_briefs(db, actor.tenant_id, [actor.tenant_id])
     return TaskProjectOut(
         id=project.id,
         key=project.key,
@@ -386,6 +546,10 @@ async def create_project(
         sort_order=project.sort_order,
         open_count=0,
         total_count=0,
+        owner=briefs.get(actor.tenant_id),
+        my_role="owner",
+        is_shared_with_me=False,
+        collaborator_count=len(collab_ids),
         columns=[to_column_out(col, 0) for col in created_cols],
         created_at=ensure_utc(project.created_at) or project.created_at,
         updated_at=ensure_utc(project.updated_at) or project.updated_at,
@@ -395,13 +559,15 @@ async def create_project(
 async def update_project(
     db: AsyncSession, actor: ActorContext, project_id: str, data: TaskProjectUpdate
 ) -> TaskProjectOut:
-    project = await _ensure_project_exists(db, actor.tenant_id, project_id)
-    fields_set = data.model_fields_set
+    project, role = await resolve_task_project_access(db, actor.tenant_id, project_id)
+    if role != "owner":
+        raise HTTPException(status_code=403, detail="只有项目所有者可以修改项目设置")
 
+    fields_set = data.model_fields_set
     if "key" in fields_set and data.key is not None and data.key != project.key:
         dup_res = await db.execute(
             select(TaskProject.id).where(
-                TaskProject.tenant_id == actor.tenant_id,
+                TaskProject.tenant_id == project.tenant_id,
                 TaskProject.key == data.key,
                 TaskProject.id != project.id,
                 TaskProject.deleted_at.is_(None),
@@ -441,13 +607,15 @@ async def update_project(
 
 
 async def delete_project(db: AsyncSession, actor: ActorContext, project_id: str) -> None:
-    project = await _ensure_project_exists(db, actor.tenant_id, project_id)
+    project, role = await resolve_task_project_access(db, actor.tenant_id, project_id)
+    if role != "owner":
+        raise HTTPException(status_code=403, detail="只有项目所有者可以删除任务项目")
+
     now = utcnow()
     project.deleted_at = now
 
     tasks_res = await db.execute(
         select(TaskItem).where(
-            TaskItem.tenant_id == actor.tenant_id,
             TaskItem.project_id == project.id,
             TaskItem.deleted_at.is_(None),
         )
@@ -469,12 +637,13 @@ async def delete_project(db: AsyncSession, actor: ActorContext, project_id: str)
 async def create_column(
     db: AsyncSession, actor: ActorContext, project_id: str, data: TaskColumnInput
 ) -> TaskColumnOut:
-    project = await _ensure_project_exists(db, actor.tenant_id, project_id)
+    project, role = await resolve_task_project_access(db, actor.tenant_id, project_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法管理泳道")
+
     if data.sort_order is None:
         max_res = await db.execute(
-            select(func.max(TaskColumn.sort_order)).where(
-                TaskColumn.tenant_id == actor.tenant_id, TaskColumn.project_id == project.id
-            )
+            select(func.max(TaskColumn.sort_order)).where(TaskColumn.project_id == project.id)
         )
         max_order = max_res.scalar_one()
         next_order = 0 if max_order is None else int(max_order) + 1
@@ -482,7 +651,7 @@ async def create_column(
         next_order = data.sort_order
 
     col = TaskColumn(
-        tenant_id=actor.tenant_id,
+        tenant_id=project.tenant_id,
         project_id=project.id,
         name=data.name.strip(),
         category=data.category,
@@ -511,8 +680,10 @@ async def update_column(
     column_id: str,
     data: TaskColumnUpdate,
 ) -> TaskColumnOut:
-    project = await _ensure_project_exists(db, actor.tenant_id, project_id)
-    col = await _ensure_column_exists(db, actor.tenant_id, project.id, column_id)
+    project, role = await resolve_task_project_access(db, actor.tenant_id, project_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法管理泳道")
+    col = await _ensure_column_exists(db, project.id, column_id)
     fields_set = data.model_fields_set
     prev_category = col.category
 
@@ -530,11 +701,9 @@ async def update_column(
     now = utcnow()
     col.updated_at = now
 
-    # Keep completed_at consistent when toggling a lane into/out of "done" category
     if prev_category != col.category:
         tasks_res = await db.execute(
             select(TaskItem).where(
-                TaskItem.tenant_id == actor.tenant_id,
                 TaskItem.column_id == col.id,
                 TaskItem.deleted_at.is_(None),
             )
@@ -558,7 +727,6 @@ async def update_column(
 
     cnt_res = await db.execute(
         select(func.count(TaskItem.id)).where(
-            TaskItem.tenant_id == actor.tenant_id,
             TaskItem.column_id == col.id,
             TaskItem.deleted_at.is_(None),
         )
@@ -569,8 +737,10 @@ async def update_column(
 async def reorder_columns(
     db: AsyncSession, actor: ActorContext, project_id: str, column_ids: list[str]
 ) -> list[TaskColumnOut]:
-    project = await _ensure_project_exists(db, actor.tenant_id, project_id)
-    cols = await _load_project_columns(db, actor.tenant_id, project.id)
+    project, role = await resolve_task_project_access(db, actor.tenant_id, project_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法调整泳道顺序")
+    cols = await _load_project_columns(db, project.id)
     col_map = {c.id: c for c in cols}
     seen: list[str] = []
     for raw_cid in column_ids:
@@ -610,8 +780,10 @@ async def delete_column(
     column_id: str,
     target_column_id: str | None = None,
 ) -> None:
-    project = await _ensure_project_exists(db, actor.tenant_id, project_id)
-    cols = await _load_project_columns(db, actor.tenant_id, project.id)
+    project, role = await resolve_task_project_access(db, actor.tenant_id, project_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法删除泳道")
+    cols = await _load_project_columns(db, project.id)
     col = _match_column_in_list(cols, column_id)
     if col is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="状态泳道不存在")
@@ -631,12 +803,7 @@ async def delete_column(
         target = remaining[0]
 
     now = utcnow()
-    tasks_res = await db.execute(
-        select(TaskItem).where(
-            TaskItem.tenant_id == actor.tenant_id,
-            TaskItem.column_id == col.id,
-        )
-    )
+    tasks_res = await db.execute(select(TaskItem).where(TaskItem.column_id == col.id))
     for item in tasks_res.scalars().all():
         item.column_id = target.id
         if target.category == "done" and item.completed_at is None:
@@ -668,17 +835,17 @@ async def get_project_board(
     project_id: str,
     issue_type: str | None = None,
     priority: str | None = None,
+    assignee_user_id: str | None = None,
     tag: str | None = None,
     q: str | None = None,
     today: date | None = None,
 ) -> TaskBoardOut:
     ref_today = _today_date(today)
-    project = await _ensure_project_exists(db, tenant_id, project_id)
-    cols = await _load_project_columns(db, tenant_id, project.id)
+    project, role = await resolve_task_project_access(db, tenant_id, project_id)
+    cols = await _load_project_columns(db, project.id)
     col_map = {c.id: c for c in cols}
 
     conditions = [
-        TaskItem.tenant_id == tenant_id,
         TaskItem.project_id == project.id,
         TaskItem.deleted_at.is_(None),
     ]
@@ -686,6 +853,8 @@ async def get_project_board(
         conditions.append(TaskItem.issue_type == issue_type)
     if priority in ("low", "medium", "high", "urgent"):
         conditions.append(TaskItem.priority == priority)
+    if assignee_user_id:
+        conditions.append(TaskItem.assignee_user_id == assignee_user_id)
 
     rows_res = await db.execute(
         select(TaskItem)
@@ -693,13 +862,12 @@ async def get_project_board(
         .order_by(asc(TaskItem.sort_order), desc(TaskItem.updated_at), TaskItem.id)
     )
     all_rows = list(rows_res.scalars().all())
-    sub_map = await _load_subtasks_map(db, tenant_id, [t.id for t in all_rows])
+    sub_map = await _load_subtasks_map(db, [t.id for t in all_rows])
 
     tl = tag.strip().lower() if tag and tag.strip() else None
     ql = q.strip().lower() if q and q.strip() else None
 
-    tasks_by_col: dict[str, list[TaskOut]] = defaultdict(list)
-    total_filtered = 0
+    filtered_items: list[TaskItem] = []
     for item in all_rows:
         col = col_map.get(item.column_id)
         if col is None:
@@ -718,14 +886,25 @@ async def get_project_board(
             )
             if not hit:
                 continue
-        tasks_by_col[col.id].append(to_task_out(item, project, col, subs, ref_today))
-        total_filtered += 1
+        filtered_items.append(item)
 
-    # Full counts for project metadata
+    task_outs = await _build_task_outs(
+        db,
+        tenant_id,
+        filtered_items,
+        {project.id: project},
+        col_map,
+        sub_map,
+        {project.id: role},
+        ref_today,
+    )
+    tasks_by_col: dict[str, list[TaskOut]] = defaultdict(list)
+    for t_out in task_outs:
+        tasks_by_col[t_out.column_id].append(t_out)
+
     all_proj_counts_res = await db.execute(
         select(TaskItem.column_id, func.count(TaskItem.id))
         .where(
-            TaskItem.tenant_id == tenant_id,
             TaskItem.project_id == project.id,
             TaskItem.deleted_at.is_(None),
         )
@@ -737,6 +916,9 @@ async def get_project_board(
         cnt for cid, cnt in raw_col_counts.items() if col_map.get(cid) and col_map[cid].category != "done"
     )
 
+    collab_counts = await load_collaborator_counts(db, "task_project", [project.id])
+    briefs = await load_user_briefs(db, tenant_id, [project.tenant_id])
+
     col_outs = [to_column_out(col, raw_col_counts.get(col.id, 0)) for col in cols]
     project_out = TaskProjectOut(
         id=project.id,
@@ -747,6 +929,10 @@ async def get_project_board(
         sort_order=project.sort_order,
         open_count=open_proj,
         total_count=total_proj,
+        owner=briefs.get(project.tenant_id),
+        my_role=role,
+        is_shared_with_me=(project.tenant_id != tenant_id),
+        collaborator_count=collab_counts.get(project.id, 0),
         columns=col_outs,
         created_at=ensure_utc(project.created_at) or project.created_at,
         updated_at=ensure_utc(project.updated_at) or project.updated_at,
@@ -759,7 +945,7 @@ async def get_project_board(
         )
         for col in cols
     ]
-    return TaskBoardOut(project=project_out, lanes=lanes, total_tasks=total_filtered)
+    return TaskBoardOut(project=project_out, lanes=lanes, total_tasks=len(task_outs))
 
 
 async def list_tasks_page(
@@ -770,6 +956,7 @@ async def list_tasks_page(
     category: str | None = None,
     issue_type: str | None = None,
     priority: str | None = None,
+    assignee_user_id: str | None = None,
     tag: str | None = None,
     q: str | None = None,
     overdue_only: bool = False,
@@ -785,28 +972,64 @@ async def list_tasks_page(
         )
     ref_today = _today_date(today)
 
-    # Load active projects & columns for tenant (project_id accepts UUID or project Key)
-    proj_stmt = select(TaskProject).where(
-        TaskProject.tenant_id == tenant_id, TaskProject.deleted_at.is_(None)
-    )
+    shared_roles = await get_shared_task_project_roles(db, tenant_id)
+    role_by_project: dict[str, AccessRole] = {}
+
     if project_id:
-        cleaned_pid = project_id.strip()
-        proj_stmt = proj_stmt.where(
-            (TaskProject.id == cleaned_pid) | (func.upper(TaskProject.key) == cleaned_pid.upper())
+        try:
+            proj, role = await resolve_task_project_access(db, tenant_id, project_id)
+        except HTTPException:
+            return TaskPageOut(items=[], total=0, limit=limit, offset=offset, has_more=False)
+        projects = [proj]
+        role_by_project[proj.id] = role
+    else:
+        own_projects = list(
+            (
+                await db.execute(
+                    select(TaskProject).where(
+                        TaskProject.tenant_id == tenant_id, TaskProject.deleted_at.is_(None)
+                    )
+                )
+            )
+            .scalars()
+            .all()
         )
-    projects = list((await db.execute(proj_stmt)).scalars().all())
+        shared_projects: list[TaskProject] = []
+        if shared_roles:
+            shared_projects = list(
+                (
+                    await db.execute(
+                        select(TaskProject).where(
+                            TaskProject.id.in_(list(shared_roles.keys())),
+                            TaskProject.deleted_at.is_(None),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        projects = own_projects + shared_projects
+        for p in own_projects:
+            role_by_project[p.id] = "owner"
+        for p in shared_projects:
+            role_by_project[p.id] = shared_roles.get(p.id, "viewer")  # type: ignore[assignment]
+
     proj_map = {p.id: p for p in projects}
     if not proj_map:
         return TaskPageOut(items=[], total=0, limit=limit, offset=offset, has_more=False)
 
-    col_stmt = select(TaskColumn).where(
-        TaskColumn.tenant_id == tenant_id, TaskColumn.project_id.in_(list(proj_map.keys()))
+    cols = list(
+        (
+            await db.execute(
+                select(TaskColumn).where(TaskColumn.project_id.in_(list(proj_map.keys())))
+            )
+        )
+        .scalars()
+        .all()
     )
-    cols = list((await db.execute(col_stmt)).scalars().all())
     col_map = {c.id: c for c in cols}
 
     conditions = [
-        TaskItem.tenant_id == tenant_id,
         TaskItem.deleted_at.is_(None),
         TaskItem.project_id.in_(list(proj_map.keys())),
     ]
@@ -827,6 +1050,8 @@ async def list_tasks_page(
         conditions.append(TaskItem.issue_type == issue_type)
     if priority in ("low", "medium", "high", "urgent"):
         conditions.append(TaskItem.priority == priority)
+    if assignee_user_id:
+        conditions.append(TaskItem.assignee_user_id == assignee_user_id)
     if overdue_only:
         open_col_ids = [c.id for c in cols if c.category != "done"]
         if not open_col_ids:
@@ -852,7 +1077,7 @@ async def list_tasks_page(
         .scalars()
         .all()
     )
-    sub_map = await _load_subtasks_map(db, tenant_id, [t.id for t in all_rows])
+    sub_map = await _load_subtasks_map(db, [t.id for t in all_rows])
 
     tl = tag.strip().lower() if tag and tag.strip() else None
     ql = q.strip().lower() if q and q.strip() else None
@@ -881,16 +1106,9 @@ async def list_tasks_page(
 
     total = len(filtered)
     sliced = filtered[offset : offset + limit]
-    items = [
-        to_task_out(
-            t,
-            proj_map[t.project_id],
-            col_map[t.column_id],
-            sub_map.get(t.id, []),
-            ref_today,
-        )
-        for t in sliced
-    ]
+    items = await _build_task_outs(
+        db, tenant_id, sliced, proj_map, col_map, sub_map, role_by_project, ref_today
+    )
     return TaskPageOut(
         items=items,
         total=total,
@@ -903,16 +1121,28 @@ async def list_tasks_page(
 async def get_task(
     db: AsyncSession, tenant_id: str, task_id: str, today: date | None = None
 ) -> TaskOut:
-    item = await _ensure_task_exists(db, tenant_id, task_id)
-    project = await _ensure_project_exists(db, tenant_id, item.project_id)
-    column = await _ensure_column_exists(db, tenant_id, project.id, item.column_id)
-    sub_map = await _load_subtasks_map(db, tenant_id, [item.id])
-    return to_task_out(item, project, column, sub_map.get(item.id, []), today)
+    item, project, role = await _resolve_task_access(db, tenant_id, task_id)
+    column = await _ensure_column_exists(db, project.id, item.column_id)
+    sub_map = await _load_subtasks_map(db, [item.id])
+    outs = await _build_task_outs(
+        db,
+        tenant_id,
+        [item],
+        {project.id: project},
+        {column.id: column},
+        sub_map,
+        {project.id: role},
+        today,
+    )
+    return outs[0]
 
 
 async def create_task(db: AsyncSession, actor: ActorContext, data: TaskCreate) -> TaskOut:
-    project = await _ensure_project_exists(db, actor.tenant_id, data.project_id)
-    cols = await _load_project_columns(db, actor.tenant_id, project.id)
+    project, role = await resolve_task_project_access(db, actor.tenant_id, data.project_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法在该项目中新建任务")
+
+    cols = await _load_project_columns(db, project.id)
     if not cols:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该项目暂无状态泳道")
 
@@ -924,10 +1154,18 @@ async def create_task(db: AsyncSession, actor: ActorContext, data: TaskCreate) -
         column = cols[0]
 
     await _validate_linked_note(db, actor.tenant_id, data.linked_note_id)
+    await validate_assignee_for_resource(
+        db, "task_project", project.id, project.tenant_id, data.assignee_user_id
+    )
+
+    await check_storage_quota(
+        db,
+        project.tenant_id,
+        text_bytes(data.title, data.description, data.subtasks),
+    )
 
     max_order_res = await db.execute(
         select(func.max(TaskItem.sort_order)).where(
-            TaskItem.tenant_id == actor.tenant_id,
             TaskItem.column_id == column.id,
             TaskItem.deleted_at.is_(None),
         )
@@ -940,7 +1178,7 @@ async def create_task(db: AsyncSession, actor: ActorContext, data: TaskCreate) -
     now = utcnow()
 
     item = TaskItem(
-        tenant_id=actor.tenant_id,
+        tenant_id=project.tenant_id,
         project_id=project.id,
         column_id=column.id,
         issue_number=issue_number,
@@ -951,6 +1189,9 @@ async def create_task(db: AsyncSession, actor: ActorContext, data: TaskCreate) -
         due_date=data.due_date,
         tags=normalize_tags(data.tags),
         linked_note_id=data.linked_note_id,
+        assignee_user_id=data.assignee_user_id,
+        created_by_user_id=actor.tenant_id,
+        updated_by_user_id=actor.tenant_id,
         source_type=actor.source_type,
         source_label=actor.source_label,
         source_key_id=actor.api_key_id,
@@ -966,7 +1207,7 @@ async def create_task(db: AsyncSession, actor: ActorContext, data: TaskCreate) -
         if not sub_title:
             continue
         sub = TaskSubtask(
-            tenant_id=actor.tenant_id,
+            tenant_id=project.tenant_id,
             task_id=item.id,
             title=sub_title,
             status="todo",
@@ -989,20 +1230,32 @@ async def create_task(db: AsyncSession, actor: ActorContext, data: TaskCreate) -
     await db.refresh(item)
     for sub in created_subs:
         await db.refresh(sub)
-    return to_task_out(item, project, column, created_subs)
+
+    outs = await _build_task_outs(
+        db,
+        actor.tenant_id,
+        [item],
+        {project.id: project},
+        {column.id: column},
+        {item.id: created_subs},
+        {project.id: role},
+    )
+    return outs[0]
 
 
 async def update_task(
     db: AsyncSession, actor: ActorContext, task_id: str, data: TaskUpdate
 ) -> TaskOut:
-    item = await _ensure_task_exists(db, actor.tenant_id, task_id)
-    project = await _ensure_project_exists(db, actor.tenant_id, item.project_id)
-    column = await _ensure_column_exists(db, actor.tenant_id, project.id, item.column_id)
+    item, project, role = await _resolve_task_access(db, actor.tenant_id, task_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法编辑该任务")
+
+    column = await _ensure_column_exists(db, project.id, item.column_id)
     fields_set = data.model_fields_set
     now = utcnow()
 
     if "column_id" in fields_set and data.column_id is not None and data.column_id.strip():
-        new_col = await _ensure_column_exists(db, actor.tenant_id, project.id, data.column_id)
+        new_col = await _ensure_column_exists(db, project.id, data.column_id)
         if new_col.id != item.column_id:
             item.column_id = new_col.id
             column = new_col
@@ -1011,15 +1264,25 @@ async def update_task(
             elif new_col.category != "done":
                 item.completed_at = None
 
+    if "assignee_user_id" in fields_set:
+        await validate_assignee_for_resource(
+            db, "task_project", project.id, project.tenant_id, data.assignee_user_id
+        )
+        item.assignee_user_id = data.assignee_user_id
+
     if "linked_note_id" in fields_set:
         await _validate_linked_note(db, actor.tenant_id, data.linked_note_id)
         item.linked_note_id = data.linked_note_id
     if "issue_type" in fields_set and data.issue_type is not None:
         item.issue_type = data.issue_type
+    old_bytes = text_bytes(item.title, item.description)
     if "title" in fields_set and data.title is not None:
         item.title = data.title.strip()
     if "description" in fields_set and data.description is not None:
         item.description = data.description.strip()
+    new_bytes = text_bytes(item.title, item.description)
+    if new_bytes > old_bytes:
+        await check_storage_quota(db, item.tenant_id, new_bytes - old_bytes)
     if "priority" in fields_set and data.priority is not None:
         item.priority = data.priority
     if "due_date" in fields_set:
@@ -1029,6 +1292,7 @@ async def update_task(
     if "sort_order" in fields_set and data.sort_order is not None:
         item.sort_order = data.sort_order
 
+    item.updated_by_user_id = actor.tenant_id
     item.updated_at = now
     await record_audit(
         db,
@@ -1040,26 +1304,33 @@ async def update_task(
     )
     await db.commit()
     await db.refresh(item)
-    sub_map = await _load_subtasks_map(db, actor.tenant_id, [item.id])
-    return to_task_out(item, project, column, sub_map.get(item.id, []))
+    sub_map = await _load_subtasks_map(db, [item.id])
+    outs = await _build_task_outs(
+        db,
+        actor.tenant_id,
+        [item],
+        {project.id: project},
+        {column.id: column},
+        sub_map,
+        {project.id: role},
+    )
+    return outs[0]
 
 
 async def move_task(
     db: AsyncSession, actor: ActorContext, task_id: str, data: TaskMoveRequest
 ) -> TaskOut:
-    item = await _ensure_task_exists(db, actor.tenant_id, task_id)
-    project = await _ensure_project_exists(db, actor.tenant_id, item.project_id)
-    target_col = await _ensure_column_exists(
-        db, actor.tenant_id, project.id, data.target_column_id
-    )
+    item, project, role = await _resolve_task_access(db, actor.tenant_id, task_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法移动任务")
+
+    target_col = await _ensure_column_exists(db, project.id, data.target_column_id)
     source_col_id = item.column_id
     now = utcnow()
 
-    # Load destination lane tasks excluding moving item
     dest_res = await db.execute(
         select(TaskItem)
         .where(
-            TaskItem.tenant_id == actor.tenant_id,
             TaskItem.column_id == target_col.id,
             TaskItem.deleted_at.is_(None),
             TaskItem.id != item.id,
@@ -1080,17 +1351,16 @@ async def move_task(
         item.completed_at = now
     elif target_col.category != "done":
         item.completed_at = None
+    item.updated_by_user_id = actor.tenant_id
     item.updated_at = now
 
     for idx, t in enumerate(dest_items):
         t.sort_order = idx
 
-    # Re-pack source column sort orders if moved across lanes
     if source_col_id != target_col.id:
         src_res = await db.execute(
             select(TaskItem)
             .where(
-                TaskItem.tenant_id == actor.tenant_id,
                 TaskItem.column_id == source_col_id,
                 TaskItem.deleted_at.is_(None),
                 TaskItem.id != item.id,
@@ -1110,16 +1380,26 @@ async def move_task(
     )
     await db.commit()
     await db.refresh(item)
-    sub_map = await _load_subtasks_map(db, actor.tenant_id, [item.id])
-    return to_task_out(item, project, target_col, sub_map.get(item.id, []))
+    sub_map = await _load_subtasks_map(db, [item.id])
+    outs = await _build_task_outs(
+        db,
+        actor.tenant_id,
+        [item],
+        {project.id: project},
+        {target_col.id: target_col},
+        sub_map,
+        {project.id: role},
+    )
+    return outs[0]
 
 
 async def soft_delete_task(db: AsyncSession, actor: ActorContext, task_id: str) -> None:
-    item = await _ensure_task_exists(db, actor.tenant_id, task_id)
+    item, _, role = await _resolve_task_access(db, actor.tenant_id, task_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法删除任务")
     item.deleted_at = utcnow()
-    await record_audit(
-        db, actor, "delete_task", "task", item.id, f"软删除任务「{item.title}」"
-    )
+    item.updated_by_user_id = actor.tenant_id
+    await record_audit(db, actor, "delete_task", "task", item.id, f"软删除任务「{item.title}」")
     await db.commit()
 
 
@@ -1128,49 +1408,16 @@ async def soft_delete_task(db: AsyncSession, actor: ActorContext, task_id: str) 
 # ---------------------------------------------------------------------------
 
 
-async def _ensure_task_exists(
-    db: AsyncSession, tenant_id: str, task_id_or_key: str
-) -> TaskItem:
-    cleaned = task_id_or_key.strip()
-    res = await db.execute(
-        select(TaskItem).where(
-            TaskItem.id == cleaned,
-            TaskItem.tenant_id == tenant_id,
-            TaskItem.deleted_at.is_(None),
-        )
-    )
-    item = res.scalar_one_or_none()
-    if item is None:
-        match = _ISSUE_KEY_RE.match(cleaned)
-        if match:
-            proj_key, issue_num_str = match.group(1).upper(), match.group(2)
-            res_by_key = await db.execute(
-                select(TaskItem)
-                .join(TaskProject, TaskItem.project_id == TaskProject.id)
-                .where(
-                    TaskItem.tenant_id == tenant_id,
-                    TaskItem.deleted_at.is_(None),
-                    TaskProject.tenant_id == tenant_id,
-                    TaskProject.deleted_at.is_(None),
-                    func.upper(TaskProject.key) == proj_key,
-                    TaskItem.issue_number == int(issue_num_str),
-                )
-            )
-            item = res_by_key.scalar_one_or_none()
-    if item is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
-    return item
-
-
 async def create_subtask(
     db: AsyncSession, actor: ActorContext, task_id: str, data: TaskSubtaskCreate
 ) -> TaskSubtaskOut:
-    task = await _ensure_task_exists(db, actor.tenant_id, task_id)
+    task, project, role = await _resolve_task_access(db, actor.tenant_id, task_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法添加子任务")
+
     if data.sort_order is None:
         max_res = await db.execute(
-            select(func.max(TaskSubtask.sort_order)).where(
-                TaskSubtask.tenant_id == actor.tenant_id, TaskSubtask.task_id == task.id
-            )
+            select(func.max(TaskSubtask.sort_order)).where(TaskSubtask.task_id == task.id)
         )
         max_order = max_res.scalar_one()
         next_order = 0 if max_order is None else int(max_order) + 1
@@ -1178,7 +1425,7 @@ async def create_subtask(
         next_order = data.sort_order
 
     sub = TaskSubtask(
-        tenant_id=actor.tenant_id,
+        tenant_id=project.tenant_id,
         task_id=task.id,
         title=data.title.strip(),
         status=data.status,
@@ -1187,6 +1434,7 @@ async def create_subtask(
         sort_order=next_order,
     )
     db.add(sub)
+    task.updated_by_user_id = actor.tenant_id
     task.updated_at = utcnow()
     await record_audit(
         db, actor, "update_task", "task", task.id, f"为任务「{task.title}」添加子任务「{sub.title}」"
@@ -1210,11 +1458,12 @@ async def create_subtasks_batch(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="子任务标题长度不能超过 255 个字符"
             )
 
-    task = await _ensure_task_exists(db, actor.tenant_id, task_id)
+    task, project, role = await _resolve_task_access(db, actor.tenant_id, task_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法添加子任务")
+
     max_res = await db.execute(
-        select(func.max(TaskSubtask.sort_order)).where(
-            TaskSubtask.tenant_id == actor.tenant_id, TaskSubtask.task_id == task.id
-        )
+        select(func.max(TaskSubtask.sort_order)).where(TaskSubtask.task_id == task.id)
     )
     max_order = max_res.scalar_one()
     start_order = 0 if max_order is None else int(max_order) + 1
@@ -1222,7 +1471,7 @@ async def create_subtasks_batch(
     created: list[TaskSubtask] = []
     for offset, sub_title in enumerate(cleaned_titles):
         sub = TaskSubtask(
-            tenant_id=actor.tenant_id,
+            tenant_id=project.tenant_id,
             task_id=task.id,
             title=sub_title,
             status="todo",
@@ -1233,6 +1482,7 @@ async def create_subtasks_batch(
         db.add(sub)
         created.append(sub)
 
+    task.updated_by_user_id = actor.tenant_id
     task.updated_at = utcnow()
     await record_audit(
         db,
@@ -1255,12 +1505,14 @@ async def update_subtask(
     subtask_id: str,
     data: TaskSubtaskUpdate,
 ) -> TaskSubtaskOut:
-    task = await _ensure_task_exists(db, actor.tenant_id, task_id)
+    task, _, role = await _resolve_task_access(db, actor.tenant_id, task_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法更新子任务")
+
     res = await db.execute(
         select(TaskSubtask).where(
             TaskSubtask.id == subtask_id,
             TaskSubtask.task_id == task.id,
-            TaskSubtask.tenant_id == actor.tenant_id,
         )
     )
     sub = res.scalar_one_or_none()
@@ -1287,6 +1539,7 @@ async def update_subtask(
 
     now = utcnow()
     sub.updated_at = now
+    task.updated_by_user_id = actor.tenant_id
     task.updated_at = now
     await record_audit(
         db, actor, "update_task", "task", task.id, f"更新任务「{task.title}」的子任务「{sub.title}」"
@@ -1299,12 +1552,14 @@ async def update_subtask(
 async def delete_subtask(
     db: AsyncSession, actor: ActorContext, task_id: str, subtask_id: str
 ) -> None:
-    task = await _ensure_task_exists(db, actor.tenant_id, task_id)
+    task, _, role = await _resolve_task_access(db, actor.tenant_id, task_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法删除子任务")
+
     res = await db.execute(
         select(TaskSubtask).where(
             TaskSubtask.id == subtask_id,
             TaskSubtask.task_id == task.id,
-            TaskSubtask.tenant_id == actor.tenant_id,
         )
     )
     sub = res.scalar_one_or_none()
@@ -1312,6 +1567,7 @@ async def delete_subtask(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="子任务不存在")
     sub_title = sub.title
     await db.delete(sub)
+    task.updated_by_user_id = actor.tenant_id
     task.updated_at = utcnow()
     await record_audit(
         db, actor, "update_task", "task", task.id, f"删除任务「{task.title}」的子任务「{sub_title}」"

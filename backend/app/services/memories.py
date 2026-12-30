@@ -20,6 +20,7 @@ from app.schemas.memories import (
 from app.services.audit import ActorContext, record_audit
 from app.services.embedding import build_memory_embed_text, sync_item_embedding
 from app.services.notes import normalize_tags
+from app.services.storage import check_storage_quota, text_bytes
 
 
 def is_memory_expired(memory: Memory, now: datetime | None = None) -> bool:
@@ -210,6 +211,7 @@ async def get_memory(db: AsyncSession, tenant_id: str, memory_id: str) -> Memory
 
 async def create_memory(db: AsyncSession, actor: ActorContext, data: MemoryCreate) -> MemoryOut:
     await _validate_linked_note(db, actor.tenant_id, data.linked_note_id)
+    await check_storage_quota(db, actor.tenant_id, text_bytes(data.summary, data.content))
     expires_at = _compute_expires_at(data.tier, data.ttl_days, data.expires_at)
 
     mem = Memory(
@@ -263,10 +265,14 @@ async def update_memory(
     tier_changed = data.tier is not None and data.tier != mem.tier
     if data.tier is not None:
         mem.tier = data.tier
+    old_bytes = text_bytes(mem.summary, mem.content)
     if "summary" in fields_set:
         mem.summary = data.summary.strip() if data.summary else None
     if "content" in fields_set and data.content is not None:
         mem.content = data.content.strip()
+    new_bytes = text_bytes(mem.summary, mem.content)
+    if new_bytes > old_bytes:
+        await check_storage_quota(db, actor.tenant_id, new_bytes - old_bytes)
     if "importance" in fields_set and data.importance is not None:
         mem.importance = data.importance
     if "tags" in fields_set and data.tags is not None:

@@ -22,11 +22,13 @@ import {
   Plus,
   Search,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
 import { SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import type {
+  FriendItem,
   TodoItem,
   TodoList,
   TodoPage,
@@ -35,6 +37,8 @@ import type {
   TodoSubtask,
   TodoViewCounts,
 } from "@/types/api";
+import { CollaboratorsDialog } from "@/components/collaboration/collaborators-dialog";
+import { CatAvatar } from "@/components/ui/cat-avatar";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
 import {
   getListDotClass,
@@ -158,6 +162,9 @@ export default function TodosPage() {
   const [editingList, setEditingList] = useState<TodoList | null>(null);
   const [listNameInput, setListNameInput] = useState("");
   const [listColorInput, setListColorInput] = useState<string>("violet");
+  const [listFriends, setListFriends] = useState<FriendItem[]>([]);
+  const [selectedCollabFriendIds, setSelectedCollabFriendIds] = useState<string[]>([]);
+  const [collabListTarget, setCollabListTarget] = useState<TodoList | null>(null);
   const [deleteListTarget, setDeleteListTarget] = useState<TodoList | null>(null);
 
   const filterKey = `${activeView}|${selectedListId || ""}|${priorityFilter}|${showCompletedInList}|${debouncedQuery}|${isMobile ? "m" : "d"}`;
@@ -296,6 +303,17 @@ export default function TodosPage() {
     }
   }, [fetchTodosPage, isMobile, loadLists, page, showingList]);
 
+  useEffect(() => {
+    if (!showingList) return;
+    const onFocus = () => void reloadCurrentView();
+    const timer = window.setInterval(() => void reloadCurrentView(), 20000);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [reloadCurrentView, showingList]);
+
   // Open specific todo when navigated from Global Search (/todos?id=...)
   useEffect(() => {
     if (!requestedTodoId || handledRequestedIdRef.current === requestedTodoId) return;
@@ -336,6 +354,14 @@ export default function TodosPage() {
   }, [hasMore, isMobile, loadMore, loadMoreError, loading, loadingMore, showingList]);
 
   const listMap = useMemo(() => new Map(lists.map((l) => [l.id, l])), [lists]);
+  const ownLists = useMemo(
+    () => lists.filter((l) => !l.is_shared_with_me && (l.collaborator_count ?? 0) === 0),
+    [lists],
+  );
+  const sharedLists = useMemo(
+    () => lists.filter((l) => l.is_shared_with_me || (l.collaborator_count ?? 0) > 0),
+    [lists],
+  );
 
   function openTodoEditor(todo?: TodoItem) {
     if (isMobile) {
@@ -429,13 +455,19 @@ export default function TodosPage() {
     setEditingList(null);
     setListNameInput("");
     setListColorInput("violet");
+    setSelectedCollabFriendIds([]);
     setListDialogOpen(true);
+    api
+      .get<FriendItem[]>("/friends")
+      .then((res) => setListFriends(res.data))
+      .catch(() => setListFriends([]));
   }
 
   function openEditList(lst: TodoList) {
     setEditingList(lst);
     setListNameInput(lst.name);
     setListColorInput(lst.color || "violet");
+    setSelectedCollabFriendIds([]);
     setListDialogOpen(true);
   }
 
@@ -447,7 +479,11 @@ export default function TodosPage() {
         await api.patch(`/todo-lists/${editingList.id}`, { name, color: listColorInput });
         toast.add({ title: t("todos.listUpdatedToast", { name }), type: "success" });
       } else {
-        const res = await api.post<TodoList>("/todo-lists", { name, color: listColorInput });
+        const res = await api.post<TodoList>("/todo-lists", {
+          name,
+          color: listColorInput,
+          collaborator_ids: selectedCollabFriendIds,
+        });
         setSelectedListId(res.data.id);
         toast.add({ title: t("todos.listCreatedToast", { name }), type: "success" });
       }
@@ -659,12 +695,12 @@ export default function TodosPage() {
               </SimpleTooltip>
             </div>
 
-            {lists.length === 0 ? (
+            {ownLists.length === 0 ? (
               <div className="px-2.5 py-2 text-[11.5px] text-muted-foreground/70">
                 {t("todos.listEmptyHint")}
               </div>
             ) : (
-              lists.map((lst) => {
+              ownLists.map((lst) => {
                 const active = selectedListId === lst.id;
                 return (
                   <div
@@ -707,7 +743,11 @@ export default function TodosPage() {
                         >
                           <MoreHorizontal className="size-3.5" />
                         </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" className="w-36">
+                        <DropdownMenuContent align="end" className="w-40">
+                          <DropdownMenuItem onClick={() => setCollabListTarget(lst)}>
+                            <Users className="size-3.5" />
+                            {t("collab.manageMembersBtn")}
+                          </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => openEditList(lst)}>
                             <Pencil className="size-3.5" />
                             {t("todos.editList")}
@@ -728,6 +768,94 @@ export default function TodosPage() {
               })
             )}
           </div>
+
+          {/* Shared with Me Lists */}
+          {sharedLists.length > 0 && (
+            <div className="space-y-0.5 border-t border-border/50 pt-3">
+              <div className="flex items-center gap-1.5 px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
+                <Users className="size-3 text-primary/80" />
+                <span>{t("collab.sharedWithMeSection")}</span>
+              </div>
+              {sharedLists.map((lst) => {
+                const active = selectedListId === lst.id;
+                return (
+                  <div
+                    key={lst.id}
+                    className={`group relative flex h-8.5 w-full items-center gap-2 rounded-[11px] border border-transparent px-2.5 text-[13px] transition-colors ${
+                      active
+                        ? "font-semibold text-foreground"
+                        : "text-muted-foreground hover:bg-foreground/[0.045] hover:text-foreground"
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="todos-nav-pill"
+                        transition={SPRING_SNAPPY}
+                        className="glass-active-row pointer-events-none absolute inset-0 rounded-[11px]"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedListId(lst.id)}
+                      className="relative z-10 flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                    >
+                      <span className="flex size-4 shrink-0 items-center justify-center">
+                        <span
+                          className={`size-2 rounded-full ${getListDotClass(lst.color)}`}
+                          style={getListDotStyle(lst.color)}
+                        />
+                      </span>
+                      <TruncatedText
+                        text={
+                          lst.is_shared_with_me && lst.owner
+                            ? `${lst.name} · ${lst.owner.display_name}`
+                            : lst.name
+                        }
+                        side="right"
+                        className="min-w-0 flex-1"
+                      />
+                    </button>
+
+                    <div className="relative z-10 flex h-6 w-8 shrink-0 items-center justify-end">
+                      <span className="text-[11px] text-muted-foreground/75 tabular-nums transition-opacity group-hover:opacity-0 group-focus-within:opacity-0 group-has-[[data-popup-open]]:opacity-0">
+                        {lst.pending_count}
+                      </span>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger
+                          aria-label={t("todos.cardActions")}
+                          className="absolute inset-0 flex items-center justify-end text-muted-foreground opacity-0 outline-none transition-opacity hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 group-has-[[data-popup-open]]:opacity-100"
+                        >
+                          <MoreHorizontal className="size-3.5" />
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-40">
+                          <DropdownMenuItem onClick={() => setCollabListTarget(lst)}>
+                            <Users className="size-3.5" />
+                            {t("collab.manageMembersBtn")}
+                          </DropdownMenuItem>
+                          {lst.my_role === "owner" && (
+                            <>
+                              <DropdownMenuItem onClick={() => openEditList(lst)}>
+                                <Pencil className="size-3.5" />
+                                {t("todos.editList")}
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant="destructive"
+                                onClick={() => setDeleteListTarget(lst)}
+                              >
+                                <Trash2 className="size-3.5" />
+                                {t("todos.deleteList")}
+                              </DropdownMenuItem>
+                            </>
+                          )}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </motion.div>
       </SidebarPortal>
 
@@ -859,15 +987,35 @@ export default function TodosPage() {
             </SelectContent>
           </Select>
 
-          <Button
-            size="sm"
-            aria-label={t("todos.newTodo")}
-            className="size-8 shrink-0 rounded-[10px] p-0 text-xs md:w-auto md:px-3"
-            onClick={() => openTodoEditor()}
-          >
-            <Plus className="size-4 md:size-3.5" />
-            <span className="hidden md:inline">{t("todos.newTodo")}</span>
-          </Button>
+          {activeListObj && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 shrink-0 rounded-[10px] px-2.5 text-xs"
+              onClick={() => setCollabListTarget(activeListObj)}
+            >
+              <Users className="size-3.5 text-primary" />
+              <span className="hidden sm:inline">{t("collab.membersShort")}</span>
+              {(activeListObj.collaborator_count ?? 0) > 0 && (
+                <span className="rounded-full bg-primary/12 px-1.5 text-[10.5px] font-semibold text-primary tabular-nums">
+                  {(activeListObj.collaborator_count ?? 0) + 1}
+                </span>
+              )}
+            </Button>
+          )}
+
+          {activeListObj?.my_role !== "viewer" && (
+            <Button
+              size="sm"
+              aria-label={t("todos.newTodo")}
+              className="size-8 shrink-0 rounded-[10px] p-0 text-xs md:w-auto md:px-3"
+              onClick={() => openTodoEditor()}
+            >
+              <Plus className="size-4 md:size-3.5" />
+              <span className="hidden md:inline">{t("todos.newTodo")}</span>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -910,8 +1058,8 @@ export default function TodosPage() {
         className="flex-1 overflow-y-auto px-3.5 py-3.5 pb-24 sm:px-7 sm:py-6 md:pb-8"
       >
         <div className="mx-auto max-w-4xl space-y-3 md:space-y-4">
-          {/* Quick-Add Bar (shown in all active views) */}
-          {(selectedListId || activeView !== "completed") && (
+          {/* Quick-Add Bar (shown in all active editable views) */}
+          {(selectedListId || activeView !== "completed") && activeListObj?.my_role !== "viewer" && (
             <form
               onSubmit={handleQuickAdd}
               className="glass-card flex flex-wrap items-center gap-2 rounded-2xl p-2 pl-3.5 transition-colors focus-within:border-primary/50"
@@ -1020,15 +1168,18 @@ export default function TodosPage() {
                         {/* Priority-ring circular checkbox */}
                         <button
                           type="button"
+                          disabled={item.my_role === "viewer"}
                           aria-label={
                             item.is_completed ? t("todos.markIncomplete") : t("todos.markComplete")
                           }
-                          onClick={() => void handleToggleComplete(item)}
+                          onClick={() => {
+                            if (item.my_role !== "viewer") void handleToggleComplete(item);
+                          }}
                           className={`mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border-2 transition-all ${
                             item.is_completed
                               ? "border-emerald-500 bg-emerald-500 text-white"
                               : PRIORITY_META[item.priority].ringClass
-                          }`}
+                          } ${item.my_role === "viewer" ? "cursor-not-allowed opacity-50" : ""}`}
                         >
                           {item.is_completed && <Check className="size-3" strokeWidth={2.8} />}
                         </button>
@@ -1101,7 +1252,17 @@ export default function TodosPage() {
                                     style={getListDotStyle(listObj.color)}
                                   />
                                   <span>{listObj.name}</span>
+                                  {item.is_shared_with_me && (
+                                    <Users className="size-2.5 text-primary/80" />
+                                  )}
                                 </button>
+                              )}
+
+                              {item.assignee && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-primary/8 px-1.5 py-0.5 text-[10.5px] font-medium text-foreground">
+                                  <CatAvatar preset={item.assignee.avatar} className="size-3.5" />
+                                  <span>{item.assignee.display_name}</span>
+                                </span>
                               )}
 
                               {subTotal > 0 && (
@@ -1165,22 +1326,26 @@ export default function TodosPage() {
                             <DropdownMenuContent align="end" className="w-40">
                               <DropdownMenuItem onClick={() => openTodoEditor(item)}>
                                 <Pencil className="size-3.5" />
-                                {t("common.edit")}
+                                {item.my_role === "viewer" ? t("notes.viewPreview") : t("common.edit")}
                               </DropdownMenuItem>
-                              <DropdownMenuItem onClick={() => void handleToggleComplete(item)}>
-                                <CheckCircle2 className="size-3.5 text-emerald-500" />
-                                {item.is_completed
-                                  ? t("todos.markIncomplete")
-                                  : t("todos.markComplete")}
-                              </DropdownMenuItem>
-                              <DropdownMenuSeparator />
-                              <DropdownMenuItem
-                                variant="destructive"
-                                onClick={() => void handleDeleteTodo(item)}
-                              >
-                                <Trash2 className="size-3.5" />
-                                {t("notes.moveToTrash")}
-                              </DropdownMenuItem>
+                              {item.my_role !== "viewer" && (
+                                <>
+                                  <DropdownMenuItem onClick={() => void handleToggleComplete(item)}>
+                                    <CheckCircle2 className="size-3.5 text-emerald-500" />
+                                    {item.is_completed
+                                      ? t("todos.markIncomplete")
+                                      : t("todos.markComplete")}
+                                  </DropdownMenuItem>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem
+                                    variant="destructive"
+                                    onClick={() => void handleDeleteTodo(item)}
+                                  >
+                                    <Trash2 className="size-3.5" />
+                                    {t("notes.moveToTrash")}
+                                  </DropdownMenuItem>
+                                </>
+                              )}
                             </DropdownMenuContent>
                           </DropdownMenu>
                         </div>
@@ -1381,12 +1546,12 @@ export default function TodosPage() {
                 </button>
               </div>
 
-              {lists.length === 0 ? (
+              {ownLists.length === 0 ? (
                 <div className="px-2.5 py-2 text-xs text-muted-foreground/75">
                   {t("todos.listEmptyHint")}
                 </div>
               ) : (
-                lists.map((lst) => {
+                ownLists.map((lst) => {
                   const active = selectedListId === lst.id;
                   return (
                     <div
@@ -1426,7 +1591,16 @@ export default function TodosPage() {
                         >
                           <MoreHorizontal className="size-4" />
                         </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" className="w-36">
+                        <DropdownMenuContent align="end" className="w-40">
+                          <DropdownMenuItem
+                            onClick={() => {
+                              setMobileDrawerOpen(false);
+                              setCollabListTarget(lst);
+                            }}
+                          >
+                            <Users className="size-3.5" />
+                            {t("collab.manageMembersBtn")}
+                          </DropdownMenuItem>
                           <DropdownMenuItem
                             onClick={() => {
                               setMobileDrawerOpen(false);
@@ -1454,6 +1628,93 @@ export default function TodosPage() {
                 })
               )}
             </div>
+
+            {sharedLists.length > 0 && (
+              <div className="space-y-0.5 border-t border-border/60 pt-4">
+                <div className="flex items-center gap-1.5 px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
+                  <Users className="size-3 text-primary/80" />
+                  <span>{t("collab.sharedWithMeSection")}</span>
+                </div>
+                {sharedLists.map((lst) => {
+                  const active = selectedListId === lst.id;
+                  return (
+                    <div
+                      key={lst.id}
+                      className={`flex h-10 w-full items-center gap-2 rounded-xl px-2.5 text-[13.5px] transition-colors ${
+                        active
+                          ? "glass-active-row font-semibold text-foreground"
+                          : "text-muted-foreground"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedListId(lst.id);
+                          setMobileDrawerOpen(false);
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                      >
+                        <span className="flex size-4 shrink-0 items-center justify-center">
+                          <span
+                            className={`size-2.5 rounded-full ${getListDotClass(lst.color)}`}
+                            style={getListDotStyle(lst.color)}
+                          />
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{lst.name}</span>
+                        {lst.pending_count > 0 && (
+                          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                            {lst.pending_count}
+                          </span>
+                        )}
+                      </button>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger
+                          aria-label={t("todos.cardActions")}
+                          className="flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none active:bg-foreground/[0.06]"
+                        >
+                          <MoreHorizontal className="size-4" />
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-40">
+                          <DropdownMenuItem
+                            onClick={() => {
+                              setMobileDrawerOpen(false);
+                              setCollabListTarget(lst);
+                            }}
+                          >
+                            <Users className="size-3.5" />
+                            {t("collab.manageMembersBtn")}
+                          </DropdownMenuItem>
+                          {lst.my_role === "owner" && (
+                            <>
+                              <DropdownMenuItem
+                                onClick={() => {
+                                  setMobileDrawerOpen(false);
+                                  openEditList(lst);
+                                }}
+                              >
+                                <Pencil className="size-3.5" />
+                                {t("todos.editList")}
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant="destructive"
+                                onClick={() => {
+                                  setMobileDrawerOpen(false);
+                                  setDeleteListTarget(lst);
+                                }}
+                              >
+                                <Trash2 className="size-3.5" />
+                                {t("todos.deleteList")}
+                              </DropdownMenuItem>
+                            </>
+                          )}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             {/* Priority Filter + Show Completed inside Drawer */}
             <div className="space-y-3 border-t border-border/60 pt-4">
@@ -1601,6 +1862,39 @@ export default function TodosPage() {
                 </div>
               </label>
             </div>
+
+            {!editingList && listFriends.length > 0 && (
+              <div className="space-y-2 border-t border-border/60 pt-3">
+                <Label className="inline-flex items-center gap-1.5 text-xs">
+                  <Users className="size-3.5 text-primary" />
+                  {t("collab.shareWithFriendsOptional")}
+                </Label>
+                <div className="max-h-32 space-y-1 overflow-y-auto rounded-xl border border-border/60 bg-secondary/40 p-2">
+                  {listFriends.map((f) => {
+                    const checked = selectedCollabFriendIds.includes(f.friend.id);
+                    return (
+                      <label
+                        key={f.friend.id}
+                        className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-xs hover:bg-background/70"
+                      >
+                        <Checkbox
+                          checked={checked}
+                          onCheckedChange={(v) => {
+                            setSelectedCollabFriendIds((prev) =>
+                              v
+                                ? [...prev, f.friend.id]
+                                : prev.filter((id) => id !== f.friend.id),
+                            );
+                          }}
+                        />
+                        <CatAvatar preset={f.friend.avatar} className="size-5 shrink-0" />
+                        <span className="truncate font-medium">{f.friend.display_name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
           <DialogFooter>
             <Button
@@ -1630,6 +1924,22 @@ export default function TodosPage() {
         destructive
         onConfirm={() => {
           if (deleteListTarget) void handleDeleteList(deleteListTarget);
+        }}
+      />
+
+      <CollaboratorsDialog
+        open={Boolean(collabListTarget)}
+        onOpenChange={(open) => !open && setCollabListTarget(null)}
+        resourceType="todo_list"
+        resourceId={collabListTarget?.id ?? null}
+        resourceTitle={collabListTarget?.name ?? ""}
+        onChanged={() => void loadLists()}
+        onLeft={() => {
+          if (selectedListId && collabListTarget?.id === selectedListId) {
+            setSelectedListId(null);
+            setActiveView("all");
+          }
+          void reloadCurrentView();
         }}
       />
     </div>

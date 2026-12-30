@@ -7,6 +7,7 @@ import ReactMarkdown from "react-markdown";
 import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import {
+  AlertTriangle,
   ArrowLeft,
   Bot,
   ChevronRight,
@@ -35,8 +36,10 @@ import {
   SlidersHorizontal,
   Trash2,
   Upload,
+  Users,
   X,
 } from "lucide-react";
+import axios from "axios";
 import { SPRING_BOUNCY, SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import { api, getApiError } from "@/lib/api";
 import {
@@ -47,7 +50,9 @@ import {
   upsertFrontmatterProperty,
   type FrontmatterEntry,
 } from "@/lib/frontmatter";
-import type { Note, NoteGroup, NoteSummary } from "@/types/api";
+import type { AccessRole, Note, NoteGroup, NoteSummary, UserBrief } from "@/types/api";
+import { CatAvatar } from "@/components/ui/cat-avatar";
+import { CollaboratorsDialog } from "@/components/collaboration/collaborators-dialog";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { GroupTree } from "@/components/ui/group-tree";
@@ -346,9 +351,18 @@ export default function NotesPage() {
   const [groupDialogTargetId, setGroupDialogTargetId] = useState<string | null>(null);
   const [groupDialogName, setGroupDialogName] = useState("");
   const [deleteGroupTarget, setDeleteGroupTarget] = useState<NoteGroup | null>(null);
-  const [shareDialogNote, setShareDialogNote] = useState<{ id: string; title: string } | null>(
-    null,
-  );
+  const [shareDialogNote, setShareDialogNote] = useState<{
+    id: string;
+    title: string;
+    myRole?: AccessRole;
+  } | null>(null);
+  const [collabGroupTarget, setCollabGroupTarget] = useState<NoteGroup | null>(null);
+  const [conflictState, setConflictState] = useState<{
+    currentVersion: number;
+    updatedAt: string;
+    lastEditedBy: UserBrief | null;
+    latestNote: Note;
+  } | null>(null);
 
   // Note quick-action dialogs (Move & Rename from sidebar ... menu)
   const [moveNoteTarget, setMoveNoteTarget] = useState<NoteSummary | null>(null);
@@ -548,19 +562,57 @@ export default function NotesPage() {
 
   const groupNameMap = useMemo(() => buildGroupNameMap(groups), [groups]);
 
-  const notesByGroup = useMemo(() => {
+  const { ownGroups, sharedGroups, sharedGroupIds } = useMemo(() => {
+    const shared: NoteGroup[] = [];
+    const sharedIds = new Set<string>();
+
+    const collectSubtreeIds = (node: NoteGroup) => {
+      sharedIds.add(node.id);
+      node.children.forEach(collectSubtreeIds);
+    };
+
+    const walk = (nodes: NoteGroup[]): NoteGroup[] => {
+      const kept: NoteGroup[] = [];
+      for (const g of nodes) {
+        const isCollab = Boolean(g.is_shared_with_me || (g.collaborator_count ?? 0) > 0);
+        if (isCollab) {
+          shared.push(g);
+          collectSubtreeIds(g);
+        } else {
+          const nextChildren = walk(g.children);
+          kept.push(nextChildren === g.children ? g : { ...g, children: nextChildren });
+        }
+      }
+      return kept;
+    };
+
+    return { ownGroups: walk(groups), sharedGroups: shared, sharedGroupIds: sharedIds };
+  }, [groups]);
+
+  const { notesByGroup, sharedStandaloneNotes } = useMemo(() => {
     const map = new Map<string | null, NoteSummary[]>();
+    const standaloneShared: NoteSummary[] = [];
     for (const n of notes) {
+      const inSharedGroup = Boolean(n.group_id && sharedGroupIds.has(n.group_id));
+      const isCollabNote = Boolean(n.is_shared_with_me || (n.collaborator_count ?? 0) > 0);
+      if (!inSharedGroup && isCollabNote) {
+        standaloneShared.push(n);
+        continue;
+      }
       const key = n.group_id || null;
       const arr = map.get(key) || [];
       arr.push(n);
       map.set(key, arr);
     }
-    return map;
-  }, [notes]);
+    return { notesByGroup: map, sharedStandaloneNotes: standaloneShared };
+  }, [notes, sharedGroupIds]);
 
   const pinnedNotes = useMemo(() => notes.filter((n) => n.is_pinned), [notes]);
-  const rootNotes = useMemo(() => notesByGroup.get(null) || [], [notesByGroup]);
+  const ownRootNotes = useMemo(() => notesByGroup.get(null) || [], [notesByGroup]);
+  const isReadOnlyNote = activeNote?.my_role === "viewer";
+  const canDeleteActiveNote =
+    activeNote?.my_role === "owner" ||
+    (activeNote?.my_role === "editor" && Boolean(activeNote?.group_id));
   const draggingNote = useMemo(
     () => (draggingNoteId ? notes.find((n) => n.id === draggingNoteId) || null : null),
     [draggingNoteId, notes],
@@ -627,6 +679,9 @@ export default function NotesPage() {
         setIsPinned(n.is_pinned);
         setActiveHeadingLine(null);
         setDirty(false);
+        if (n.my_role === "viewer") {
+          setViewMode("preview");
+        }
         if (n.group_id) {
           const ancestors = collectAncestorGroupIds(groupsRef.current, n.group_id);
           if (ancestors) {
@@ -652,6 +707,19 @@ export default function NotesPage() {
     void loadNotes();
   }, [loadGroups, loadNotes]);
 
+  // Silent auto-refresh on window focus when there are no unsaved edits
+  useEffect(() => {
+    const onFocus = () => {
+      void loadGroups();
+      void loadNotes();
+      if (selectedNoteId && !dirty) {
+        void loadNoteDetail(selectedNoteId);
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [loadGroups, loadNotes, loadNoteDetail, selectedNoteId, dirty]);
+
   useEffect(() => {
     if (requestedNoteId !== prevRequestedIdRef.current) {
       prevRequestedIdRef.current = requestedNoteId;
@@ -667,33 +735,65 @@ export default function NotesPage() {
     }
   }, [selectedNoteId, loadNoteDetail]);
 
-  const handleSave = useCallback(async () => {
-    if (!activeNote || saving) return;
-    setSaving(true);
-    try {
-      const fm = parseFrontmatter(content);
-      const resolvedTitle = isUntitledPlaceholder(title)
-        ? deriveTitleFromContent(content) || t("notes.untitled")
-        : title.trim();
-      const res = await api.patch<Note>(`/notes/${activeNote.id}`, {
-        title: resolvedTitle,
-        content,
-        note_type: "md",
-        group_id: groupId || null,
-        tags: fm.tags,
-        is_pinned: isPinned,
-      });
-      setActiveNote(res.data);
-      setTitle(isUntitledPlaceholder(res.data.title) && !res.data.content.trim() ? "" : res.data.title);
-      setDirty(false);
-      setStatusMsg(t("notes.savedAt", { time: dayjs().format("HH:mm") }));
-      await Promise.all([loadNotes(), loadGroups()]);
-    } catch (err) {
-      setStatusMsg(getApiError(err, t("notes.saveFailed")));
-    } finally {
-      setSaving(false);
-    }
-  }, [activeNote, saving, title, content, groupId, isPinned, loadNotes, loadGroups, t]);
+  const handleSave = useCallback(
+    async (forceOverwrite = false) => {
+      if (!activeNote || saving || activeNote.my_role === "viewer") return;
+      setSaving(true);
+      try {
+        const fm = parseFrontmatter(content);
+        const resolvedTitle = isUntitledPlaceholder(title)
+          ? deriveTitleFromContent(content) || t("notes.untitled")
+          : title.trim();
+        const payload: Record<string, unknown> = {
+          title: resolvedTitle,
+          content,
+          note_type: "md",
+          tags: fm.tags,
+          is_pinned: isPinned,
+        };
+        if (activeNote.my_role === "owner") {
+          payload.group_id = groupId || null;
+        }
+        if (!forceOverwrite && activeNote.version) {
+          payload.expected_version = activeNote.version;
+        }
+        const res = await api.patch<Note>(`/notes/${activeNote.id}`, payload);
+        setActiveNote(res.data);
+        setTitle(
+          isUntitledPlaceholder(res.data.title) && !res.data.content.trim() ? "" : res.data.title,
+        );
+        setDirty(false);
+        setConflictState(null);
+        setStatusMsg(t("notes.savedAt", { time: dayjs().format("HH:mm") }));
+        await Promise.all([loadNotes(), loadGroups()]);
+      } catch (err) {
+        if (axios.isAxiosError(err) && err.response?.status === 409) {
+          const detail = err.response.data?.detail as
+            | {
+                code?: string;
+                current_version?: number;
+                updated_at?: string;
+                last_edited_by?: UserBrief | null;
+                latest_note?: Note;
+              }
+            | undefined;
+          if (detail?.code === "NOTE_VERSION_CONFLICT" && detail.latest_note) {
+            setConflictState({
+              currentVersion: detail.current_version ?? detail.latest_note.version ?? 1,
+              updatedAt: detail.updated_at ?? detail.latest_note.updated_at,
+              lastEditedBy: detail.last_edited_by ?? detail.latest_note.last_edited_by ?? null,
+              latestNote: detail.latest_note,
+            });
+            return;
+          }
+        }
+        setStatusMsg(getApiError(err, t("notes.saveFailed")));
+      } finally {
+        setSaving(false);
+      }
+    },
+    [activeNote, saving, title, content, groupId, isPinned, loadNotes, loadGroups, t],
+  );
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1017,6 +1117,20 @@ export default function NotesPage() {
             side="right"
             className="min-w-0 flex-1 text-[13.5px] leading-6 md:text-[13px]"
           />
+          {showPinIcon && (n.is_shared_with_me || (n.collaborator_count ?? 0) > 0) && (
+            <SimpleTooltip
+              content={
+                n.is_shared_with_me && n.owner
+                  ? t("collab.sharedByShort", { name: n.owner.display_name })
+                  : t("collab.collaboratingTooltip", { count: n.collaborator_count ?? 0 })
+              }
+              side="right"
+            >
+              <span className="shrink-0 text-primary/80">
+                <Users className="size-3" />
+              </span>
+            </SimpleTooltip>
+          )}
           {n.is_shared && (
             <SimpleTooltip content={t("notes.sharedBadge")} side="right">
               <span className="shrink-0 text-emerald-500/85">
@@ -1052,19 +1166,27 @@ export default function NotesPage() {
               </DropdownMenuTrigger>
             </SimpleTooltip>
             <DropdownMenuContent align="end" className="w-44">
-              <DropdownMenuItem onClick={() => openMoveNoteDialog(n)}>
-                <FolderInput className="size-3.5" />
-                {t("notes.moveToGroupMenu")}
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => openRenameNoteDialog(n)}>
-                <Pencil className="size-3.5" />
-                {t("notes.rename")}
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => void handleTogglePinNote(n)}>
-                {n.is_pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
-                {n.is_pinned ? t("notes.unpinNote") : t("notes.pinNote")}
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => setShareDialogNote({ id: n.id, title: n.title })}>
+              {n.my_role !== "viewer" && (
+                <>
+                  {n.my_role === "owner" && (
+                    <DropdownMenuItem onClick={() => openMoveNoteDialog(n)}>
+                      <FolderInput className="size-3.5" />
+                      {t("notes.moveToGroupMenu")}
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem onClick={() => openRenameNoteDialog(n)}>
+                    <Pencil className="size-3.5" />
+                    {t("notes.rename")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => void handleTogglePinNote(n)}>
+                    {n.is_pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+                    {n.is_pinned ? t("notes.unpinNote") : t("notes.pinNote")}
+                  </DropdownMenuItem>
+                </>
+              )}
+              <DropdownMenuItem
+                onClick={() => setShareDialogNote({ id: n.id, title: n.title, myRole: n.my_role })}
+              >
                 <Share2 className="size-3.5" />
                 {t("notes.shareNote")}
               </DropdownMenuItem>
@@ -1072,14 +1194,18 @@ export default function NotesPage() {
                 <Download className="size-3.5" />
                 {t("notes.exportMd")}
               </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                variant="destructive"
-                onClick={() => void handleDeleteNoteById(n.id)}
-              >
-                <Trash2 className="size-3.5" />
-                {t("notes.moveToTrash")}
-              </DropdownMenuItem>
+              {(n.my_role === "owner" || (n.my_role === "editor" && Boolean(n.group_id))) && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    variant="destructive"
+                    onClick={() => void handleDeleteNoteById(n.id)}
+                  >
+                    <Trash2 className="size-3.5" />
+                    {t("notes.moveToTrash")}
+                  </DropdownMenuItem>
+                </>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
@@ -1169,18 +1295,20 @@ export default function NotesPage() {
                 )}
 
                 <div className="flex items-center gap-0.5 transition-opacity md:absolute md:right-0 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 group-has-[[data-popup-open]]:opacity-100">
-                  <SimpleTooltip content={t("notes.newNoteInGroup")} side="top">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleCreateNote(group.id);
-                      }}
-                      className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/[0.07] hover:text-foreground"
-                    >
-                      <Plus className="size-3.5" />
-                    </button>
-                  </SimpleTooltip>
+                  {group.my_role !== "viewer" && (
+                    <SimpleTooltip content={t("notes.newNoteInGroup")} side="top">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleCreateNote(group.id);
+                        }}
+                        className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/[0.07] hover:text-foreground"
+                      >
+                        <Plus className="size-3.5" />
+                      </button>
+                    </SimpleTooltip>
+                  )}
 
                   <DropdownMenu>
                     <SimpleTooltip content={t("notes.groupActions")} side="right">
@@ -1191,31 +1319,47 @@ export default function NotesPage() {
                         <MoreHorizontal className="size-3.5" />
                       </DropdownMenuTrigger>
                     </SimpleTooltip>
-                    <DropdownMenuContent align="end" className="w-40">
-                      <DropdownMenuItem onClick={() => void handleCreateNote(group.id)}>
-                        <Plus className="size-3.5" />
-                        {t("notes.newNote")}
+                    <DropdownMenuContent align="end" className="w-44">
+                      {group.my_role !== "viewer" && (
+                        <>
+                          <DropdownMenuItem onClick={() => void handleCreateNote(group.id)}>
+                            <Plus className="size-3.5" />
+                            {t("notes.newNote")}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => openCreateGroup(group.id)}>
+                            <FolderPlus className="size-3.5" />
+                            {t("notes.newSubgroup")}
+                          </DropdownMenuItem>
+                          {group.my_role === "owner" && (
+                            <DropdownMenuItem onClick={() => triggerImport(group.id)}>
+                              <Upload className="size-3.5" />
+                              {t("notes.importMdHere")}
+                            </DropdownMenuItem>
+                          )}
+                          <DropdownMenuSeparator />
+                        </>
+                      )}
+                      <DropdownMenuItem onClick={() => setCollabGroupTarget(group)}>
+                        <Users className="size-3.5" />
+                        {t("collab.folderCollaborators")}
                       </DropdownMenuItem>
-                      <DropdownMenuItem onClick={() => openCreateGroup(group.id)}>
-                        <FolderPlus className="size-3.5" />
-                        {t("notes.newSubgroup")}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem onClick={() => triggerImport(group.id)}>
-                        <Upload className="size-3.5" />
-                        {t("notes.importMdHere")}
-                      </DropdownMenuItem>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem onClick={() => openRenameGroup(group)}>
-                        <Pencil className="size-3.5" />
-                        {t("notes.rename")}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        variant="destructive"
-                        onClick={() => setDeleteGroupTarget(group)}
-                      >
-                        <Trash2 className="size-3.5" />
-                        {t("notes.deleteGroup")}
-                      </DropdownMenuItem>
+                      {(group.my_role === "owner" ||
+                        (group.my_role === "editor" && Boolean(group.parent_id))) && (
+                        <>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem onClick={() => openRenameGroup(group)}>
+                            <Pencil className="size-3.5" />
+                            {t("notes.rename")}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            variant="destructive"
+                            onClick={() => setDeleteGroupTarget(group)}
+                          >
+                            <Trash2 className="size-3.5" />
+                            {t("notes.deleteGroup")}
+                          </DropdownMenuItem>
+                        </>
+                      )}
                     </DropdownMenuContent>
                   </DropdownMenu>
                 </div>
@@ -1401,7 +1545,7 @@ export default function NotesPage() {
                 </button>
               </div>
 
-              {groups.length === 0 && rootNotes.length === 0 ? (
+              {ownGroups.length === 0 && ownRootNotes.length === 0 ? (
                 <div className="flex flex-col items-center px-3 py-10 text-center">
                   <MeowEmptyCat variant="writing" size={48} className="mb-2 opacity-85" />
                   <div className="text-xs font-medium text-foreground/80">
@@ -1413,7 +1557,7 @@ export default function NotesPage() {
                 </div>
               ) : (
                 <>
-                  {renderGroupBranch(groups)}
+                  {renderGroupBranch(ownGroups)}
 
                   <div
                     onDragOver={(e) => {
@@ -1438,7 +1582,7 @@ export default function NotesPage() {
                       }
                     }}
                     className={`min-h-10 rounded-xl transition-all ${
-                      groups.length > 0 ? "mt-2 border-t border-border/50 pt-2" : ""
+                      ownGroups.length > 0 ? "mt-2 border-t border-border/50 pt-2" : ""
                     } ${dropTarget === "__root__" ? "bg-accent ring-1 ring-primary/45" : ""}`}
                   >
                     {draggingNote?.group_id && (
@@ -1452,11 +1596,26 @@ export default function NotesPage() {
                         {t("notes.dropToMoveIn")} · {t("common.rootDirectory")}
                       </div>
                     )}
-                    <div className="space-y-0.5">{rootNotes.map((n) => renderNoteRow(n))}</div>
+                    <div className="space-y-0.5">{ownRootNotes.map((n) => renderNoteRow(n))}</div>
                   </div>
                 </>
               )}
             </div>
+
+            {(sharedGroups.length > 0 || sharedStandaloneNotes.length > 0) && (
+              <div className="space-y-0.5 border-t border-border/50 pt-3">
+                <div className="flex items-center gap-1.5 px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
+                  <Users className="size-3 text-primary/80" />
+                  <span>{t("collab.sharedWithMeSection")}</span>
+                </div>
+                {sharedGroups.length > 0 && renderGroupBranch(sharedGroups)}
+                {sharedStandaloneNotes.length > 0 && (
+                  <div className="space-y-0.5">
+                    {sharedStandaloneNotes.map((n) => renderNoteRow(n))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </motion.div>
@@ -1626,6 +1785,7 @@ export default function NotesPage() {
                             setShareDialogNote({
                               id: activeNote.id,
                               title: title.trim() || activeNote.title,
+                              myRole: activeNote.my_role,
                             });
                           }
                         }}
@@ -1637,33 +1797,39 @@ export default function NotesPage() {
                         <Download className="size-3.5" />
                         {t("notes.exportMd")}
                       </DropdownMenuItem>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem
-                        variant="destructive"
-                        onClick={() => void handleDeleteNote()}
-                      >
-                        <Trash2 className="size-3.5" />
-                        {t("notes.moveToTrash")}
-                      </DropdownMenuItem>
+                      {canDeleteActiveNote && (
+                        <>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
+                            variant="destructive"
+                            onClick={() => void handleDeleteNote()}
+                          >
+                            <Trash2 className="size-3.5" />
+                            {t("notes.moveToTrash")}
+                          </DropdownMenuItem>
+                        </>
+                      )}
                     </DropdownMenuContent>
                   </DropdownMenu>
 
                   {/* Mobile Primary Save Action */}
-                  <Button
-                    size="sm"
-                    className="h-8 shrink-0 rounded-[10px] px-2.5 text-xs"
-                    disabled={saving || !dirty}
-                    onClick={() => void handleSave()}
-                  >
-                    <Save className="size-3.5" />
-                    <span>
-                      {saving
-                        ? t("common.saving")
-                        : dirty
-                          ? t("common.save")
-                          : t("common.saved")}
-                    </span>
-                  </Button>
+                  {!isReadOnlyNote && (
+                    <Button
+                      size="sm"
+                      className="h-8 shrink-0 rounded-[10px] px-2.5 text-xs"
+                      disabled={saving || !dirty}
+                      onClick={() => void handleSave()}
+                    >
+                      <Save className="size-3.5" />
+                      <span>
+                        {saving
+                          ? t("common.saving")
+                          : dirty
+                            ? t("common.save")
+                            : t("common.saved")}
+                      </span>
+                    </Button>
+                  )}
                 </div>
               </div>
 
@@ -1896,8 +2062,10 @@ export default function NotesPage() {
                     variant="ghost"
                     size="icon-sm"
                     className={`rounded-xl transition-colors ${
-                      activeNote?.is_shared
-                        ? "bg-emerald-500/12 text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-400"
+                      activeNote?.is_shared ||
+                      activeNote?.is_shared_with_me ||
+                      (activeNote?.collaborator_count ?? 0) > 0
+                        ? "bg-primary/10 text-primary hover:bg-primary/15"
                         : "text-muted-foreground"
                     }`}
                     onClick={() => {
@@ -1905,6 +2073,7 @@ export default function NotesPage() {
                         setShareDialogNote({
                           id: activeNote.id,
                           title: title.trim() || activeNote.title,
+                          myRole: activeNote.my_role,
                         });
                       }
                     }}
@@ -1922,27 +2091,87 @@ export default function NotesPage() {
                     <Download className="size-3.5" />
                   </Button>
                 </SimpleTooltip>
-                <SimpleTooltip content={t("notes.moveToTrash")} side="bottom">
+                {canDeleteActiveNote && (
+                  <SimpleTooltip content={t("notes.moveToTrash")} side="bottom">
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      className="rounded-xl text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                      onClick={() => void handleDeleteNote()}
+                    >
+                      <Trash2 className="size-3.5" />
+                    </Button>
+                  </SimpleTooltip>
+                )}
+                {isReadOnlyNote ? (
+                  <span className="inline-flex h-7.5 items-center gap-1 rounded-[9px] bg-secondary px-2.5 text-xs font-medium text-muted-foreground">
+                    <Eye className="size-3.5" />
+                    {t("collab.readOnlyBadge")}
+                  </span>
+                ) : (
                   <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="rounded-xl text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                    onClick={() => void handleDeleteNote()}
+                    size="sm"
+                    className="h-7.5 rounded-[9px] px-3 text-xs"
+                    disabled={saving || !dirty}
+                    onClick={() => void handleSave()}
                   >
-                    <Trash2 className="size-3.5" />
+                    <Save className="size-3.5" />
+                    <span>{dirty ? t("common.save") : t("common.saved")}</span>
                   </Button>
-                </SimpleTooltip>
-                <Button
-                  size="sm"
-                  className="h-7.5 rounded-[9px] px-3 text-xs"
-                  disabled={saving || !dirty}
-                  onClick={() => void handleSave()}
-                >
-                  <Save className="size-3.5" />
-                  <span>{dirty ? t("common.save") : t("common.saved")}</span>
-                </Button>
+                )}
               </div>
             </div>
+
+            {/* Collaboration Attribution Strip (shown when shared with friends) */}
+            {activeNote &&
+              (activeNote.is_shared_with_me || (activeNote.collaborator_count ?? 0) > 0) && (
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/50 bg-primary/[0.045] px-4 py-1.5 text-[11.5px] md:px-5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-muted-foreground">
+                    <span className="inline-flex items-center gap-1 font-medium text-primary">
+                      <Users className="size-3.5" />
+                      {activeNote.is_shared_with_me && activeNote.owner
+                        ? t("collab.sharedByShort", { name: activeNote.owner.display_name })
+                        : t("collab.collaboratingTooltip", {
+                            count: activeNote.collaborator_count ?? 0,
+                          })}
+                    </span>
+                    {activeNote.is_shared_with_me && (
+                      <span className="rounded-full bg-background/80 px-2 py-0.5 text-[10.5px] font-medium text-foreground">
+                        {activeNote.my_role === "viewer"
+                          ? t("collab.roleViewer")
+                          : t("collab.roleEditor")}
+                      </span>
+                    )}
+                    {activeNote.last_edited_by && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <CatAvatar
+                          preset={activeNote.last_edited_by.avatar}
+                          className="size-4 shrink-0"
+                        />
+                        <span>
+                          {t("collab.lastEditedBy", {
+                            name: activeNote.last_edited_by.display_name,
+                            time: dayjs(activeNote.updated_at).format("MM-DD HH:mm"),
+                          })}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setShareDialogNote({
+                        id: activeNote.id,
+                        title: title.trim() || activeNote.title,
+                        myRole: activeNote.my_role,
+                      })
+                    }
+                    className="shrink-0 text-[11px] font-medium text-primary hover:underline"
+                  >
+                    {t("collab.manageMembersBtn")}
+                  </button>
+                </div>
+              )}
 
             {/* Generous Left-Aligned Meta Properties Strip (0px when collapsed) */}
             <AnimatePresence initial={false}>
@@ -2491,6 +2720,7 @@ export default function NotesPage() {
         onOpenChange={(open) => !open && setShareDialogNote(null)}
         noteId={shareDialogNote?.id ?? null}
         noteTitle={shareDialogNote?.title ?? ""}
+        myRole={shareDialogNote?.myRole ?? "owner"}
         onShareStatusChanged={(nid, isSharedActive) => {
           setNotes((prev) =>
             prev.map((item) => (item.id === nid ? { ...item, is_shared: isSharedActive } : item)),
@@ -2499,7 +2729,93 @@ export default function NotesPage() {
             prev && prev.id === nid ? { ...prev, is_shared: isSharedActive } : prev,
           );
         }}
+        onCollaboratorsChanged={(nid, data) => {
+          const count = data.collaborators.length;
+          setNotes((prev) =>
+            prev.map((item) => (item.id === nid ? { ...item, collaborator_count: count } : item)),
+          );
+          setActiveNote((prev) =>
+            prev && prev.id === nid ? { ...prev, collaborator_count: count } : prev,
+          );
+        }}
+        onLeftShare={(nid) => {
+          if (selectedNoteId === nid) {
+            setSelectedNoteId(null);
+            setActiveNote(null);
+            setSearchParams({});
+          }
+          void Promise.all([loadNotes(), loadGroups()]);
+        }}
       />
+
+      <CollaboratorsDialog
+        open={Boolean(collabGroupTarget)}
+        onOpenChange={(open) => !open && setCollabGroupTarget(null)}
+        resourceType="note_group"
+        resourceId={collabGroupTarget?.id ?? null}
+        resourceTitle={collabGroupTarget?.name ?? ""}
+        onChanged={() => void loadGroups()}
+        onLeft={() => {
+          setSelectedNoteId(null);
+          setActiveNote(null);
+          setSearchParams({});
+          void Promise.all([loadNotes(), loadGroups()]);
+        }}
+      />
+
+      {/* Optimistic Locking Conflict Dialog */}
+      <Dialog
+        open={Boolean(conflictState)}
+        onOpenChange={(open) => !open && setConflictState(null)}
+      >
+        <DialogContent className="rounded-2xl sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-amber-600 dark:text-amber-400">
+              <AlertTriangle className="size-4.5" />
+              {t("collab.conflictTitle")}
+            </DialogTitle>
+            <DialogDescription className="text-xs leading-relaxed">
+              {t("collab.conflictDesc", {
+                name:
+                  conflictState?.lastEditedBy?.display_name ?? t("collab.anotherCollaborator"),
+                time: conflictState
+                  ? dayjs(conflictState.updatedAt).format("YYYY-MM-DD HH:mm:ss")
+                  : "",
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 sm:justify-end">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="rounded-xl text-xs"
+              onClick={() => {
+                if (!conflictState) return;
+                const latest = conflictState.latestNote;
+                setActiveNote(latest);
+                setTitle(latest.title);
+                setContent(latest.content);
+                setGroupId(latest.group_id || "");
+                setIsPinned(latest.is_pinned);
+                setDirty(false);
+                setConflictState(null);
+              }}
+            >
+              {t("collab.loadLatestBtn")}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              className="rounded-xl text-xs"
+              onClick={() => void handleSave(true)}
+            >
+              {t("collab.forceOverwriteBtn")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

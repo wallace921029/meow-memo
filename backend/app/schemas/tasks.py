@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.schemas.friends import AccessRole, UserBriefOut
 from app.schemas.todos import TODO_LIST_COLOR_PRESETS, _clean_non_empty, _validate_list_color
 
 TaskIssueType = Literal["task", "story", "bug", "epic"]
@@ -91,6 +92,7 @@ class TaskProjectCreate(BaseModel):
     color: str | None = Field(default="violet", max_length=24)
     sort_order: int = 0
     columns: list[TaskColumnInput] | None = None
+    collaborator_ids: list[str] = Field(default_factory=list)
 
     @field_validator("name")
     @classmethod
@@ -144,6 +146,10 @@ class TaskProjectOut(BaseModel):
     sort_order: int
     open_count: int = 0
     total_count: int = 0
+    owner: UserBriefOut | None = None
+    my_role: AccessRole = "owner"
+    is_shared_with_me: bool = False
+    collaborator_count: int = 0
     columns: list[TaskColumnOut] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
@@ -196,6 +202,7 @@ class TaskCreate(BaseModel):
     due_date: date | None = None
     tags: list[str] = Field(default_factory=list)
     linked_note_id: str | None = None
+    assignee_user_id: str | None = None
     subtasks: list[str] = Field(default_factory=list)
 
     @field_validator("title")
@@ -213,6 +220,7 @@ class TaskUpdate(BaseModel):
     due_date: date | None = None
     tags: list[str] | None = None
     linked_note_id: str | None = None
+    assignee_user_id: str | None = None
     sort_order: int | None = None
 
     @field_validator("title")
@@ -246,6 +254,12 @@ class TaskOut(BaseModel):
     completed_at: datetime | None
     tags: list[str]
     linked_note_id: str | None
+    owner: UserBriefOut | None = None
+    my_role: AccessRole = "owner"
+    is_shared_with_me: bool = False
+    assignee_user_id: str | None = None
+    assignee: UserBriefOut | None = None
+    last_edited_by: UserBriefOut | None = None
     source_type: str
     source_label: str | None
     sort_order: int

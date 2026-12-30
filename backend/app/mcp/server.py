@@ -189,6 +189,7 @@ mcp_server = ScopedMCPServer(
         "- 待办：list_todos（传 todo_id 查单条，传 include_lists=True 附带清单）/ manage_todo / manage_todo_list / manage_todo_subtask（支持 titles 批量加子任务）。\n"
         "- 任务看板：query_tasks（mode=projects|board|list|detail）/ manage_task（create|update|move|delete）/ manage_task_project / manage_task_column / manage_task_subtask；所有项目/任务/泳道参数均同时支持 UUID 与可读标识（如项目 Key 'MEOW'、任务编号 'MEOW-3'、泳道名 '评审中'）。\n"
         "- 记忆：get_memory_context / list_memories（传 memory_id 查单条）/ manage_memory（add|update|delete）/ promote_memory（提炼升级并保留溯源）。\n"
+        "- 好友协作：笔记、待办清单与任务看板默认包含好友共享内容（返回 is_shared_with_me / my_role / owner / assignee），严格遵守权限（viewer 只读、editor 可维护内容、owner 独有成员管理与容器删除）；记忆始终为个人私密不可共享。\n"
         "- 清空关联字段约定：在 update 操作中传入空字符串 \"\" 可清空分组、清单、截止日期或解除关联笔记。"
     ),
 )
@@ -290,11 +291,15 @@ async def list_notes(
 
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_note(note_id: str) -> dict[str, Any]:
-    """按 ID 获取指定笔记的完整 Markdown 正文、元数据及公开分享配置 share（若已配置）。"""
+    """按 ID 获取指定笔记的完整 Markdown 正文、元数据及公开分享配置 share（仅所有者可见公开分享配置）。"""
     actor = _require_actor("notes:read")
     async with _mcp_session() as db:
         note = await notes_service.get_note(db, actor.tenant_id, note_id)
-        share = await note_shares_service.get_note_share(db, actor.tenant_id, note_id)
+        share = (
+            await note_shares_service.get_note_share(db, actor.tenant_id, note_id)
+            if note.my_role == "owner"
+            else None
+        )
         payload = note.model_dump(mode="json")
         payload["share"] = share.model_dump(mode="json") if share else None
         return payload

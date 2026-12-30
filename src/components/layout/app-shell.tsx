@@ -32,13 +32,14 @@ import {
   Settings,
   Sparkles,
   Sun,
+  Users,
 } from "lucide-react";
 import { useAuth } from "@/context/auth-context";
 import { useLanguage } from "@/context/language-context";
 import { useTheme, type ThemePreference } from "@/context/theme-context";
 import type { LanguagePreference } from "@/i18n";
 import { api, getApiError } from "@/lib/api";
-import type { SearchHit, SearchResponse } from "@/types/api";
+import type { FriendSummary, SearchHit, SearchResponse } from "@/types/api";
 import { LiquidAurora } from "@/components/ui/liquid-aurora";
 import { AccountSummary } from "@/components/settings/account-summary";
 import { CatAvatar } from "@/components/ui/cat-avatar";
@@ -245,6 +246,30 @@ export function AppShell() {
   const [searching, setSearching] = useState(false);
   const [searchResult, setSearchResult] = useState<SearchResponse | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [pendingFriendsCount, setPendingFriendsCount] = useState(0);
+
+  const loadFriendSummary = useCallback(async () => {
+    try {
+      const res = await api.get<FriendSummary>("/friends/summary");
+      setPendingFriendsCount(res.data.pending_incoming_count);
+    } catch {
+      // ignore background poll errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadFriendSummary();
+    const onFocus = () => void loadFriendSummary();
+    const onUpdated = () => void loadFriendSummary();
+    const timer = window.setInterval(() => void loadFriendSummary(), 30000);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("meow:friends-updated", onUpdated);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("meow:friends-updated", onUpdated);
+    };
+  }, [loadFriendSummary]);
 
   const toggleSidebar = useCallback(() => {
     setSidebarOpen((prev) => !prev);
@@ -308,6 +333,7 @@ export function AppShell() {
   };
 
   const isMobileRoot = MOBILE_NAV_ITEMS.some(({ to }) => matchPath(to, location.pathname));
+  const isFriendsActive = location.pathname.startsWith("/friends");
   const isTrashActive = location.pathname.startsWith("/trash");
   const ThemeTriggerIcon = theme === "system" ? Monitor : theme === "dark" ? Moon : Sun;
 
@@ -523,23 +549,48 @@ export function AppShell() {
               </DropdownMenuContent>
             </DropdownMenu>
 
-            <SimpleTooltip content={t("nav.trash")} side="top">
-              <motion.button
-                type="button"
-                aria-label={t("nav.trash")}
-                whileHover={{ scale: 1.08 }}
-                whileTap={{ scale: 0.9 }}
-                transition={SPRING_BOUNCY}
-                onClick={() => navigate("/trash")}
-                className={`flex size-8 shrink-0 items-center justify-center rounded-xl transition-colors ${
-                  isTrashActive
-                    ? "bg-accent text-accent-foreground"
-                    : "text-muted-foreground hover:bg-foreground/[0.055] hover:text-foreground"
-                }`}
-              >
-                <ArchiveRestore className="size-4" strokeWidth={1.9} />
-              </motion.button>
-            </SimpleTooltip>
+            <div className="flex shrink-0 items-center gap-0.5">
+              <SimpleTooltip content={t("nav.friends")} side="top">
+                <motion.button
+                  type="button"
+                  aria-label={t("nav.friends")}
+                  whileHover={{ scale: 1.08 }}
+                  whileTap={{ scale: 0.9 }}
+                  transition={SPRING_BOUNCY}
+                  onClick={() => navigate("/friends")}
+                  className={`relative flex size-8 shrink-0 items-center justify-center rounded-xl transition-colors ${
+                    isFriendsActive
+                      ? "bg-accent text-accent-foreground"
+                      : "text-muted-foreground hover:bg-foreground/[0.055] hover:text-foreground"
+                  }`}
+                >
+                  <Users className="size-4" strokeWidth={1.9} />
+                  {pendingFriendsCount > 0 && (
+                    <span className="absolute top-1 right-1 flex min-w-3.5 items-center justify-center rounded-full bg-destructive px-1 text-[9px] leading-3.5 font-semibold text-white">
+                      {pendingFriendsCount > 9 ? "9+" : pendingFriendsCount}
+                    </span>
+                  )}
+                </motion.button>
+              </SimpleTooltip>
+
+              <SimpleTooltip content={t("nav.trash")} side="top">
+                <motion.button
+                  type="button"
+                  aria-label={t("nav.trash")}
+                  whileHover={{ scale: 1.08 }}
+                  whileTap={{ scale: 0.9 }}
+                  transition={SPRING_BOUNCY}
+                  onClick={() => navigate("/trash")}
+                  className={`flex size-8 shrink-0 items-center justify-center rounded-xl transition-colors ${
+                    isTrashActive
+                      ? "bg-accent text-accent-foreground"
+                      : "text-muted-foreground hover:bg-foreground/[0.055] hover:text-foreground"
+                  }`}
+                >
+                  <ArchiveRestore className="size-4" strokeWidth={1.9} />
+                </motion.button>
+              </SimpleTooltip>
+            </div>
           </div>
         </motion.aside>
 
@@ -680,11 +731,14 @@ export function AppShell() {
                           transition={SPRING_SNAPPY}
                           className="relative z-10 flex flex-col items-center justify-center gap-0.5"
                         >
-                          <span className="grid size-6 place-items-center">
+                          <span className="relative grid size-6 place-items-center">
                             {to === "/me" && user?.avatar ? (
                               <CatAvatar preset={user.avatar} className="size-6" />
                             ) : (
                               <Icon className="size-5" strokeWidth={isActive ? 2.2 : 1.9} />
+                            )}
+                            {to === "/me" && pendingFriendsCount > 0 && (
+                              <span className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-destructive ring-2 ring-background" />
                             )}
                           </span>
                           <span className="leading-none">{t(labelKey)}</span>
@@ -825,6 +879,14 @@ export function AppShell() {
                                     : t("shell.hitMemoryShort")}
                         </span>
                         <span className="truncate text-sm font-medium">{hit.title}</span>
+                        {hit.is_shared_with_me && (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
+                            <Users className="size-2.5" />
+                            {hit.owner_name
+                              ? t("collab.sharedByShort", { name: hit.owner_name })
+                              : t("collab.sharedBadge")}
+                          </span>
+                        )}
                         <span className="ml-auto shrink-0 font-mono text-[11px] text-muted-foreground">
                           {Math.round(hit.score * 100)}%
                         </span>

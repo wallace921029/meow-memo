@@ -1,8 +1,9 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
-import { Calendar, Check, ChevronLeft, Flag, Plus, Trash2, X } from "lucide-react";
+import { Calendar, Check, ChevronLeft, Flag, Plus, Trash2, UserCheck, X } from "lucide-react";
 import { LinkedNotePicker } from "@/components/memories/linked-note-picker";
+import { CatAvatar } from "@/components/ui/cat-avatar";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -18,7 +19,14 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { api, getApiError } from "@/lib/api";
-import type { TodoItem, TodoList, TodoPriority, TodoSubtask } from "@/types/api";
+import type {
+  ResourceCollaborators,
+  TodoItem,
+  TodoList,
+  TodoPriority,
+  TodoSubtask,
+  UserBrief,
+} from "@/types/api";
 
 export const TODO_LIST_COLORS: Record<string, { dot: string; label: string; hex: string }> = {
   red: { dot: "bg-red-500", label: "Red", hex: "#ef4444" },
@@ -126,6 +134,8 @@ export function TodoEditor({
   const [listId, setListId] = useState<string>(todo?.list_id ?? defaultListId ?? "__inbox__");
   const [tags, setTags] = useState(todo?.tags.join(", ") ?? "");
   const [linkedNoteId, setLinkedNoteId] = useState(todo?.linked_note_id ?? "");
+  const [assigneeUserId, setAssigneeUserId] = useState<string>(todo?.assignee_user_id ?? "");
+  const [listMembers, setListMembers] = useState<UserBrief[]>([]);
   const [subtasks, setSubtasks] = useState<TodoSubtask[]>(todo?.subtasks ?? []);
   const [draftSubtasks, setDraftSubtasks] = useState<string[]>([]);
   const [newSubtaskTitle, setNewSubtaskTitle] = useState("");
@@ -139,6 +149,34 @@ export function TodoEditor({
   const resolvedListId = listId === "__inbox__" ? null : listId;
   const activeList = resolvedListId ? lists.find((l) => l.id === resolvedListId) : undefined;
   const activeListName = activeList?.name || t("todos.listInboxOption");
+  const isSharedList = Boolean(
+    activeList && (activeList.is_shared_with_me || (activeList.collaborator_count ?? 0) > 0),
+  );
+  const isReadOnly = todo?.my_role === "viewer" || activeList?.my_role === "viewer";
+  const editableLists = todo ? lists : lists.filter((l) => l.my_role !== "viewer");
+
+  useEffect(() => {
+    if (!resolvedListId || !isSharedList) {
+      setListMembers([]);
+      if (!isSharedList) setAssigneeUserId("");
+      return;
+    }
+    let cancelled = false;
+    api
+      .get<ResourceCollaborators>(`/collaborations/todo_list/${resolvedListId}`)
+      .then((res) => {
+        if (cancelled) return;
+        setListMembers([res.data.owner, ...res.data.collaborators.map((c) => c.user)]);
+      })
+      .catch(() => {
+        if (!cancelled) setListMembers([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [resolvedListId, isSharedList]);
+
+  const selectedAssignee = listMembers.find((m) => m.id === assigneeUserId) ?? null;
 
   const doneCount = todo
     ? subtasks.filter((s) => s.is_completed).length
@@ -206,16 +244,21 @@ export function TodoEditor({
     setSaving(true);
     try {
       if (todo) {
-        await api.patch(`/todos/${todo.id}`, {
+        const patchPayload: Record<string, unknown> = {
           title: title.trim(),
           description: description.trim(),
           is_completed: isCompleted,
           priority,
           due_date: dueDate || null,
-          list_id: resolvedListId,
           tags: parsedTags,
-          linked_note_id: (todo.linked_note_id ?? "") === linkedNoteId ? undefined : linkedNoteId || null,
-        });
+          assignee_user_id: isSharedList ? assigneeUserId || null : null,
+          linked_note_id:
+            (todo.linked_note_id ?? "") === linkedNoteId ? undefined : linkedNoteId || null,
+        };
+        if (todo.my_role !== "editor") {
+          patchPayload.list_id = resolvedListId;
+        }
+        await api.patch(`/todos/${todo.id}`, patchPayload);
         toast.add({ title: t("todos.updatedToast"), type: "success" });
       } else {
         await api.post("/todos", {
@@ -225,6 +268,7 @@ export function TodoEditor({
           due_date: dueDate || null,
           list_id: resolvedListId,
           tags: parsedTags,
+          assignee_user_id: isSharedList ? assigneeUserId || null : null,
           linked_note_id: linkedNoteId || null,
           subtasks: draftSubtasks,
         });
@@ -239,7 +283,7 @@ export function TodoEditor({
   }
 
   const headerTitle = t(todo ? "todos.editDialogTitle" : "todos.createDialogTitle");
-  const saveButton = (
+  const saveButton = isReadOnly ? null : (
     <Button type="submit" className="rounded-xl px-4" disabled={saving || !title.trim()}>
       {saving ? t("common.saving") : t("common.save")}
     </Button>
@@ -417,6 +461,7 @@ export function TodoEditor({
             <div className="min-w-0 space-y-2">
               <Label className="md:text-xs">{t("todos.listLabel")}</Label>
               <Select
+                disabled={isReadOnly || Boolean(todo && todo.my_role && todo.my_role !== "owner")}
                 value={listId}
                 onValueChange={(val) => setListId(val || "__inbox__")}
               >
@@ -437,7 +482,7 @@ export function TodoEditor({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__inbox__">{t("todos.listInboxOption")}</SelectItem>
-                  {lists.map((lst) => (
+                  {editableLists.map((lst) => (
                     <SelectItem key={lst.id} value={lst.id}>
                       <span className="inline-flex items-center gap-2">
                         <span
@@ -465,6 +510,45 @@ export function TodoEditor({
               />
             </div>
           </div>
+
+          {/* Assignee Picker (shown for shared lists) */}
+          {isSharedList && listMembers.length > 0 && (
+            <div className="space-y-2">
+              <Label className="inline-flex items-center gap-1.5 md:text-xs">
+                <UserCheck className="size-3.5 text-primary" />
+                {t("collab.assigneeLabel")}
+              </Label>
+              <Select
+                disabled={isReadOnly}
+                value={assigneeUserId || "__none__"}
+                onValueChange={(val) => setAssigneeUserId(!val || val === "__none__" ? "" : val)}
+              >
+                <SelectTrigger className="h-11 w-full rounded-xl bg-card px-2.5 md:h-9.5 md:bg-secondary">
+                  <SelectValue>
+                    {selectedAssignee ? (
+                      <span className="inline-flex items-center gap-2">
+                        <CatAvatar preset={selectedAssignee.avatar} className="size-4.5" />
+                        <span>{selectedAssignee.display_name}</span>
+                      </span>
+                    ) : (
+                      t("collab.unassigned")
+                    )}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none__">{t("collab.unassigned")}</SelectItem>
+                  {listMembers.map((member) => (
+                    <SelectItem key={member.id} value={member.id}>
+                      <span className="inline-flex items-center gap-2">
+                        <CatAvatar preset={member.avatar} className="size-4.5" />
+                        <span>{member.display_name}</span>
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
 
           {/* Interactive Subtasks Checklist */}
           <div className="space-y-2">

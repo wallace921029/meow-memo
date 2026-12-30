@@ -6,6 +6,7 @@ import type { User } from "@/types/api";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { buttonVariants } from "@/components/ui/button";
 import { ProfileCover } from "./profile-cover";
+import { StorageUsageBar, UserLevelBadge } from "./user-level-badge";
 import { UserId } from "./user-id";
 
 export function ProfileCard({ user, mobile = false }: { user: User; mobile?: boolean }) {
@@ -30,7 +31,7 @@ export function ProfileCard({ user, mobile = false }: { user: User; mobile?: boo
           className="relative -mt-6 size-16 self-start shadow-sm ring-4 ring-card @lg:-mt-9 @lg:size-24"
         />
         <div className={cn("min-w-0 flex-1", !mobile && "@max-sm:order-last @max-sm:basis-full")}>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h2 className="min-w-0 text-lg font-semibold tracking-tight @lg:text-[22px]">
               {mobile ? (
                 <Link
@@ -45,6 +46,7 @@ export function ProfileCard({ user, mobile = false }: { user: User; mobile?: boo
                 <span className="text-balance wrap-anywhere">{name}</span>
               )}
             </h2>
+            <UserLevelBadge level={user.level} size="sm" />
             <span className="pointer-events-none inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-accent-foreground @max-2xl:absolute @max-2xl:top-3 @max-2xl:left-4 @max-2xl:bg-card/90">
               {user.is_superadmin && <Crown className="size-3" />}
               {user.is_superadmin ? t("common.superadmin") : t("common.personalSpace")}
@@ -66,9 +68,17 @@ export function ProfileCard({ user, mobile = false }: { user: User; mobile?: boo
         )}
       </div>
       {mobile ? (
-        <div className="mx-4 flex items-center gap-2 border-t border-border/80 py-3.5 text-[13px] text-muted-foreground">
-          <Mail className="size-4 shrink-0" />
-          <span className="truncate" title={user.email}>{user.email}</span>
+        <div className="mx-4 space-y-3 border-t border-border/80 py-3.5 text-[13px] text-muted-foreground">
+          <div className="flex items-center gap-2">
+            <Mail className="size-4 shrink-0" />
+            <span className="truncate" title={user.email}>{user.email}</span>
+          </div>
+          <StorageUsageBar
+            usedBytes={user.storage_used_bytes}
+            quotaBytes={user.storage_quota_bytes}
+            level={user.level}
+            compact
+          />
         </div>
       ) : (
         <dl className="mx-5 divide-y divide-border/70 border-t border-border @lg:mx-7 @xl:grid @xl:grid-cols-[1fr_1.4fr_1fr] @xl:divide-x @xl:divide-y-0 @xl:py-6">

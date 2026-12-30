@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
-import { ArchiveRestore, ChevronRight, LogOut, Settings } from "lucide-react";
+import { ArchiveRestore, ChevronRight, LogOut, Settings, Users } from "lucide-react";
 import { useAuth } from "@/context/auth-context";
+import { api } from "@/lib/api";
+import type { FriendSummary } from "@/types/api";
 import { ProfileCard } from "@/components/settings/profile-card";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 
@@ -11,10 +13,25 @@ export default function MePage() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const [pendingFriendsCount, setPendingFriendsCount] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .get<FriendSummary>("/friends/summary")
+      .then((res) => {
+        if (!cancelled) setPendingFriendsCount(res.data.pending_incoming_count);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const links = [
-    { to: "/trash", label: t("nav.trash"), icon: ArchiveRestore },
-    { to: "/settings", label: t("nav.settings"), icon: Settings },
+    { to: "/friends", label: t("nav.friends"), icon: Users, badge: pendingFriendsCount },
+    { to: "/trash", label: t("nav.trash"), icon: ArchiveRestore, badge: 0 },
+    { to: "/settings", label: t("nav.settings"), icon: Settings, badge: 0 },
   ];
 
   return (
@@ -25,7 +42,7 @@ export default function MePage() {
         {user && <ProfileCard user={user} mobile />}
 
         <nav className="divide-y divide-border/60 overflow-hidden rounded-2xl border border-border/60 bg-card/80">
-          {links.map(({ to, label, icon: Icon }) => (
+          {links.map(({ to, label, icon: Icon, badge }) => (
             <Link
               key={to}
               to={to}
@@ -36,6 +53,11 @@ export default function MePage() {
                 <Icon className="size-4.5" />
               </span>
               <span className="flex-1 text-[15px] font-medium">{label}</span>
+              {badge > 0 && (
+                <span className="rounded-full bg-destructive px-2 py-0.5 font-mono text-xs font-semibold text-white">
+                  {badge > 99 ? "99+" : badge}
+                </span>
+              )}
               <ChevronRight className="size-4.5 text-muted-foreground/65" />
             </Link>
           ))}

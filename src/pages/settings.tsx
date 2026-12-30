@@ -12,6 +12,7 @@ import {
   Share2,
   Shield,
   Sparkles,
+  Users,
 } from "lucide-react";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useAuth } from "@/context/auth-context";
@@ -28,6 +29,7 @@ type SettingsSection =
   | "mcp"
   | "audit"
   | "account"
+  | "users"
   | "admin";
 
 interface SettingsGroup {
@@ -63,7 +65,10 @@ export default function SettingsPage() {
         { id: "account", label: t("settings.tabAccount"), icon: Shield },
         { id: "audit", label: t("settings.tabAudit"), icon: Bot },
         ...(user?.is_superadmin
-          ? [{ id: "admin" as const, label: t("settings.tabAdmin"), icon: Crown }]
+          ? [
+              { id: "users" as const, label: t("settings.tabUsers"), icon: Users },
+              { id: "admin" as const, label: t("settings.tabAdmin"), icon: Crown },
+            ]
           : []),
       ],
     },
@@ -175,7 +180,7 @@ export default function SettingsPage() {
 
       {/* Content Area */}
       <div className="flex-1 overflow-y-auto px-4 pt-5 pb-[calc(1.5rem+env(safe-area-inset-bottom))] sm:px-8 sm:pt-7 md:pb-7">
-        <div className="mx-auto max-w-3xl">
+        <div className={`mx-auto ${selected.id === "users" ? "max-w-5xl" : "max-w-3xl"}`}>
           <Outlet />
         </div>
       </div>

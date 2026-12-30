@@ -12,6 +12,7 @@ import TasksPage from "@/pages/tasks";
 import TaskEditorPage from "@/pages/task-editor";
 import MemoriesPage from "@/pages/memories";
 import MemoryEditorPage from "@/pages/memory-editor";
+import FriendsPage from "@/pages/friends";
 import MePage from "@/pages/me";
 import TrashPage from "@/pages/trash";
 import SettingsPage from "@/pages/settings";
@@ -23,6 +24,7 @@ import EmbeddingPage from "@/pages/settings/embedding";
 import McpPage from "@/pages/settings/mcp";
 import AccountPage from "@/pages/settings/account";
 import AuditPage from "@/pages/settings/audit";
+import UsersAdminPage from "@/pages/settings/users";
 import AdminPage from "@/pages/settings/admin";
 
 function ProtectedLayout() {
@@ -81,6 +83,7 @@ export const router = createBrowserRouter([
           { path: ":memoryId/edit", element: <MemoryEditorPage /> },
         ],
       },
+      { path: "friends", element: <FriendsPage /> },
       { path: "me", element: <MePage /> },
       { path: "trash", element: <TrashPage /> },
       {
@@ -95,6 +98,7 @@ export const router = createBrowserRouter([
           { path: "mcp", element: <McpPage /> },
           { path: "account", element: <AccountPage /> },
           { path: "audit", element: <AuditPage /> },
+          { path: "users", element: <UsersAdminPage /> },
           { path: "admin", element: <AdminPage /> },
           { path: "*", element: <Navigate to="/settings" replace /> },
         ],

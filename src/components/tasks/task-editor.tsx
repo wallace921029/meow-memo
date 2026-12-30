@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import {
@@ -11,11 +11,13 @@ import {
   Flame,
   Plus,
   Trash2,
+  UserCheck,
   X,
   Zap,
 } from "lucide-react";
 import { LinkedNotePicker } from "@/components/memories/linked-note-picker";
 import { getListDotClass, getListDotStyle } from "@/components/todos/todo-editor";
+import { CatAvatar } from "@/components/ui/cat-avatar";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -32,12 +34,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { api, getApiError } from "@/lib/api";
 import type {
+  ResourceCollaborators,
   TaskColumn,
   TaskIssueType,
   TaskItem,
   TaskPriority,
   TaskSubtask,
   TaskSubtaskStatus,
+  UserBrief,
 } from "@/types/api";
 
 export const TASK_ISSUE_TYPE_META: Record<
@@ -155,11 +159,35 @@ export function TaskEditor({
   const [dueDate, setDueDate] = useState(task?.due_date ?? "");
   const [tags, setTags] = useState(task?.tags.join(", ") ?? "");
   const [linkedNoteId, setLinkedNoteId] = useState(task?.linked_note_id ?? "");
+  const [assigneeUserId, setAssigneeUserId] = useState<string>(task?.assignee_user_id ?? "");
+  const [projectMembers, setProjectMembers] = useState<UserBrief[]>([]);
+  const [myRole, setMyRole] = useState<"owner" | "editor" | "viewer">(task?.my_role ?? "owner");
   const [subtasks, setSubtasks] = useState<TaskSubtask[]>(task?.subtasks ?? []);
   const [draftSubtasks, setDraftSubtasks] = useState<string[]>([]);
   const [newSubtaskTitle, setNewSubtaskTitle] = useState("");
   const [subtaskBusy, setSubtaskBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!projectId) return;
+    let cancelled = false;
+    api
+      .get<ResourceCollaborators>(`/collaborations/task_project/${projectId}`)
+      .then((res) => {
+        if (cancelled) return;
+        setMyRole(res.data.my_role);
+        setProjectMembers([res.data.owner, ...res.data.collaborators.map((c) => c.user)]);
+      })
+      .catch(() => {
+        if (!cancelled) setProjectMembers([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
+
+  const isReadOnly = myRole === "viewer" || task?.my_role === "viewer";
+  const selectedAssignee = projectMembers.find((m) => m.id === assigneeUserId) ?? null;
 
   const todayStr = dayjs().format("YYYY-MM-DD");
   const tomorrowStr = dayjs().add(1, "day").format("YYYY-MM-DD");
@@ -239,6 +267,7 @@ export function TaskEditor({
           priority,
           due_date: dueDate || null,
           tags: parsedTags,
+          assignee_user_id: projectMembers.length > 1 ? assigneeUserId || null : undefined,
           linked_note_id:
             (task.linked_note_id ?? "") === linkedNoteId ? undefined : linkedNoteId || null,
         });
@@ -253,6 +282,7 @@ export function TaskEditor({
           priority,
           due_date: dueDate || null,
           tags: parsedTags,
+          assignee_user_id: projectMembers.length > 1 ? assigneeUserId || null : null,
           linked_note_id: linkedNoteId || null,
           subtasks: draftSubtasks,
         });
@@ -493,6 +523,45 @@ export function TaskEditor({
             </div>
           </div>
 
+          {/* Assignee Picker (shown when project has collaborators) */}
+          {projectMembers.length > 1 && (
+            <div className="space-y-2">
+              <Label className="inline-flex items-center gap-1.5 md:text-xs">
+                <UserCheck className="size-3.5 text-primary" />
+                {t("collab.assigneeLabel")}
+              </Label>
+              <Select
+                disabled={isReadOnly}
+                value={assigneeUserId || "__none__"}
+                onValueChange={(val) => setAssigneeUserId(!val || val === "__none__" ? "" : val)}
+              >
+                <SelectTrigger className="h-11 w-full rounded-xl bg-card px-2.5 md:h-9.5 md:bg-secondary">
+                  <SelectValue>
+                    {selectedAssignee ? (
+                      <span className="inline-flex items-center gap-2">
+                        <CatAvatar preset={selectedAssignee.avatar} className="size-4.5" />
+                        <span>{selectedAssignee.display_name}</span>
+                      </span>
+                    ) : (
+                      t("collab.unassigned")
+                    )}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none__">{t("collab.unassigned")}</SelectItem>
+                  {projectMembers.map((member) => (
+                    <SelectItem key={member.id} value={member.id}>
+                      <span className="inline-flex items-center gap-2">
+                        <CatAvatar preset={member.avatar} className="size-4.5" />
+                        <span>{member.display_name}</span>
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+
           {/* Tags */}
           <div className="space-y-2">
             <Label htmlFor="task-tags" className="md:text-xs">
@@ -628,7 +697,7 @@ export function TaskEditor({
           <Button type="button" variant="outline" className="rounded-xl" onClick={onCancel}>
             {t("common.cancel")}
           </Button>
-          {saveButton}
+          {!isReadOnly && saveButton}
         </DialogFooter>
       )}
     </form>
