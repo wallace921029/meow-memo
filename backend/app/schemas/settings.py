@@ -78,6 +78,16 @@ class EmbeddingTestResponse(BaseModel):
     latency_ms: int | None = None
 
 
+class EmbeddingProgressIn(BaseModel):
+    kind: Literal["note", "memory"]
+    ids: list[str] = Field(max_length=500)
+
+
+class EmbeddingProgressOut(BaseModel):
+    queued_ids: list[str] = Field(description="Vectors are computed right now or soon.")
+    indexed_ids: list[str] = Field(description="Vectors of the current text are there.")
+
+
 class ReindexResponse(BaseModel):
     ok: bool
     indexed_notes: int = 0

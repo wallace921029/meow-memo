@@ -13,6 +13,8 @@ from app.schemas.settings import (
     EmbeddingModelOut,
     EmbeddingModelTest,
     EmbeddingOverviewOut,
+    EmbeddingProgressIn,
+    EmbeddingProgressOut,
     EmbeddingTestResponse,
     McpApiKeyCreate,
     McpApiKeyCreatedOut,
@@ -31,6 +33,7 @@ from app.schemas.wiki import (
 )
 from app.services import audit as audit_service
 from app.services import embedding as embedding_service
+from app.services import embedding_queue
 from app.services import llm as llm_service
 from app.services import mcp_keys as mcp_keys_service
 from app.services.audit import ActorContext
@@ -95,6 +98,23 @@ async def test_embedding_model(
     db: AsyncSession = Depends(get_db),
 ) -> EmbeddingTestResponse:
     return await embedding_service.test_embedding_model(db, actor.tenant_id, payload)
+
+
+@router.post("/settings/embedding/progress", response_model=EmbeddingProgressOut)
+async def get_embedding_progress(
+    payload: EmbeddingProgressIn,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> EmbeddingProgressOut:
+    # Read first: an item that leaves the queue in between is then asked for once more.
+    queued = embedding_queue.queued_ids(actor.tenant_id, payload.kind)
+    _, indexed = await embedding_service.get_vectorized_target_ids(
+        db, actor.tenant_id, payload.kind, payload.ids
+    )
+    return EmbeddingProgressOut(
+        queued_ids=[i for i in payload.ids if i in queued],
+        indexed_ids=[i for i in payload.ids if i in indexed and i not in queued],
+    )
 
 
 @router.post("/settings/embedding/reindex", response_model=ReindexResponse)

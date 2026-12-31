@@ -261,7 +261,8 @@ async def test_mcp_streamable_http_auth_scopes_tools_resources_and_audit(client)
     ).json()["raw_key"]
     all_tools_resp = await _mcp_rpc(client, all_scopes_key, "tools/list", {})
     all_tools = {t["name"]: t for t in all_tools_resp.json()["result"]["tools"]}
-    assert len(all_tools) == 23
+    assert len(all_tools) == 25
+    assert {"query_wiki", "manage_wiki"} <= all_tools.keys()
     assert "note_type" not in all_tools["manage_note"]["inputSchema"].get("properties", {})
 
     full_key = (

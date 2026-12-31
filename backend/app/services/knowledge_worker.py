@@ -302,6 +302,6 @@ async def _index(db: AsyncSession, document_id: str, tenant_id: str) -> None:
         )
         await db.commit()
     await _finish(db, document_id, status="ready", index_error=problem and problem[:500])
-    from app.services.wiki_worker import schedule_auto_wiki_document
+    from app.services.wiki_worker import request_auto_wiki
 
-    schedule_auto_wiki_document(tenant_id, document_id)
+    await request_auto_wiki(db, tenant_id, "document", document_id)

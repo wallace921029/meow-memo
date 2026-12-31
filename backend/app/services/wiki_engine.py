@@ -35,9 +35,11 @@ from app.schemas.wiki import (
     WikiSemanticIssueOut,
 )
 from app.services import embedding as embedding_service
+from app.services import embedding_queue
 from app.services import llm as llm_service
 from app.services import notes as notes_service
 from app.services import search as search_service
+from app.services import wiki_jobs
 from app.services import wiki_links as wiki_links_service
 from app.services.audit import ActorContext, record_audit
 from app.services.frontmatter import parse_frontmatter
@@ -73,6 +75,8 @@ _MAX_TOTAL_SOURCE_CHARS = 48_000
 _MAX_CATALOG_NOTES = 40
 # Added to the similarity (at most 1) of an entry whose title is in the sources.
 _TITLE_MENTION_SCORE = 0.35
+# How long a compile waits for the vectors of notes that were just saved.
+_EMBEDDING_WAIT_SECONDS = 20.0
 # Text of the entries shown while new content is merged into them. The rest of a longer entry
 # cannot be edited, but is kept.
 _MAX_MERGE_CHARS = 48_000
@@ -132,6 +136,7 @@ async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationS
     active_emb = next((m for m in emb_overview.models if m.is_active), None)
     lint = await wiki_links_service.lint_wiki_graph(db, tenant_id, group_id=cfg.wiki_group_id)
     runtime = get_automation_runtime(tenant_id)
+    jobs = await wiki_jobs.get_status(db, tenant_id) if cfg.auto_wiki_compile else wiki_jobs.JobStatus()
     return AutomationStatusOut(
         auto_embedding=cfg.auto_embedding,
         auto_wiki_compile=cfg.auto_wiki_compile,
@@ -144,10 +149,13 @@ async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationS
         active_llm_model=cfg.active_llm_model,
         wiki_compiled_docs=lint.stats.cited_document_count,
         wiki_uncompiled_docs=lint.stats.uncompiled_document_count,
-        wiki_queue_pending=int(runtime["wiki_queue_pending"]),
+        # The item in progress still counts as waiting in the database.
+        wiki_queue_pending=max(0, jobs.waiting - int(runtime["wiki_current_item"] is not None)),
         wiki_running=bool(runtime["wiki_running"]),
         wiki_current_item=runtime["wiki_current_item"],  # type: ignore[arg-type]
-        wiki_last_error=runtime["wiki_last_error"],  # type: ignore[arg-type]
+        wiki_last_error=jobs.last_error,
+        wiki_retry_at=jobs.retry_at,
+        wiki_failed_count=jobs.failed,
     )
 
 
@@ -155,10 +163,10 @@ async def update_wiki_config(
     db: AsyncSession, actor: ActorContext, payload: WikiConfigUpdate
 ) -> WikiConfigOut:
     from app.services.wiki_worker import (
+        resume_auto_wiki,
         stop_tenant_embedding_worker,
         stop_tenant_wiki_worker,
         trigger_auto_embedding_catchup,
-        trigger_auto_wiki_catchup,
     )
 
     cfg = await _get_or_init_config_row(db, actor.tenant_id)
@@ -172,7 +180,6 @@ async def update_wiki_config(
         db.add(cfg)
 
     prev_auto_embed = bool(cfg.auto_embedding)
-    prev_auto_wiki = bool(cfg.auto_wiki_compile)
 
     fields = payload.model_fields_set
     if "wiki_group_id" in fields:
@@ -209,9 +216,10 @@ async def update_wiki_config(
             stop_tenant_embedding_worker(actor.tenant_id)
 
     if "auto_wiki_compile" in fields and payload.auto_wiki_compile is not None:
-        if payload.auto_wiki_compile and not prev_auto_wiki:
-            await trigger_auto_wiki_catchup(actor.tenant_id)
-        elif not payload.auto_wiki_compile:
+        # Also when it was on before: that is how failed items are tried again.
+        if payload.auto_wiki_compile:
+            await resume_auto_wiki(db, actor.tenant_id)
+        else:
             stop_tenant_wiki_worker(actor.tenant_id)
 
     return await get_wiki_config(db, actor.tenant_id)
@@ -348,6 +356,8 @@ async def _pick_catalog_notes(
     notes = [n for n in rows if not is_wiki_system_title(n.title)]
     if len(notes) <= _MAX_CATALOG_NOTES:
         return notes
+    # The source, or an entry of the compile before, may have been saved a moment ago.
+    await embedding_queue.wait_until_idle(tenant_id, _EMBEDDING_WAIT_SECONDS)
     similarity = await embedding_service.score_notes_by_sources(
         db,
         tenant_id,
@@ -603,6 +613,7 @@ async def compile_sources_to_wiki(
             detail="请至少选择 1 篇知识库文档或笔记作为编译原料",
         )
 
+    started_at = utcnow()
     wiki_group = await ensure_wiki_group(db, actor, payload.wiki_group_id)
     cfg = await get_wiki_config(db, actor.tenant_id)
 
@@ -847,6 +858,13 @@ async def compile_sources_to_wiki(
         "wiki",
         wiki_group.id,
         f"LLM Wiki 编译 {len(compiled)} 篇词条：{overall_summary[:120]}",
+    )
+    await wiki_jobs.mark_compiled(
+        db,
+        actor.tenant_id,
+        document_ids=used_document_ids,
+        note_ids=used_note_ids,
+        started_at=started_at,
     )
     await db.commit()
 

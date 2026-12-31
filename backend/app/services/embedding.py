@@ -123,12 +123,18 @@ _FRONTMATTER_RE = re.compile(
 )
 
 
+_LONE_HEADING_RE = re.compile(r"#{1,6}(?:[ \t][^\r\n]*)?")
+
+
 def note_has_embeddable_content(content: str | None) -> bool:
-    """Empty or frontmatter-only notes/wiki entries have no body worth vectorizing."""
+    """Whether there is a body worth vectorizing, besides frontmatter and a single heading.
+
+    New notes start with their title as a heading, which says nothing until text follows.
+    """
     if not content:
         return False
-    body = _FRONTMATTER_RE.sub("", content, count=1)
-    return bool(body.strip())
+    body = _FRONTMATTER_RE.sub("", content, count=1).strip()
+    return bool(body) and _LONE_HEADING_RE.fullmatch(body) is None
 
 
 def note_is_embeddable(note: Note | Row) -> bool:
@@ -663,6 +669,34 @@ async def is_auto_embedding_enabled(db: AsyncSession, tenant_id: str) -> bool:
     return True if val is None else bool(val)
 
 
+async def _mark_outdated(db: AsyncSession, item: _Item) -> None:
+    """The old vectors still help finding the item, but the next index run must replace them."""
+    outdated = [row for row in item.stored if row.source_hash not in ("", item.source_hash)]
+    for row in outdated:
+        row.source_hash = ""
+    if outdated:
+        await db.commit()
+
+
+async def prepare_item_embedding(
+    db: AsyncSession,
+    tenant_id: str,
+    target_type: str,
+    target_id: str,
+    texts: list[EmbeddingText],
+) -> bool:
+    """The part of `sync_item_embedding` without requests. Returns whether vectors are missing."""
+    if not texts:
+        return await sync_item_embedding(db, tenant_id, target_type, target_id, texts)
+    key = (target_type, target_id)
+    item = _Item(*key, texts, (await _load_stored(db, tenant_id, [key]))[key])
+    await _mark_outdated(db, item)
+    if not await is_auto_embedding_enabled(db, tenant_id):
+        return False
+    target = await get_active_target(db, tenant_id)
+    return target is not None and not item.is_current(target.signature)
+
+
 async def sync_item_embedding(
     db: AsyncSession,
     tenant_id: str,
@@ -683,6 +717,8 @@ async def sync_item_embedding(
     if target is not None:
         if item.is_current(target.signature):
             return True
+        # Do not keep a transaction open while the provider works.
+        await db.commit()
         try:
             vectors, refusal = await _embed_items(target, [item])
             if refusal is None:
@@ -697,12 +733,7 @@ async def sync_item_embedding(
             target_id,
             describe_provider_error(refusal),
         )
-    # The old vectors still help finding the item, but the next index run must replace them.
-    outdated = [row for row in item.stored if row.source_hash not in ("", item.source_hash)]
-    for row in outdated:
-        row.source_hash = ""
-    if outdated:
-        await db.commit()
+    await _mark_outdated(db, item)
     return False
 
 

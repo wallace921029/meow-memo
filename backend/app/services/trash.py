@@ -28,8 +28,8 @@ from app.services.embedding import (
     build_memory_texts,
     build_note_texts,
     delete_item_embedding,
-    sync_item_embedding,
 )
+from app.services.embedding_queue import embed_after_save
 from app.services.files import cleanup_storage_objects, delete_files_for_resources
 from app.services.knowledge_queue import wake_workers
 from app.services.notes import make_excerpt
@@ -336,7 +336,7 @@ async def restore_trash_item(
         await relink_broken_links_for_note(db, item)
         await record_audit(db, actor, "restore_note", "note", item.id, f"从回收站恢复笔记「{item.title}」")
         await db.commit()
-        await sync_item_embedding(db, actor.tenant_id, "note", item.id, build_note_texts(item))
+        await embed_after_save(db, actor.tenant_id, "note", item.id, build_note_texts(item))
         return
 
     if resource_type == "memory":
@@ -353,7 +353,7 @@ async def restore_trash_item(
             db, actor, "restore_memory", "memory", item.id, f"从回收站恢复记忆: {(item.summary or item.content)[:60]}"
         )
         await db.commit()
-        await sync_item_embedding(db, actor.tenant_id, "memory", item.id, build_memory_texts(item))
+        await embed_after_save(db, actor.tenant_id, "memory", item.id, build_memory_texts(item))
         return
 
     if resource_type == "note_group":

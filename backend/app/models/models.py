@@ -882,3 +882,25 @@ class WikiConfig(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
+
+
+class WikiCompileJob(Base):
+    """A document or note that automatic Wiki compilation has to handle, or has handled.
+
+    Finished documents keep their row, as a compiled document is not always cited by an entry.
+    """
+
+    __tablename__ = "wiki_compile_jobs"
+    __table_args__ = (Index("ix_wiki_compile_jobs_waiting", "tenant_id", "state", "run_after"),)
+
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)  # "document" | "note"
+    item_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    state: Mapped[str] = mapped_column(String(16), nullable=False)  # "waiting" | "failed" | "done"
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # When the next attempt is due. A running job is moved ahead, so a crash only delays it.
+    run_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

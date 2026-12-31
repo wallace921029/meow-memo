@@ -22,8 +22,8 @@ from app.services.audit import ActorContext, record_audit
 from app.services.embedding import (
     build_memory_texts,
     get_vectorized_target_ids,
-    sync_item_embedding,
 )
+from app.services.embedding_queue import embed_after_save
 from app.services.notes import normalize_tags
 from app.services.storage import check_storage_quota, text_bytes
 
@@ -293,7 +293,7 @@ async def create_memory(db: AsyncSession, actor: ActorContext, data: MemoryCreat
     await db.commit()
     await db.refresh(mem)
 
-    await sync_item_embedding(db, actor.tenant_id, "memory", mem.id, build_memory_texts(mem))
+    await embed_after_save(db, actor.tenant_id, "memory", mem.id, build_memory_texts(mem))
     semantic_enabled, vectorized_ids = await get_vectorized_target_ids(
         db, actor.tenant_id, "memory", [mem.id]
     )
@@ -361,7 +361,7 @@ async def update_memory(
     await db.refresh(mem)
 
     if mem.status == "active":
-        await sync_item_embedding(db, actor.tenant_id, "memory", mem.id, build_memory_texts(mem))
+        await embed_after_save(db, actor.tenant_id, "memory", mem.id, build_memory_texts(mem))
     semantic_enabled, vectorized_ids = await get_vectorized_target_ids(
         db, actor.tenant_id, "memory", [mem.id]
     )
@@ -448,7 +448,7 @@ async def promote_memories(
     for src in sources:
         await db.refresh(src)
 
-    await sync_item_embedding(
+    await embed_after_save(
         db, actor.tenant_id, "memory", promoted.id, build_memory_texts(promoted)
     )
     all_ids = [promoted.id, *[s.id for s in sources]]

@@ -171,6 +171,7 @@ NOT_EXPOSED = {
     "POST /auth/login": SESSION,
     "POST /auth/refresh": SESSION,
     "GET /notes/export-all": "binary backup download for the browser",
+    "POST /settings/embedding/progress": "polled by the page to update its badges",
     "GET /public/shares/{share_token}": "anonymous visitor page",
     "POST /public/shares/{share_token}/verify": "anonymous visitor page",
 }

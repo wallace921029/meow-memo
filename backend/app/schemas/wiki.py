@@ -201,6 +201,9 @@ class AutomationStatusOut(BaseModel):
     wiki_running: bool = False
     wiki_current_item: str | None = None
     wiki_last_error: str | None = None
+    # Set if the item that failed last is tried again.
+    wiki_retry_at: datetime | None = None
+    wiki_failed_count: int = 0
 
 
 class WikiBrokenLinkOut(BaseModel):

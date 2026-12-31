@@ -431,6 +431,8 @@ async def test_empty_and_frontmatter_only_notes_are_not_embedded(client, provide
         {"title": "空白笔记", "content": ""},
         {"title": "仅空白字符", "content": "   \n\t\n  "},
         {"title": "空 Wiki 词条", "content": "---\nstatus: wiki\ntags:\n  - draft\n---\n\n   "},
+        {"title": "未命名词条", "content": "---\nstatus: wiki\n---\n\n# 未命名词条\n\n"},
+        {"title": "已改名", "content": "# 未命名词条\n\n"},
     ]
     created_empty = []
     for body in empty_cases:
@@ -478,3 +480,19 @@ async def test_empty_and_frontmatter_only_notes_are_not_embedded(client, provide
     assert (overview["indexed_count"], overview["indexable_count"]) == (0, 0)
     async with database.AsyncSessionLocal() as db:
         assert await db.scalar(select(func.count()).select_from(EmbeddingChunk)) == 0
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("# 标题", False),
+        ("---\nstatus: wiki\n---\n\n## 标题\n\n", False),
+        ("#", False),
+        ("# 标题\n\n正文", True),
+        ("# 标题\n## 小节", True),
+        ("#标签", True),
+        ("正文", True),
+    ],
+)
+def test_a_heading_alone_is_not_worth_a_vector(content, expected):
+    assert embedding_service.note_has_embeddable_content(content) is expected

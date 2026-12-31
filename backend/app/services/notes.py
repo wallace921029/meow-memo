@@ -34,8 +34,8 @@ from app.services.embedding import (
     get_vectorized_target_ids,
     note_has_embeddable_content,
     note_is_embeddable,
-    sync_item_embedding,
 )
+from app.services.embedding_queue import embed_after_save
 from app.services.friends import (
     get_direct_shared_note_roles,
     get_shared_note_group_scope,
@@ -845,11 +845,11 @@ async def create_note(db: AsyncSession, actor: ActorContext, data: NoteCreate) -
     await db.commit()
     await db.refresh(note)
 
-    await sync_item_embedding(db, owner_tenant_id, "note", note.id, build_note_texts(note))
+    await embed_after_save(db, owner_tenant_id, "note", note.id, build_note_texts(note))
     if note_has_embeddable_content(note.content):
-        from app.services.wiki_worker import schedule_auto_wiki_note
+        from app.services.wiki_worker import request_auto_wiki
 
-        schedule_auto_wiki_note(owner_tenant_id, note.id)
+        await request_auto_wiki(db, owner_tenant_id, "note", note.id)
     return await _build_single_note_out(db, actor.tenant_id, note, my_role)
 
 
@@ -978,15 +978,15 @@ async def update_note(
     await db.commit()
     await db.refresh(note)
 
-    await sync_item_embedding(db, note.tenant_id, "note", note.id, build_note_texts(note))
+    await embed_after_save(db, note.tenant_id, "note", note.id, build_note_texts(note))
     if (
         change_source != "llm_wiki"
         and note_has_embeddable_content(note.content)
         and (note.content != prev_content or note.title != prev_title)
     ):
-        from app.services.wiki_worker import schedule_auto_wiki_note
+        from app.services.wiki_worker import request_auto_wiki
 
-        schedule_auto_wiki_note(note.tenant_id, note.id)
+        await request_auto_wiki(db, note.tenant_id, "note", note.id)
     return await _build_single_note_out(db, actor.tenant_id, note, role)
 
 
