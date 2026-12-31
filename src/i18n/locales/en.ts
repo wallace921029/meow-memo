@@ -144,7 +144,6 @@ export const en: TranslationSchema = {
     groupOpFailed: "Group operation failed",
     groupDeleted: 'Deleted group "{{name}}"',
     groupDeleteFailed: "Failed to delete group",
-    aiTooltip: "Created or updated by AI ({{label}})",
     noteActions: "Note actions",
     moveToGroupMenu: "Move to group…",
     rename: "Rename",

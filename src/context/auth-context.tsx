@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { api, clearAuthTokens, getAccessToken, setAuthTokens } from "@/lib/api";
+import { forgetConversation } from "@/lib/wiki-conversation";
 import type { AuthTokenResponse, User, UserProfile } from "@/types/api";
 
 interface AuthContextValue {
@@ -73,6 +74,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(() => {
     clearAuthTokens();
+    forgetConversation();
     setUser(null);
   }, []);
 

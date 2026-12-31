@@ -27,7 +27,8 @@ import { Input } from "@/components/ui/input";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
 import { toast } from "@/components/ui/toast";
 import { useStableHandlers } from "@/hooks/use-stable-handlers";
-import type { WikiAsk, WikiAskTurn } from "@/hooks/use-wiki-ask";
+import type { WikiAsk } from "@/hooks/use-wiki-ask";
+import type { WikiAskTurn } from "@/lib/wiki-conversation";
 import { api, getApiError } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import {
@@ -128,11 +129,16 @@ function AskInput({
     setText(value);
     ask.keepDraft(value);
   };
-  const submit = async () => {
+  // A question without an answer comes back, to be changed or sent again.
+  const [failures, setFailures] = useState(ask.failures);
+  if (failures !== ask.failures) {
+    setFailures(ask.failures);
+    setText(ask.readDraft());
+  }
+  const submit = () => {
     if (!canAsk) return;
-    const question = text.trim();
     setText("");
-    if (!(await ask.ask(question, webOn))) setText((prev) => prev || question);
+    void ask.ask(text.trim(), webOn);
   };
 
   return (
@@ -150,7 +156,7 @@ function AskInput({
             // Enter also picks a word of a Chinese input method.
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              void submit();
+              submit();
             }
           }}
         />
@@ -187,7 +193,7 @@ function AskInput({
           className="h-10.5 shrink-0 rounded-2xl px-4"
           aria-label={t("wiki.queryAction")}
           disabled={!canAsk}
-          onClick={() => void submit()}
+          onClick={submit}
         >
           <Sparkles className="size-4" />
           <span className="hidden sm:inline">{t("wiki.queryAction")}</span>

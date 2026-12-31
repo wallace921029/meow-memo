@@ -142,7 +142,6 @@ export const zhCN = {
     groupOpFailed: "分组操作失败",
     groupDeleted: "已删除分组「{{name}}」",
     groupDeleteFailed: "删除分组失败",
-    aiTooltip: "由 AI ({{label}}) 创建或更新",
     noteActions: "笔记操作",
     moveToGroupMenu: "移动到分组…",
     rename: "重命名",

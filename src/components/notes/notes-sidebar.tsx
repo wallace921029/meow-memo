@@ -3,7 +3,6 @@ import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { AnimatePresence, motion } from "motion/react";
 import {
-  Bot,
   ChevronRight,
   Download,
   FileArchive,
@@ -256,16 +255,6 @@ export const NotesSidebar = memo(function NotesSidebar({
             <SimpleTooltip content={t("notes.sharedBadge")} side="right">
               <span className="shrink-0 text-emerald-500/85">
                 <Globe className="size-3" />
-              </span>
-            </SimpleTooltip>
-          )}
-          {n.source_type === "mcp" && (
-            <SimpleTooltip
-              content={t("notes.aiTooltip", { label: n.source_label || "MCP" })}
-              side="right"
-            >
-              <span className="shrink-0 text-violet-600/80 dark:text-violet-400">
-                <Bot className="size-3" />
               </span>
             </SimpleTooltip>
           )}
