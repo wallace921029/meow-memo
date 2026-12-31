@@ -137,12 +137,14 @@ async def get_wiki_config(db: AsyncSession, tenant_id: str) -> WikiConfigOut:
 async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationStatusOut:
     from app.services.wiki_worker import get_automation_runtime
 
+    # Read first: the counts of a run that has ended have to be the final ones.
+    runtime = get_automation_runtime(tenant_id)
     cfg = await get_wiki_config(db, tenant_id)
     row = await _get_or_init_config_row(db, tenant_id)
     emb_overview = await embedding_service.get_embedding_overview(db, tenant_id)
     active_emb = next((m for m in emb_overview.models if m.is_active), None)
     lint = await wiki_links_service.lint_wiki_graph(db, tenant_id, group_id=cfg.wiki_group_id)
-    runtime = get_automation_runtime(tenant_id)
+    embedding_missing = active_emb is not None and emb_overview.indexed_count < emb_overview.indexable_count
     jobs = await wiki_jobs.get_status(db, tenant_id) if cfg.auto_wiki_compile else wiki_jobs.JobStatus()
     return AutomationStatusOut(
         auto_embedding=cfg.auto_embedding,
@@ -152,6 +154,10 @@ async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationS
         embedding_indexed_count=emb_overview.indexed_count,
         embedding_total_count=emb_overview.indexable_count,
         embedding_running=bool(runtime["embedding_running"]),
+        embedding_last_error=runtime["embedding_last_error"] if embedding_missing else None,  # type: ignore[arg-type]
+        embedding_retry_at=(
+            runtime["embedding_retry_at"] if embedding_missing and cfg.auto_embedding else None  # type: ignore[arg-type]
+        ),
         has_active_llm=cfg.has_active_llm,
         active_llm_model=cfg.active_llm_model,
         wiki_compiled_docs=lint.stats.cited_document_count,
@@ -174,9 +180,9 @@ async def update_wiki_config(
     from app.services.wiki_worker import (
         check_topics_soon,
         resume_auto_wiki,
+        start_embedding_catchup,
         stop_tenant_embedding_worker,
         stop_tenant_wiki_worker,
-        trigger_auto_embedding_catchup,
     )
 
     cfg = await _get_or_init_config_row(db, actor.tenant_id)
@@ -229,7 +235,7 @@ async def update_wiki_config(
 
     if "auto_embedding" in fields and payload.auto_embedding is not None:
         if payload.auto_embedding and not prev_auto_embed:
-            trigger_auto_embedding_catchup(actor.tenant_id)
+            start_embedding_catchup(actor.tenant_id)
         elif not payload.auto_embedding:
             stop_tenant_embedding_worker(actor.tenant_id)
 

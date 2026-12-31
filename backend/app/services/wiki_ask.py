@@ -663,7 +663,7 @@ async def query_wiki(
     if payload.use_web and config.has_active_llm and not config.supports_web_search:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="当前大模型不带联网搜索，请先在「设置 → AI 大模型」中配置搜索服务，或关闭联网",
+            detail="当前大模型不带联网搜索，请先在「设置 → AI 配置」中配置搜索服务，或关闭联网",
         )
     history = payload.history[-_MAX_HISTORY_TURNS:]
     asked = [turn.question for turn in history] + [question]
@@ -746,7 +746,7 @@ async def query_wiki(
     if not reply:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="大模型没有给出回答，请重试，或在「设置 → AI 大模型」中调大最大输出长度",
+            detail="大模型没有给出回答，请重试，或在「设置 → AI 配置」中调大最大输出长度",
         )
 
     title, answer = _split_title(reply, question)

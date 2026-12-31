@@ -28,8 +28,7 @@ type SettingsSection =
   | "appearance"
   | "files"
   | "shares"
-  | "embedding"
-  | "llm"
+  | "ai"
   | "automation"
   | "mcp"
   | "audit"
@@ -61,8 +60,7 @@ export default function SettingsPage() {
       sections: [
         { id: "files", label: t("files.title"), icon: Files },
         { id: "shares", label: t("settings.tabShares"), icon: Share2 },
-        { id: "embedding", label: t("settings.tabEmbedding"), icon: Sparkles },
-        { id: "llm", label: t("settings.tabLlm"), icon: Bot },
+        { id: "ai", label: t("settings.tabAi"), icon: Sparkles },
         { id: "automation", label: t("settings.tabAutomation"), icon: Zap },
         { id: "mcp", label: t("settings.tabMcp"), icon: KeyRound },
       ],

@@ -378,7 +378,7 @@ export function WikiWorkbenchDialog({
                 className="h-8 shrink-0 rounded-xl text-xs"
                 onClick={() => {
                   onOpenChange(false);
-                  navigate("/settings/llm");
+                  navigate("/settings/ai");
                 }}
               >
                 <Bot className="size-3.5" />

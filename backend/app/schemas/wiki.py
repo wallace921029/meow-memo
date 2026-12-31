@@ -209,6 +209,9 @@ class AutomationStatusOut(BaseModel):
     embedding_indexed_count: int = 0
     embedding_total_count: int = 0
     embedding_running: bool = False
+    embedding_last_error: str | None = None
+    # Set if the vectors that failed are computed again.
+    embedding_retry_at: datetime | None = None
     has_active_llm: bool = False
     active_llm_model: str | None = None
     wiki_compiled_docs: int = 0

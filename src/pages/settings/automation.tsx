@@ -19,6 +19,41 @@ const SAVING_KEYS = {
   auto_wiki_organize: "organize",
 } as const;
 
+const clock = (time: string) => dayjs(time).format("HH:mm");
+
+function WorkerError({
+  message,
+  next,
+  disabled,
+  onRetry,
+}: {
+  message: string;
+  /** What happens without the user. */
+  next: string | null;
+  disabled: boolean;
+  onRetry: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex items-start gap-2 rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive">
+      <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+      <div className="min-w-0 flex-1 space-y-1">
+        <p className="break-all">{message}</p>
+        {next && <p className="text-muted-foreground">{next}</p>}
+      </div>
+      <Button
+        size="sm"
+        variant="outline"
+        className="h-7 shrink-0 rounded-[9px] px-2.5 text-xs text-foreground"
+        disabled={disabled}
+        onClick={onRetry}
+      >
+        {t("automation.retryNow")}
+      </Button>
+    </div>
+  );
+}
+
 export default function AutomationSettingsPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -67,6 +102,18 @@ export default function AutomationSettingsPage() {
     try {
       // Turning it on again, even if it is on, puts failed items back in the queue.
       await api.put("/wiki/config", { auto_wiki_compile: true });
+      await reload();
+    } catch (err) {
+      toast.add({ title: getApiError(err), type: "error" });
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const computeVectors = async () => {
+    setSavingKey("embedding");
+    try {
+      await api.post("/settings/embedding/catch-up");
       await reload();
     } catch (err) {
       toast.add({ title: getApiError(err), type: "error" });
@@ -155,19 +202,43 @@ export default function AutomationSettingsPage() {
               <Progress value={embPct} className="h-1.5" />
             </div>
 
-            {(!statusData.has_active_embedding || !statusData.auto_embedding) && (
-              <div className="flex flex-wrap gap-2">
+            {statusData.embedding_last_error && !statusData.embedding_running && (
+              <WorkerError
+                message={statusData.embedding_last_error}
+                next={
+                  statusData.embedding_retry_at &&
+                  t("automation.retryAt", { time: clock(statusData.embedding_retry_at) })
+                }
+                disabled={savingKey === "embedding"}
+                onRetry={() => void computeVectors()}
+              />
+            )}
+
+            {!statusData.has_active_embedding ? (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-8 rounded-xl text-xs"
+                onClick={() => navigate("/settings/ai#embedding")}
+              >
+                {t("automation.goConfigureEmbedding")}
+              </Button>
+            ) : (
+              !statusData.auto_embedding &&
+              !statusData.embedding_running &&
+              !statusData.embedding_last_error &&
+              statusData.embedding_indexed_count < statusData.embedding_total_count && (
                 <Button
                   size="sm"
                   variant="outline"
                   className="h-8 rounded-xl text-xs"
-                  onClick={() => navigate("/settings/embedding")}
+                  disabled={savingKey === "embedding"}
+                  onClick={() => void computeVectors()}
                 >
-                  {statusData.has_active_embedding
-                    ? t("automation.manualEmbedding")
-                    : t("automation.goConfigureEmbedding")}
+                  <Sparkles className="size-3.5" />
+                  {t("automation.manualEmbedding")}
                 </Button>
-              </div>
+              )
             )}
           </section>
 
@@ -226,31 +297,16 @@ export default function AutomationSettingsPage() {
             </div>
 
             {statusData.wiki_last_error && (
-              <div className="flex items-start gap-2 rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
-                <div className="min-w-0 flex-1 space-y-1">
-                  <p className="break-all">{statusData.wiki_last_error}</p>
-                  <p className="text-muted-foreground">
-                    {statusData.wiki_retry_at
-                      ? t("automation.wikiRetryAt", {
-                          time: new Date(statusData.wiki_retry_at).toLocaleTimeString([], {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          }),
-                        })
-                      : t("automation.wikiGivenUp", { count: statusData.wiki_failed_count })}
-                  </p>
-                </div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-7 shrink-0 rounded-[9px] px-2.5 text-xs text-foreground"
-                  disabled={savingKey === "wiki"}
-                  onClick={() => void retryWiki()}
-                >
-                  {t("automation.wikiRetryNow")}
-                </Button>
-              </div>
+              <WorkerError
+                message={statusData.wiki_last_error}
+                next={
+                  statusData.wiki_retry_at
+                    ? t("automation.retryAt", { time: clock(statusData.wiki_retry_at) })
+                    : t("automation.wikiGivenUp", { count: statusData.wiki_failed_count })
+                }
+                disabled={savingKey === "wiki"}
+                onRetry={() => void retryWiki()}
+              />
             )}
 
             {(!statusData.has_active_llm || !statusData.auto_wiki_compile) && (
@@ -260,7 +316,7 @@ export default function AutomationSettingsPage() {
                     size="sm"
                     variant="outline"
                     className="h-8 rounded-xl text-xs"
-                    onClick={() => navigate("/settings/llm")}
+                    onClick={() => navigate("/settings/ai")}
                   >
                     {t("automation.goConfigureLlm")}
                   </Button>

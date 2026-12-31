@@ -894,7 +894,7 @@ export default function KnowledgePage() {
                 result={result}
                 error={searchError}
                 onOpen={(id, passage) => void navigate(`/knowledge/${id}?passage=${passage}`)}
-                onSetUp={() => void navigate("/settings/embedding")}
+                onSetUp={() => void navigate("/settings/ai#embedding")}
               />
             ) : !documents ? (
               <div className="py-20 text-center text-xs text-muted-foreground">

@@ -24,8 +24,7 @@ import ProfilePage from "@/pages/settings/profile";
 import EditProfilePage from "@/pages/settings/edit-profile";
 import AppearancePage from "@/pages/settings/appearance";
 import SharesSettingsPage from "@/pages/settings/shares";
-import EmbeddingPage from "@/pages/settings/embedding";
-import LlmSettingsPage from "@/pages/settings/llm";
+import AiSettingsPage from "@/pages/settings/ai";
 import AutomationSettingsPage from "@/pages/settings/automation";
 import McpPage from "@/pages/settings/mcp";
 import AccountPage from "@/pages/settings/account";
@@ -103,6 +102,9 @@ export const router = createBrowserRouter([
       { path: "friends", element: <FriendsPage /> },
       { path: "me", element: <MePage /> },
       { path: "trash", element: <TrashPage /> },
+      // Old addresses of what is now one page.
+      { path: "settings/llm", element: <Navigate to="/settings/ai" replace /> },
+      { path: "settings/embedding", element: <Navigate to="/settings/ai#embedding" replace /> },
       {
         path: "settings",
         element: <SettingsPage />,
@@ -112,8 +114,7 @@ export const router = createBrowserRouter([
           { path: "appearance", element: <AppearancePage /> },
           { path: "files", element: <FilesPage /> },
           { path: "shares", element: <SharesSettingsPage /> },
-          { path: "embedding", element: <EmbeddingPage /> },
-          { path: "llm", element: <LlmSettingsPage /> },
+          { path: "ai", element: <AiSettingsPage /> },
           { path: "automation", element: <AutomationSettingsPage /> },
           { path: "mcp", element: <McpPage /> },
           { path: "account", element: <AccountPage /> },

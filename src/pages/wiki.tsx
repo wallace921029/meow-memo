@@ -783,7 +783,7 @@ export default function WikiPage() {
                     size="sm"
                     variant="outline"
                     className="h-8 shrink-0 rounded-xl text-xs"
-                    onClick={() => navigate("/settings/llm")}
+                    onClick={() => navigate("/settings/ai")}
                   >
                     <Bot className="size-3.5" />
                     {t("llm.goConfigure")}

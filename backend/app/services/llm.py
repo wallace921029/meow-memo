@@ -638,7 +638,7 @@ async def _active_target(
     if row is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="尚未启用内置 AI 大模型，请先前往「设置 → AI 大模型」添加并启用一个模型",
+            detail="尚未启用内置 AI 大模型，请先前往「设置 → AI 配置」添加并启用一个模型",
         )
     target = LlmTarget(
         base_url=row.base_url,

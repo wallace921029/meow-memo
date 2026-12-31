@@ -139,7 +139,7 @@ flowchart TB
 ### 3.5 检索系统与可选 Embedding 配置
 
 #### 配置方式（按账户隔离）
-设置页「语义检索」维护一组 Embedding 模型，通过「添加模型」对话框添加，同一时间最多启用一个：
+设置页「AI 配置」的「语义检索」部分维护一组 Embedding 模型，通过「添加模型」对话框添加，同一时间最多启用一个：
 - `provider`：`openrouter`、`bailian`（阿里云百炼，北京 / 新加坡公共地址）、`custom`（其他兼容 OpenAI 的接口，需填 `base_url`，密钥可选）
 - `api_key`：后端使用 `APP_SECRET_KEY` 派生密钥通过 Fernet 加密落库，永不回传明文；已保存的密钥只会发往它填写时的地址，更换地址须重新填写
 - `model`、`dimensions`（可选）
@@ -221,7 +221,7 @@ flowchart TB
 - **记忆 `/memories`**：`GET /`（层级/状态/标签/过期筛选）、`POST /`、`GET /{id}`、`PATCH /{id}`、`DELETE /{id}`、`POST /promote`（单条升级或多条合并提炼）、`POST /{id}/archive`
 - **检索 `/search`**：`POST /`（支持范围 `all`/`notes`/`todos`/`tasks`/`knowledge`/`memories`，返回 `search_mode: "hybrid" | "keyword"` 与相关性分数）
 - **回收站 `/trash`**：`GET /`、`POST /{resource_type}/{id}/restore`、`DELETE /{resource_type}/{id}`（永久删除）、`DELETE /empty`
-- **设置与 Embedding `/settings/embedding`**：`GET /`、`POST /models`、`PUT /models/{id}`、`DELETE /models/{id}`、`PUT /active`、`POST /test`、`POST /reindex`
+- **设置与 Embedding `/settings/embedding`**：`GET /`、`POST /models`、`PUT /models/{id}`、`DELETE /models/{id}`、`PUT /active`、`POST /test`、`POST /catch-up`（后台补齐缺失的向量）、`POST /reindex`
 - **MCP Key 与审计 `/mcp-keys` & `/audit-logs`**：`GET /mcp-keys`、`POST /mcp-keys`、`DELETE /mcp-keys/{id}`、`GET /audit-logs`
 
 ---

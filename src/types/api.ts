@@ -634,19 +634,6 @@ export interface EmbeddingTestResponse {
   latency_ms: number | null;
 }
 
-export interface ReindexResponse {
-  ok: boolean;
-  indexed_notes: number;
-  indexed_memories: number;
-  indexed_documents: number;
-  skipped: number;
-  errors: number;
-  stopped: boolean;
-  message: string;
-  error: string | null;
-  next_cursor: string | null;
-}
-
 export type McpScope =
   | "notes:read"
   | "notes:write"
@@ -948,6 +935,8 @@ export interface AutomationStatus {
   embedding_indexed_count: number;
   embedding_total_count: number;
   embedding_running: boolean;
+  embedding_last_error: string | null;
+  embedding_retry_at: string | null;
   has_active_llm: boolean;
   active_llm_model: string | null;
   wiki_compiled_docs: number;

@@ -28,7 +28,7 @@ from app.services.llm import WEB_SEARCH_RESULTS, WebSource
 logger = logging.getLogger(__name__)
 
 _TIMEOUT_SECONDS = 30.0
-_NOT_CONFIGURED = "当前大模型不带联网搜索，请先在「设置 → AI 大模型」中配置搜索服务"
+_NOT_CONFIGURED = "当前大模型不带联网搜索，请先在「设置 → AI 配置」中配置搜索服务"
 
 
 @dataclass(frozen=True)

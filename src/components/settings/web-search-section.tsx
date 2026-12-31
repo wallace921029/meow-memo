@@ -37,7 +37,13 @@ const SERVICES: Record<WebSearchProvider, { name: string; keysUrl: string }> = {
 const PROVIDERS = Object.keys(SERVICES) as WebSearchProvider[];
 
 /** Who searches the web: the provider of the model, or a service with a key of its own. */
-export function WebSearchSection({ activeModel }: { activeModel: LlmModelItem | null }) {
+export function WebSearchSection({
+  activeModel,
+  onLoaded,
+}: {
+  activeModel: LlmModelItem | null;
+  onLoaded: () => void;
+}) {
   const { t } = useTranslation();
   const activeModelId = activeModel?.id ?? null;
   const activeProvider = activeModel?.provider;
@@ -56,6 +62,11 @@ export function WebSearchSection({ activeModel }: { activeModel: LlmModelItem | 
       });
     return () => controller.abort();
   }, [activeModelId, activeProvider]);
+
+  const loaded = settings !== null;
+  useEffect(() => {
+    if (loaded) onLoaded();
+  }, [loaded, onLoaded]);
 
   const closeDialog = useCallback(() => setEditing(false), []);
 

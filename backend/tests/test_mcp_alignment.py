@@ -137,6 +137,7 @@ COVERED |= {
     "PUT /settings/embedding/active": "manage_account:use_embedding_model",
     "POST /settings/embedding/test": "manage_account:test_embedding_model",
     "POST /settings/embedding/reindex": "manage_account:reindex_embedding",
+    "POST /settings/embedding/catch-up": "manage_account:reindex_embedding",
     "POST /settings/llm/models": "manage_account:add_llm_model",
     "PUT /settings/llm/models/{model_id}": "manage_account:update_llm_model",
     "DELETE /settings/llm/models/{model_id}": "manage_account:delete_llm_model",

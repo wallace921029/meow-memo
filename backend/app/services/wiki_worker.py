@@ -14,8 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import database
 from app.core.database import ensure_utc, utcnow
-from app.models.models import KnowledgeDocument, Note, WikiCompileJob, WikiConfig
+from app.models.models import EmbeddingModel, KnowledgeDocument, Note, WikiCompileJob, WikiConfig
 from app.services import embedding as embedding_service
+from app.services import embedding_queue
 from app.services import llm as llm_service
 from app.services import wiki_engine as wiki_engine_service
 from app.services import wiki_jobs
@@ -35,6 +36,11 @@ ORGANIZE_EVERY = timedelta(days=1)
 ORGANIZE_RETRY = timedelta(hours=6)
 ORGANIZE_CHECK_SECONDS = 900.0
 
+# Vectors that are missing, whatever the reason, are looked for this often. An account whose
+# provider fails is left alone for longer each time.
+EMBED_CHECK_SECONDS = 900.0
+EMBED_RETRY = (timedelta(minutes=15), timedelta(hours=1), timedelta(hours=6), timedelta(days=1))
+
 
 @dataclass
 class _WikiWorkerState:
@@ -44,9 +50,21 @@ class _WikiWorkerState:
     current_item: str | None = None
 
 
+@dataclass
+class _EmbedState:
+    task: asyncio.Task[None] | None = None
+    failures: int = 0
+    error: str | None = None
+    retry_at: datetime | None = None
+
+    @property
+    def running(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+
 _WORKERS_ACTIVE = False
 _WIKI_STATES: dict[str, _WikiWorkerState] = {}
-_EMBED_TASKS: dict[str, asyncio.Task[None]] = {}
+_EMBED_STATES: dict[str, _EmbedState] = {}
 _CATCHUP_TASK: asyncio.Task[None] | None = None
 _ORGANIZE_WAKE: asyncio.Event | None = None
 
@@ -61,9 +79,11 @@ def _get_wiki_state(tenant_id: str) -> _WikiWorkerState:
 
 def get_automation_runtime(tenant_id: str) -> dict[str, object]:
     st = _WIKI_STATES.get(tenant_id)
-    emb_task = _EMBED_TASKS.get(tenant_id)
+    embed = _EMBED_STATES.get(tenant_id) or _EmbedState()
     return {
-        "embedding_running": bool(emb_task and not emb_task.done()),
+        "embedding_running": embed.running,
+        "embedding_last_error": embed.error,
+        "embedding_retry_at": embed.retry_at,
         "wiki_running": bool(st and st.running),
         "wiki_current_item": st.current_item if st else None,
     }
@@ -81,9 +101,9 @@ def stop_tenant_wiki_worker(tenant_id: str) -> None:
 
 
 def stop_tenant_embedding_worker(tenant_id: str) -> None:
-    task = _EMBED_TASKS.pop(tenant_id, None)
-    if task and not task.done():
-        task.cancel()
+    state = _EMBED_STATES.pop(tenant_id, None)
+    if state is not None and state.running:
+        state.task.cancel()
 
 
 def _wake_wiki_worker(tenant_id: str) -> None:
@@ -140,40 +160,83 @@ async def _catch_up_after_start() -> None:
         logger.exception("Looking for uncompiled documents after the start failed")
 
 
-def trigger_auto_embedding_catchup(tenant_id: str) -> None:
-    """Gradually vectorize any unindexed notes, memories, and documents in small batches."""
+def start_embedding_catchup(tenant_id: str, *, manual: bool = False) -> None:
+    """Compute the missing vectors in small steps. A run in progress starts over, as the model may
+    be another one now. `manual` also works while automatic vectors are turned off."""
     if not _WORKERS_ACTIVE:
         return
-    existing = _EMBED_TASKS.get(tenant_id)
-    if existing and not existing.done():
-        return
-    _EMBED_TASKS[tenant_id] = asyncio.create_task(_run_embedding_catchup(tenant_id))
+    stop_tenant_embedding_worker(tenant_id)
+    _start_embedding(tenant_id, _EmbedState(), manual)
 
 
-async def _run_embedding_catchup(tenant_id: str) -> None:
+def _start_embedding(tenant_id: str, state: _EmbedState, manual: bool) -> None:
+    _EMBED_STATES[tenant_id] = state
+    state.task = asyncio.create_task(_run_embedding_catchup(tenant_id, state, manual))
+
+
+async def _run_embedding_catchup(tenant_id: str, state: _EmbedState, manual: bool) -> None:
     cursor: str | None = None
+    error: str | None = None
     try:
         while _WORKERS_ACTIVE:
             async with database.AsyncSessionLocal() as db:
-                if not await embedding_service.is_auto_embedding_enabled(db, tenant_id):
+                if not manual and not await embedding_service.is_auto_embedding_enabled(db, tenant_id):
                     break
                 if await embedding_service.get_active_target(db, tenant_id) is None:
                     break
                 res = await embedding_service.reindex_tenant_embeddings(
                     db, tenant_id, cursor=cursor, limit=5
                 )
+            if res.errors or res.stopped:
+                error = res.error or error or "部分内容没有生成向量"
             if res.stopped or not res.next_cursor:
                 break
             cursor = res.next_cursor
             await asyncio.sleep(0.6)
-    except asyncio.CancelledError:
-        raise
     except Exception:
-        logger.exception("Auto-embedding background catchup failed for tenant %s", tenant_id)
-    finally:
-        cur = _EMBED_TASKS.get(tenant_id)
-        if cur is asyncio.current_task():
-            _EMBED_TASKS.pop(tenant_id, None)
+        logger.exception("Computing the missing vectors of tenant %s failed", tenant_id)
+        error = "处理时出现意外错误"
+    state.error = error
+    if error is None:
+        state.failures, state.retry_at = 0, None
+    else:
+        state.retry_at = utcnow() + EMBED_RETRY[min(state.failures, len(EMBED_RETRY) - 1)]
+        state.failures += 1
+
+
+async def _embed_regularly() -> None:
+    """Covers what a save, a change of the model or a stopped server left without vectors."""
+    while True:
+        try:
+            await _embed_due_accounts()
+        except Exception:
+            logger.exception("Looking for missing vectors failed")
+        await asyncio.sleep(EMBED_CHECK_SECONDS)
+
+
+async def _embed_due_accounts() -> None:
+    async with database.AsyncSessionLocal() as db:
+        tenant_ids = list(
+            await db.scalars(
+                select(EmbeddingModel.tenant_id).where(
+                    EmbeddingModel.is_active.is_(True), EmbeddingModel.deleted_at.is_(None)
+                )
+            )
+        )
+        for tenant_id in tenant_ids:
+            state = _EMBED_STATES.get(tenant_id) or _EmbedState()
+            if state.running or (state.retry_at is not None and state.retry_at > utcnow()):
+                continue
+            # Items that were just saved are being computed already.
+            if any(embedding_queue.queued_ids(tenant_id, kind) for kind in ("note", "memory")):
+                continue
+            if not await embedding_service.is_auto_embedding_enabled(db, tenant_id):
+                continue
+            overview = await embedding_service.get_embedding_overview(db, tenant_id)
+            if overview.indexed_count < overview.indexable_count:
+                _start_embedding(tenant_id, state, manual=False)
+            else:
+                _EMBED_STATES.pop(tenant_id, None)
 
 
 async def _run_wiki_queue(tenant_id: str, st: _WikiWorkerState) -> None:
@@ -380,15 +443,17 @@ async def run_automation_workers():
     _ORGANIZE_WAKE = asyncio.Event()
     _CATCHUP_TASK = asyncio.create_task(_catch_up_after_start())
     organize_task = asyncio.create_task(_organize_regularly(_ORGANIZE_WAKE))
+    embed_task = asyncio.create_task(_embed_regularly())
     try:
         yield
     finally:
         _WORKERS_ACTIVE = False
-        tasks = [_CATCHUP_TASK, organize_task, *(st.task for st in _WIKI_STATES.values() if st.task is not None)]
+        tasks = [_CATCHUP_TASK, organize_task, embed_task, *(st.task for st in _WIKI_STATES.values() if st.task is not None)]
         for task in tasks:
             task.cancel()
-        for tid in list(_EMBED_TASKS.keys()):
+        embed_tasks = [st.task for st in _EMBED_STATES.values() if st.task is not None]
+        for tid in list(_EMBED_STATES):
             stop_tenant_embedding_worker(tid)
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, *embed_tasks, return_exceptions=True)
         _WIKI_STATES.clear()
         _CATCHUP_TASK = _ORGANIZE_WAKE = None

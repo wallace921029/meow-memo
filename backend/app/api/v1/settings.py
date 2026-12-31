@@ -41,6 +41,7 @@ from app.services import llm as llm_service
 from app.services import mcp_keys as mcp_keys_service
 from app.services import web_search as web_search_service
 from app.services.audit import ActorContext
+from app.services.wiki_worker import start_embedding_catchup, stop_tenant_embedding_worker
 
 router = APIRouter(tags=["settings"])
 
@@ -63,7 +64,10 @@ async def create_embedding_model(
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> EmbeddingModelOut:
-    return await embedding_service.create_embedding_model(db, actor, payload)
+    model = await embedding_service.create_embedding_model(db, actor, payload)
+    if model.is_active:
+        start_embedding_catchup(actor.tenant_id)
+    return model
 
 
 @router.put("/settings/embedding/models/{model_id}", response_model=EmbeddingModelOut)
@@ -73,7 +77,10 @@ async def update_embedding_model(
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> EmbeddingModelOut:
-    return await embedding_service.update_embedding_model(db, actor, model_id, payload)
+    model = await embedding_service.update_embedding_model(db, actor, model_id, payload)
+    if model.is_active:
+        start_embedding_catchup(actor.tenant_id)
+    return model
 
 
 @router.delete("/settings/embedding/models/{model_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -92,6 +99,11 @@ async def use_embedding_model(
     db: AsyncSession = Depends(get_db),
 ) -> EmbeddingOverviewOut:
     await embedding_service.use_embedding_model(db, actor, payload.model_id)
+    if payload.model_id:
+        # The user agreed to the new vectors by choosing the model.
+        start_embedding_catchup(actor.tenant_id, manual=True)
+    else:
+        stop_tenant_embedding_worker(actor.tenant_id)
     return await embedding_service.get_embedding_overview(db, actor.tenant_id)
 
 
@@ -119,6 +131,12 @@ async def get_embedding_progress(
         queued_ids=[i for i in payload.ids if i in queued],
         indexed_ids=[i for i in payload.ids if i in indexed and i not in queued],
     )
+
+
+@router.post("/settings/embedding/catch-up", status_code=status.HTTP_204_NO_CONTENT)
+async def compute_missing_embeddings(actor: ActorContext = Depends(get_current_actor)) -> None:
+    """Goes on in the background. The progress is part of the automation status."""
+    start_embedding_catchup(actor.tenant_id, manual=True)
 
 
 @router.post("/settings/embedding/reindex", response_model=ReindexResponse)
