@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
   type KeyboardEvent,
   type MutableRefObject,
 } from "react";
@@ -41,6 +42,12 @@ import {
 } from "lucide-react";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
 import { useStableHandlers } from "@/hooks/use-stable-handlers";
+import {
+  renumberAfterDeletion,
+  renumberAfterInsertion,
+  trackClearedItem,
+  type ClearedItem,
+} from "@/lib/ordered-list";
 
 interface SlashCommand {
   id: string;
@@ -614,6 +621,28 @@ function isSameLayout(a: LineLayout, b: LineLayout): boolean {
   );
 }
 
+/** Changes the text as if it was typed, since setting `value` would empty the undo history. */
+function replaceKeepingUndo(textarea: HTMLTextAreaElement, next: string, caret: number) {
+  const current = textarea.value;
+  let start = 0;
+  while (start < next.length && current[start] === next[start]) start++;
+  let end = 0;
+  while (
+    end < Math.min(current.length, next.length) - start &&
+    current[current.length - 1 - end] === next[next.length - 1 - end]
+  ) {
+    end++;
+  }
+  const { scrollTop } = textarea;
+  const inserted = next.slice(start, next.length - end);
+  textarea.setSelectionRange(start, current.length - end);
+  document.execCommand(inserted ? "insertText" : "delete", false, inserted);
+  if (textarea.value !== next) textarea.value = next;
+  textarea.setSelectionRange(caret, caret);
+  // The command scrolls to the end of what it changed.
+  textarea.scrollTop = scrollTop;
+}
+
 function detectSlashTrigger(text: string, caret: number): { startIndex: number; query: string } | null {
   const before = text.slice(0, caret);
   const lastNewline = before.lastIndexOf("\n");
@@ -760,6 +789,8 @@ export function MarkdownSlashEditor({
   const [scrollTop, setScrollTop] = useState<number>(0);
   const [lineLayout, setLineLayout] = useState<LineLayout>({ heights: [], tops: [] });
   const lineHeightCacheRef = useRef<LineHeightCache>({ key: "", heights: new Map() });
+  const clearedItemRef = useRef<ClearedItem | null>(null);
+  const renumberingRef = useRef(false);
   const [resizeTick, setResizeTick] = useState(0);
 
   const lines = useMemo(() => splitLinesWithOffsets(value), [value]);
@@ -1056,7 +1087,10 @@ export function MarkdownSlashEditor({
         demoLabel = t("editor.nextOrderedItem", { n: nextNum });
       }
       const insertText = prefix + demoLabel;
-      const nextText = value.slice(0, line.end) + insertText + value.slice(line.end);
+      const nextText = renumberAfterInsertion(
+        value.slice(0, line.end) + insertText + value.slice(line.end),
+        lineIdx + 1,
+      );
       setBlockMenu(null);
       const selStart = line.end + prefix.length;
       applyEditAndCaret(nextText, selStart, selStart + demoLabel.length);
@@ -1291,7 +1325,10 @@ export function MarkdownSlashEditor({
         } else {
           const nextNum = Number(olMatch[2]) + 1;
           const prefix = `\n${olMatch[1]}${nextNum}${olMatch[3]}`;
-          const nextText = value.slice(0, selStart) + prefix + value.slice(selStart);
+          const nextText = renumberAfterInsertion(
+            value.slice(0, selStart) + prefix + value.slice(selStart),
+            curLine.index + 1,
+          );
           applyEditAndCaret(nextText, selStart + prefix.length);
         }
         return;
@@ -1407,6 +1444,29 @@ export function MarkdownSlashEditor({
       setBlockMenu({ lineIndex, kind, top: Math.min(Math.max(8, top), maxTop) });
     },
   });
+
+  const handleInput = (e: ChangeEvent<HTMLTextAreaElement>) => {
+    // The input event of our own renumbering below.
+    if (renumberingRef.current) return;
+    const ta = e.currentTarget;
+    const { inputType = "", isComposing } = e.nativeEvent as InputEvent;
+    const caret = ta.selectionStart;
+    let next = ta.value;
+    const deleted =
+      inputType.startsWith("delete") && inputType !== "deleteByDrag" && !isComposing;
+    if (deleted) {
+      const renumbered = renumberAfterDeletion(value, next, caret, clearedItemRef.current);
+      clearedItemRef.current = trackClearedItem(value, next, caret, clearedItemRef.current);
+      if (renumbered !== next) {
+        renumberingRef.current = true;
+        replaceKeepingUndo(ta, renumbered, caret);
+        renumberingRef.current = false;
+        next = renumbered;
+      }
+    }
+    onChange(next);
+    updateSlashDetection(next, caret);
+  };
 
   const blockMenuTable = useMemo(() => {
     if (!blockMenu || blockMenu.kind !== "table") return null;
@@ -1606,11 +1666,7 @@ export function MarkdownSlashEditor({
             event.preventDefault();
             onFiles?.(event.dataTransfer.files);
           }}
-          onChange={(e) => {
-            const next = e.target.value;
-            onChange(next);
-            updateSlashDetection(next, e.target.selectionStart);
-          }}
+          onChange={handleInput}
           onKeyDown={handleKeyDown}
           onKeyUp={(e) => setCaretPos(e.currentTarget.selectionStart)}
           onClick={(e) => {
