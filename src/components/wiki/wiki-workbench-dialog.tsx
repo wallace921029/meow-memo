@@ -1,15 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import {
   AlertTriangle,
   Bot,
   Check,
   CheckCircle2,
   Copy,
-  FilePlus2,
   LoaderCircle,
   MessageSquareText,
   MoreHorizontal,
@@ -21,7 +18,6 @@ import {
   Stethoscope,
 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
-import { preprocessWikilinks, WIKI_KB_SCHEME, WIKI_NOTE_SCHEME } from "@/lib/wikilinks";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -49,10 +45,12 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
+import { WikiAskPanel } from "@/components/wiki/wiki-ask-panel";
 import {
   KnowledgeBaseDocPicker,
   NoteTreePicker,
 } from "@/components/wiki/wiki-source-picker";
+import { useWikiAsk } from "@/hooks/use-wiki-ask";
 import type {
   KnowledgeBase,
   KnowledgeDocument,
@@ -63,7 +61,6 @@ import type {
   WikiCompileResult,
   WikiConfig,
   WikiLintReport,
-  WikiQueryResult,
 } from "@/types/api";
 
 type TabId = "compile" | "query" | "lint" | "config";
@@ -119,11 +116,7 @@ export function WikiWorkbenchDialog({
   const compileAbortRef = useRef<AbortController | null>(null);
 
   // Query state
-  const [question, setQuestion] = useState("");
-  const [querying, setQuerying] = useState(false);
-  const [queryResult, setQueryResult] = useState<WikiQueryResult | null>(null);
-  const [saveTitle, setSaveTitle] = useState("");
-  const [savingAnswer, setSavingAnswer] = useState(false);
+  const wikiAsk = useWikiAsk();
 
   // Lint state
   const [lintReport, setLintReport] = useState<WikiLintReport | null>(null);
@@ -277,41 +270,6 @@ export function WikiWorkbenchDialog({
       compileAbortRef.current = null;
       setCompiling(false);
       setCompileProgress(null);
-    }
-  };
-
-  const handleQuery = async () => {
-    if (!question.trim()) return;
-    setQuerying(true);
-    setQueryResult(null);
-    try {
-      const { data } = await api.post<WikiQueryResult>("/wiki/query", {
-        question: question.trim(),
-      });
-      setQueryResult(data);
-      setSaveTitle(data.suggested_title);
-    } catch (err) {
-      toast.add({ title: getApiError(err), type: "error" });
-    } finally {
-      setQuerying(false);
-    }
-  };
-
-  const handleSaveAnswer = async () => {
-    if (!queryResult || !saveTitle.trim()) return;
-    setSavingAnswer(true);
-    try {
-      const { data } = await api.post<Note>("/wiki/save-answer", {
-        title: saveTitle.trim(),
-        content: queryResult.answer,
-      });
-      toast.add({ title: t("wiki.savedToWiki"), type: "success" });
-      onWikiMutated?.();
-      jumpToNote(data.id);
-    } catch (err) {
-      toast.add({ title: getApiError(err), type: "error" });
-    } finally {
-      setSavingAnswer(false);
     }
   };
 
@@ -568,104 +526,17 @@ export function WikiWorkbenchDialog({
 
           {/* TAB 2: QUERY & FILE BACK */}
           {tab === "query" && (
-            <div className="space-y-4">
-              <div className="flex gap-2">
-                <Input
-                  autoFocus
-                  className="h-10 flex-1 rounded-xl bg-secondary"
-                  placeholder={t("wiki.queryPlaceholder")}
-                  value={question}
-                  onChange={(e) => setQuestion(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault();
-                      void handleQuery();
-                    }
-                  }}
-                />
-                <Button
-                  className="h-10 shrink-0 rounded-xl"
-                  disabled={querying || !question.trim() || !config?.has_active_llm}
-                  onClick={() => void handleQuery()}
-                >
-                  {querying ? (
-                    <LoaderCircle className="size-4 animate-spin" />
-                  ) : (
-                    <MessageSquareText className="size-4" />
-                  )}
-                  {querying ? t("wiki.querying") : t("wiki.queryAction")}
-                </Button>
-              </div>
-
-              {queryResult && (
-                <div className="space-y-4 rounded-2xl border border-border/70 bg-card/70 p-4">
-                  <div className="prose prose-sm dark:prose-invert max-w-none text-xs leading-relaxed">
-                    <ReactMarkdown
-                      remarkPlugins={[remarkGfm]}
-                      components={{
-                        a: ({ href, children }) => {
-                          if (href?.startsWith(WIKI_KB_SCHEME)) {
-                            const ref = decodeURIComponent(href.slice(WIKI_KB_SCHEME.length));
-                            const matched = queryResult.cited_documents.find(
-                              (d) => d.document_id === ref || d.title === ref,
-                            );
-                            return (
-                              <button
-                                type="button"
-                                onClick={() => matched && jumpToKb(matched.document_id)}
-                                className="mx-0.5 inline-flex items-center rounded-md border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-[11px] font-medium text-cyan-700 hover:bg-cyan-500/20 dark:text-cyan-300"
-                              >
-                                {children}
-                              </button>
-                            );
-                          }
-                          if (href?.startsWith(WIKI_NOTE_SCHEME)) {
-                            const ref = decodeURIComponent(href.slice(WIKI_NOTE_SCHEME.length));
-                            const matched = queryResult.cited_notes.find(
-                              (n) => n.note_id === ref || n.title === ref,
-                            );
-                            return (
-                              <button
-                                type="button"
-                                onClick={() => matched && jumpToNote(matched.note_id)}
-                                className="mx-0.5 inline-flex items-center rounded-md border border-violet-500/35 bg-violet-500/10 px-1.5 py-0.5 text-[11px] font-medium text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
-                              >
-                                {children}
-                              </button>
-                            );
-                          }
-                          return (
-                            <a href={href} target="_blank" rel="noreferrer">
-                              {children}
-                            </a>
-                          );
-                        },
-                      }}
-                    >
-                      {preprocessWikilinks(queryResult.answer)}
-                    </ReactMarkdown>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
-                    <Input
-                      className="h-8.5 min-w-48 flex-1 rounded-xl bg-secondary text-xs"
-                      value={saveTitle}
-                      onChange={(e) => setSaveTitle(e.target.value)}
-                      placeholder={t("wiki.suggestedTitle")}
-                    />
-                    <Button
-                      size="sm"
-                      className="h-8.5 rounded-xl text-xs"
-                      disabled={savingAnswer || !saveTitle.trim()}
-                      onClick={() => void handleSaveAnswer()}
-                    >
-                      <FilePlus2 className="size-3.5" />
-                      {savingAnswer ? t("wiki.savingToWiki") : t("wiki.saveToWiki")}
-                    </Button>
-                  </div>
-                </div>
-              )}
-            </div>
+            <WikiAskPanel
+              autoFocus
+              ask={wikiAsk}
+              config={config}
+              openNote={jumpToNote}
+              openDocument={jumpToKb}
+              saved={(note) => {
+                onWikiMutated?.();
+                jumpToNote(note.id);
+              }}
+            />
           )}
 
           {/* TAB 3: LINT */}

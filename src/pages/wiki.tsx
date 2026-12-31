@@ -11,7 +11,6 @@ import {
   Bot,
   Download,
   FilePenLine,
-  FilePlus2,
   FolderInput,
   History,
   List,
@@ -33,7 +32,12 @@ import {
 import { api, getApiError } from "@/lib/api";
 import { downloadNote } from "@/lib/export-note";
 import { parseFrontmatter, replaceFrontmatterBody } from "@/lib/frontmatter";
-import { preprocessWikilinks, WIKI_KB_SCHEME, WIKI_NOTE_SCHEME } from "@/lib/wikilinks";
+import {
+  preprocessWikilinks,
+  WIKI_KB_SCHEME,
+  WIKI_NOTE_SCHEME,
+  wikilinkUrlTransform,
+} from "@/lib/wikilinks";
 import {
   isWikiSystemPage,
   NO_TOPICS,
@@ -45,6 +49,7 @@ import {
 import { useIsMobile } from "@/hooks/use-mobile";
 import { markIndexed, useEmbeddingProgress } from "@/hooks/use-embedding-progress";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
+import { useWikiAsk } from "@/hooks/use-wiki-ask";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
 import { useHideMobileDock } from "@/components/layout/shell-sidebar-context";
 import { MarkdownSlashEditor } from "@/components/notes/markdown-slash-editor";
@@ -62,6 +67,7 @@ import {
   OrganizeTopicsDialog,
   RenameTopicDialog,
 } from "@/components/wiki/wiki-topic-dialogs";
+import { WikiAskPanel } from "@/components/wiki/wiki-ask-panel";
 import { WikiWorkbenchDialog } from "@/components/wiki/wiki-workbench-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -86,7 +92,6 @@ import type {
   NoteLinksResponse,
   NoteSummary,
   WikiConfig,
-  WikiQueryResult,
 } from "@/types/api";
 
 type WikiPageRef = Pick<Note, "id" | "title" | "is_shared" | "group_id">;
@@ -145,11 +150,7 @@ export default function WikiPage() {
   const bodyInput = useRef<HTMLTextAreaElement>(null);
 
   // Inline Q&A home state
-  const [question, setQuestion] = useState("");
-  const [querying, setQuerying] = useState(false);
-  const [queryResult, setQueryResult] = useState<WikiQueryResult | null>(null);
-  const [saveTitle, setSaveTitle] = useState("");
-  const [savingAnswer, setSavingAnswer] = useState(false);
+  const wikiAsk = useWikiAsk();
 
   // Modals
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
@@ -465,39 +466,9 @@ export default function WikiPage() {
     });
   };
 
-  const handleQuery = async () => {
-    if (!question.trim() || querying) return;
-    setQuerying(true);
-    setQueryResult(null);
-    try {
-      const { data } = await api.post<WikiQueryResult>("/wiki/query", {
-        question: question.trim(),
-      });
-      setQueryResult(data);
-      setSaveTitle(data.suggested_title);
-    } catch (err) {
-      toast.add({ title: getApiError(err), type: "error" });
-    } finally {
-      setQuerying(false);
-    }
-  };
-
-  const handleSaveAnswer = async () => {
-    if (!queryResult || !saveTitle.trim() || savingAnswer) return;
-    setSavingAnswer(true);
-    try {
-      const { data } = await api.post<Note>("/wiki/save-answer", {
-        title: saveTitle.trim(),
-        content: queryResult.answer,
-      });
-      toast.add({ title: t("wiki.savedToWiki"), type: "success" });
-      await loadWorkspace();
-      selectPage(data.id);
-    } catch (err) {
-      toast.add({ title: getApiError(err), type: "error" });
-    } finally {
-      setSavingAnswer(false);
-    }
+  const handleAnswerSaved = async (note: Note) => {
+    await loadWorkspace();
+    selectPage(note.id);
   };
 
   const editPage = (id: string) => {
@@ -826,107 +797,13 @@ export default function WikiPage() {
                   <h2 className="text-base font-semibold tracking-tight">{t("wiki.title")}</h2>
                   <p className="mt-0.5 text-xs text-muted-foreground">{t("wiki.subtitle")}</p>
                 </div>
-                <div className="flex gap-2">
-                  <Input
-                    className="h-10.5 flex-1 rounded-2xl bg-background/85 text-sm"
-                    placeholder={t("wiki.queryPlaceholder")}
-                    value={question}
-                    onChange={(e) => setQuestion(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        void handleQuery();
-                      }
-                    }}
-                  />
-                  <Button
-                    className="h-10.5 shrink-0 rounded-2xl px-4"
-                    disabled={querying || !question.trim() || !config?.has_active_llm}
-                    onClick={() => void handleQuery()}
-                  >
-                    {querying ? (
-                      <LoaderCircle className="size-4 animate-spin" />
-                    ) : (
-                      <Sparkles className="size-4" />
-                    )}
-                    <span className="hidden sm:inline">
-                      {querying ? t("wiki.querying") : t("wiki.queryAction")}
-                    </span>
-                  </Button>
-                </div>
-
-                {queryResult && (
-                  <div className="space-y-4 rounded-2xl border border-border/70 bg-background/80 p-4">
-                    <div className="prose prose-sm dark:prose-invert max-w-none text-xs leading-relaxed">
-                      <ReactMarkdown
-                        remarkPlugins={[remarkGfm]}
-                        components={{
-                          a: ({ href, children }) => {
-                            if (href?.startsWith(WIKI_KB_SCHEME)) {
-                              const ref = decodeURIComponent(href.slice(WIKI_KB_SCHEME.length));
-                              const matched = queryResult.cited_documents.find(
-                                (d) => d.document_id === ref || d.title === ref,
-                              );
-                              return (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    navigate(`/knowledge/${matched?.document_id ?? ref}`)
-                                  }
-                                  className="mx-0.5 inline-flex items-center rounded-md border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-[11px] font-medium text-cyan-700 hover:bg-cyan-500/20 dark:text-cyan-300"
-                                >
-                                  {children}
-                                </button>
-                              );
-                            }
-                            if (href?.startsWith(WIKI_NOTE_SCHEME)) {
-                              const ref = decodeURIComponent(href.slice(WIKI_NOTE_SCHEME.length));
-                              const matched = queryResult.cited_notes.find(
-                                (n) => n.note_id === ref || n.title === ref,
-                              );
-                              return (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    matched ? jumpToTargetNote(matched.note_id) : openWikilinkNote(ref)
-                                  }
-                                  className="mx-0.5 inline-flex items-center rounded-md border border-violet-500/35 bg-violet-500/10 px-1.5 py-0.5 text-[11px] font-medium text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
-                                >
-                                  {children}
-                                </button>
-                              );
-                            }
-                            return (
-                              <a href={href} target="_blank" rel="noreferrer">
-                                {children}
-                              </a>
-                            );
-                          },
-                        }}
-                      >
-                        {preprocessWikilinks(queryResult.answer)}
-                      </ReactMarkdown>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
-                      <Input
-                        className="h-8.5 min-w-44 flex-1 rounded-xl bg-secondary text-xs"
-                        value={saveTitle}
-                        onChange={(e) => setSaveTitle(e.target.value)}
-                        placeholder={t("wiki.suggestedTitle")}
-                      />
-                      <Button
-                        size="sm"
-                        className="h-8.5 rounded-xl text-xs"
-                        disabled={savingAnswer || !saveTitle.trim()}
-                        onClick={() => void handleSaveAnswer()}
-                      >
-                        <FilePlus2 className="size-3.5" />
-                        {savingAnswer ? t("wiki.savingToWiki") : t("wiki.saveToWiki")}
-                      </Button>
-                    </div>
-                  </div>
-                )}
+                <WikiAskPanel
+                  ask={wikiAsk}
+                  config={config}
+                  openNote={jumpToTargetNote}
+                  openDocument={(id) => navigate(`/knowledge/${id}`)}
+                  saved={(note) => void handleAnswerSaved(note)}
+                />
               </div>
 
               {/* Stats & Quick Actions Strip */}
@@ -1164,6 +1041,7 @@ export default function WikiPage() {
               <div className="mx-auto max-w-3xl">
                 <ReactMarkdown
                   remarkPlugins={[remarkGfm, remarkFrontmatter]}
+                  urlTransform={wikilinkUrlTransform}
                   components={{
                     a: ({ href, children, ...props }) => {
                       if (href?.startsWith(WIKI_NOTE_SCHEME)) {

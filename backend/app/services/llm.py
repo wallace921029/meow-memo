@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -50,6 +52,36 @@ class LlmTarget:
     api_key: str | None
     model: str
     public_only: bool
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ChatReply:
+    text: str
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    # What the next request has to contain so that the model knows its own calls.
+    message: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class WebSource:
+    url: str
+    title: str
+    excerpt: str = ""
+
+
+class LlmRequestError(HTTPException):
+    """The provider refused a request. `provider_status` is the status it answered with."""
+
+    def __init__(self, detail: str, provider_status: int) -> None:
+        super().__init__(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
+        self.provider_status = provider_status
 
 
 def _mask_key(raw: str | None) -> str | None:
@@ -273,16 +305,19 @@ async def use_llm_model(db: AsyncSession, actor: ActorContext, model_id: str | N
     await db.commit()
 
 
-async def _call_chat_completions(
+async def _request_completion(
     target: LlmTarget,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     json_mode: bool = False,
     temperature: float = 0.2,
     top_p: float | None = None,
     max_tokens: int = 4096,
     timeout_seconds: float = 120.0,
-) -> str:
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The message the model answered with, and the whole response."""
     endpoint = f"{target.base_url.rstrip('/')}/chat/completions"
     headers: dict[str, str] = {"Content-Type": "application/json"}
     if target.api_key:
@@ -298,6 +333,10 @@ async def _call_chat_completions(
         body["top_p"] = top_p
     if json_mode:
         body["response_format"] = {"type": "json_object"}
+    if tools:
+        body["tools"] = tools
+        if tool_choice:
+            body["tool_choice"] = tool_choice
 
     req_url = endpoint
     extra_kwargs: dict[str, Any] = {}
@@ -341,25 +380,33 @@ async def _call_chat_completions(
                     err_msg = err_obj[:300]
         except Exception:
             pass
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"大模型接口返回错误 ({resp.status_code})：{err_msg}",
-        )
+        raise LlmRequestError(f"大模型接口返回错误 ({resp.status_code})：{err_msg}", resp.status_code)
 
     try:
         data = resp.json()
-        choices = data.get("choices") or []
-        content = choices[0]["message"]["content"]
-        if isinstance(content, list):
-            content = "".join(
-                part.get("text", "") for part in content if isinstance(part, dict)
-            )
-        return str(content or "").strip()
+        message = data["choices"][0]["message"]
+        if not isinstance(message, dict):
+            raise TypeError("message is not an object")
+        return message, data
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"大模型返回格式无法解析：{exc}",
         ) from exc
+
+
+def _message_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(part.get("text") or "" for part in content if isinstance(part, dict))
+    return str(content or "").strip()
+
+
+async def _call_chat_completions(
+    target: LlmTarget, messages: list[dict[str, str]], **options: Any
+) -> str:
+    message, _ = await _request_completion(target, messages, **options)
+    return _message_text(message)
 
 
 async def test_llm_model(
@@ -547,6 +594,31 @@ async def fetch_remote_llm_models(
     return LlmRemoteModelsResponse(ok=True, models=[item for _, item in parsed[:600]])
 
 
+async def _active_target(
+    db: AsyncSession, tenant_id: str, *, temperature: float, max_tokens: int
+) -> tuple[LlmModel, LlmTarget, dict[str, Any]]:
+    """The model in use, where to reach it, and its settings for a request."""
+    row = await get_active_llm_model(db, tenant_id)
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="尚未启用内置 AI 大模型，请先前往「设置 → AI 大模型」添加并启用一个模型",
+        )
+    target = LlmTarget(
+        base_url=row.base_url,
+        api_key=decrypt_secret(row.api_key_encrypted) if row.api_key_encrypted else None,
+        model=row.model,
+        public_only=row.provider == "custom" and not await _is_superadmin(db, tenant_id),
+    )
+    options = {
+        "temperature": row.temperature if row.temperature is not None else temperature,
+        "top_p": row.top_p,
+        "max_tokens": row.max_tokens if row.max_tokens is not None else max_tokens,
+        "timeout_seconds": float(row.timeout_seconds) if row.timeout_seconds is not None else 120.0,
+    }
+    return row, target, options
+
+
 async def chat_completion(
     db: AsyncSession,
     tenant_id: str,
@@ -556,26 +628,136 @@ async def chat_completion(
     temperature: float = 0.2,
     max_tokens: int = 4096,
 ) -> str:
-    row = await get_active_llm_model(db, tenant_id)
-    if row is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="尚未启用内置 AI 大模型，请先前往「设置 → AI 大模型」添加并启用一个模型",
+    _, target, options = await _active_target(
+        db, tenant_id, temperature=temperature, max_tokens=max_tokens
+    )
+    return await _call_chat_completions(target, messages, json_mode=json_mode, **options)
+
+
+# Models that reason expect to get their thoughts back together with their calls.
+_REPLY_FIELDS = ("content", "reasoning", "reasoning_content", "reasoning_details")
+
+
+def _read_tool_calls(message: dict[str, Any]) -> list[ToolCall]:
+    calls: list[ToolCall] = []
+    for index, raw in enumerate(message.get("tool_calls") or []):
+        function = raw.get("function") if isinstance(raw, dict) else None
+        if not isinstance(function, dict) or not function.get("name"):
+            continue
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                arguments = None
+        calls.append(
+            ToolCall(
+                id=str(raw.get("id") or f"call_{index}"),
+                name=str(function["name"]),
+                # The tool then says which argument is missing, and the model can try again.
+                arguments=arguments if isinstance(arguments, dict) else {},
+            )
         )
-    api_key = decrypt_secret(row.api_key_encrypted) if row.api_key_encrypted else None
-    public_only = row.provider == "custom" and not await _is_superadmin(db, tenant_id)
-    target = LlmTarget(
-        base_url=row.base_url,
-        api_key=api_key,
-        model=row.model,
-        public_only=public_only,
+    return calls
+
+
+async def chat_with_tools(
+    db: AsyncSession,
+    tenant_id: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    *,
+    tool_choice: str = "auto",
+    temperature: float = 0.2,
+    max_tokens: int = 4096,
+) -> ChatReply:
+    """One turn of the model, which either answers or asks for tools."""
+    _, target, options = await _active_target(
+        db, tenant_id, temperature=temperature, max_tokens=max_tokens
     )
-    return await _call_chat_completions(
+    # Nothing was written. Ends the transaction, so that none stays open during the request.
+    await db.commit()
+    message, _ = await _request_completion(
+        target, messages, tools=tools, tool_choice=tool_choice, **options
+    )
+    calls = _read_tool_calls(message)
+    sent_back: dict[str, Any] = {"role": "assistant", "content": message.get("content") or ""}
+    sent_back |= {key: message[key] for key in _REPLY_FIELDS if message.get(key)}
+    if calls:
+        sent_back["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.name,
+                    "arguments": json.dumps(call.arguments, ensure_ascii=False),
+                },
+            }
+            for call in calls
+        ]
+    return ChatReply(text=_message_text(message), tool_calls=calls, message=sent_back)
+
+
+# --- Web search --------------------------------------------------------------
+
+WEB_SEARCH_RESULTS = 5
+_LINK = re.compile(r"\[([^\[\]\n]{1,200})\]\((https?://[^\s()]+)\)")
+
+
+def supports_web_search(row: LlmModel | None) -> bool:
+    """Only OpenRouter searches the web for any of its models, with the key that is there."""
+    return row is not None and row.provider == "openrouter"
+
+
+def _read_web_sources(message: dict[str, Any], response: dict[str, Any]) -> list[WebSource]:
+    sources: dict[str, WebSource] = {}
+    for note in message.get("annotations") or []:
+        kind = note.get("type") if isinstance(note, dict) else None
+        found = note.get(kind) if kind in ("url_citation", "web_search_citation") else None
+        if isinstance(found, dict) and str(found.get("url") or "").startswith("http"):
+            url = str(found["url"])
+            excerpt = str(found.get("content") or found.get("cited_text") or "")
+            sources.setdefault(url, WebSource(url, str(found.get("title") or url), excerpt))
+    usage = response.get("usage") or {}
+    details = usage.get("server_tool_use_details") or usage.get("server_tool_use") or {}
+    if not sources and details.get("web_search_requests"):
+        # The links are only trusted if there was a search. Otherwise they may be made up.
+        for title, url in _LINK.findall(_message_text(message)):
+            sources.setdefault(url, WebSource(url, title))
+    return list(sources.values())
+
+
+async def search_web(db: AsyncSession, tenant_id: str, query: str) -> tuple[str, list[WebSource]]:
+    """What the web says about `query`, and the pages this comes from.
+
+    A request of its own, which holds nothing but the query: no notes leave with it.
+    """
+    row, target, options = await _active_target(db, tenant_id, temperature=0.2, max_tokens=2048)
+    if not supports_web_search(row):
+        raise HTTPException(status_code=400, detail="联网搜索目前只支持 OpenRouter 的模型")
+    await db.commit()
+    message, response = await _request_completion(
         target,
-        messages,
-        json_mode=json_mode,
-        temperature=row.temperature if row.temperature is not None else temperature,
-        top_p=row.top_p,
-        max_tokens=row.max_tokens if row.max_tokens is not None else max_tokens,
-        timeout_seconds=float(row.timeout_seconds) if row.timeout_seconds is not None else 120.0,
+        [
+            {
+                "role": "system",
+                "content": (
+                    "你是联网搜索助手。先调用一次搜索工具，再用要点列出与查询直接相关的事实，"
+                    "每一点后面用 `[网页标题](网址)` 注明来源。没有搜到就说明没有搜到，不要凭记忆回答。"
+                ),
+            },
+            {"role": "user", "content": query},
+        ],
+        tools=[
+            {
+                "type": "openrouter:web_search",
+                "parameters": {
+                    "max_results": WEB_SEARCH_RESULTS,
+                    "max_uses": 2,
+                    "max_total_results": WEB_SEARCH_RESULTS * 2,
+                },
+            }
+        ],
+        **options,
     )
+    return _message_text(message), _read_web_sources(message, response)

@@ -1,0 +1,432 @@
+import { memo, useEffect, useRef, useState, type ComponentType } from "react";
+import { useTranslation } from "react-i18next";
+import ReactMarkdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import {
+  Check,
+  ChevronRight,
+  FilePlus2,
+  FileText,
+  Globe,
+  Link2,
+  LoaderCircle,
+  MessageSquarePlus,
+  NotebookText,
+  Search,
+  Sparkles,
+  Square,
+  TriangleAlert,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import { Input } from "@/components/ui/input";
+import { SimpleTooltip } from "@/components/ui/simple-tooltip";
+import { toast } from "@/components/ui/toast";
+import { useStableHandlers } from "@/hooks/use-stable-handlers";
+import type { WikiAsk, WikiAskTurn } from "@/hooks/use-wiki-ask";
+import { api, getApiError } from "@/lib/api";
+import { cn } from "@/lib/utils";
+import {
+  preprocessWikilinks,
+  WIKI_KB_SCHEME,
+  WIKI_NOTE_SCHEME,
+  wikilinkUrlTransform,
+} from "@/lib/wikilinks";
+import type { Note, WikiConfig, WikiQueryResult, WikiQueryStep } from "@/types/api";
+
+type SourceActions = {
+  openNote: (noteId: string) => void;
+  openDocument: (documentId: string) => void;
+  /** The answer became an entry of the Wiki. */
+  saved: (note: Note) => void;
+};
+
+interface WikiAskPanelProps extends SourceActions {
+  ask: WikiAsk;
+  config: WikiConfig | null;
+  autoFocus?: boolean;
+}
+
+const STEP_ICONS: Record<WikiQueryStep["kind"], ComponentType<{ className?: string }>> = {
+  search: Search,
+  note: NotebookText,
+  document: FileText,
+  links: Link2,
+  web_search: Globe,
+  web_page: Globe,
+};
+
+/** Input, answers and follow-up questions, for the Wiki page and the workbench. */
+export function WikiAskPanel({ ask, config, autoFocus, ...actions }: WikiAskPanelProps) {
+  const { t } = useTranslation();
+  const handlers = useStableHandlers<SourceActions>(actions);
+  const lastTurn = useRef<HTMLDivElement>(null);
+  const lastId = ask.turns.at(-1)?.id;
+  const shownId = useRef(lastId);
+
+  useEffect(() => {
+    // A follow-up is asked at the end of a long answer. Its own answer begins at the top.
+    if (lastId !== undefined && lastId !== shownId.current && ask.turns.length > 1) {
+      lastTurn.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+    }
+    shownId.current = lastId;
+  }, [lastId, ask.turns.length]);
+
+  const canSearchWeb = Boolean(config?.supports_web_search);
+
+  return (
+    <div className="space-y-4">
+      {ask.turns.map((turn, index) => {
+        const last = index === ask.turns.length - 1;
+        return (
+          <div key={turn.id} ref={last ? lastTurn : undefined} className="scroll-mt-4">
+            <Turn turn={turn} last={last} handlers={handlers} />
+          </div>
+        );
+      })}
+
+      <div className="space-y-2">
+        <AskInput ask={ask} enabled={Boolean(config?.has_active_llm)} autoFocus={autoFocus} />
+
+        <div className="flex items-center gap-2">
+          <SimpleTooltip content={t(canSearchWeb ? "wiki.webHint" : "wiki.webUnsupported")}>
+            <button
+              type="button"
+              aria-pressed={ask.useWeb && canSearchWeb}
+              // Not `disabled`, or the reason in the tooltip could not be read.
+              aria-disabled={!canSearchWeb || ask.asking}
+              onClick={() => canSearchWeb && !ask.asking && ask.setUseWeb(!ask.useWeb)}
+              className={cn(
+                "inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
+                ask.useWeb && canSearchWeb
+                  ? "border-primary/40 bg-primary/10 text-primary"
+                  : "border-border/70 text-muted-foreground hover:bg-muted/60",
+                !canSearchWeb && "cursor-not-allowed opacity-50 hover:bg-transparent",
+              )}
+            >
+              <Globe className="size-3.5" />
+              {t("wiki.useWeb")}
+            </button>
+          </SimpleTooltip>
+          {ask.turns.length > 0 && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="ml-auto h-8 rounded-xl text-xs text-muted-foreground"
+              onClick={ask.reset}
+            >
+              <MessageSquarePlus className="size-3.5" />
+              {t("wiki.newConversation")}
+            </Button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AskInput({
+  ask,
+  enabled,
+  autoFocus,
+}: {
+  ask: WikiAsk;
+  enabled: boolean;
+  autoFocus?: boolean;
+}) {
+  const { t } = useTranslation();
+  const [text, setText] = useState(ask.readDraft);
+  const canAsk = enabled && !ask.asking && Boolean(text.trim());
+
+  const change = (value: string) => {
+    setText(value);
+    ask.keepDraft(value);
+  };
+  const submit = async () => {
+    if (!canAsk) return;
+    const question = text.trim();
+    setText("");
+    if (!(await ask.ask(question))) setText((prev) => prev || question);
+  };
+
+  return (
+    <div className="flex gap-2">
+      <Input
+        autoFocus={autoFocus}
+        className="h-10.5 min-w-0 flex-1 rounded-2xl bg-background/85 text-sm"
+        placeholder={t(ask.turns.length ? "wiki.followUpPlaceholder" : "wiki.queryPlaceholder")}
+        aria-label={t("wiki.queryAction")}
+        maxLength={2000}
+        value={text}
+        onChange={(e) => change(e.target.value)}
+        onKeyDown={(e) => {
+          // Enter also picks a word of a Chinese input method.
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            void submit();
+          }
+        }}
+      />
+      {ask.asking ? (
+        <Button
+          variant="outline"
+          className="h-10.5 shrink-0 rounded-2xl px-4"
+          aria-label={t("wiki.stopAsking")}
+          onClick={ask.stop}
+        >
+          <Square className="size-3.5 fill-current" />
+          <span className="hidden sm:inline">{t("wiki.stopAsking")}</span>
+        </Button>
+      ) : (
+        <Button
+          className="h-10.5 shrink-0 rounded-2xl px-4"
+          aria-label={t("wiki.queryAction")}
+          disabled={!canAsk}
+          onClick={() => void submit()}
+        >
+          <Sparkles className="size-4" />
+          <span className="hidden sm:inline">{t("wiki.queryAction")}</span>
+        </Button>
+      )}
+    </div>
+  );
+}
+
+const Turn = memo(function Turn({
+  turn,
+  last,
+  handlers,
+}: {
+  turn: WikiAskTurn;
+  last: boolean;
+  handlers: SourceActions;
+}) {
+  const { t } = useTranslation();
+  const { result } = turn;
+  return (
+    <div className="space-y-3 rounded-2xl border border-border/70 bg-background/80 p-4">
+      <p className="text-sm font-semibold break-words">{turn.question}</p>
+      {result ? (
+        <Collapsible>
+          <CollapsibleTrigger className="group/steps flex items-center gap-1 rounded-md text-xs text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50">
+            <ChevronRight className="size-3.5 transition-transform group-data-[panel-open]/steps:rotate-90" />
+            {t("wiki.stepsDone", { total: turn.steps.length })}
+          </CollapsibleTrigger>
+          <CollapsibleContent className="pt-2">
+            <Steps steps={turn.steps} />
+          </CollapsibleContent>
+        </Collapsible>
+      ) : (
+        <div role="status" className="space-y-1.5">
+          <Steps steps={turn.steps} />
+          {turn.steps.every((step) => step.status !== "running") && (
+            <p className="flex items-center gap-2 text-xs text-muted-foreground">
+              <LoaderCircle className="size-3.5 shrink-0 animate-spin" />
+              {t("wiki.thinking")}
+            </p>
+          )}
+        </div>
+      )}
+      {result && (
+        <>
+          {result.single_pass && (
+            <p className="flex items-start gap-1.5 text-xs leading-5 text-amber-700 dark:text-amber-300">
+              <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
+              {t("wiki.singlePass")}
+            </p>
+          )}
+          <Answer result={result} handlers={handlers} />
+          {result.web_sources.length > 0 && (
+            <div className="space-y-1 rounded-xl border border-border/60 bg-muted/30 px-3 py-2 text-xs">
+              <p className="flex items-center gap-1.5 font-medium text-muted-foreground">
+                <Globe className="size-3.5" />
+                {t("wiki.webSources")}
+              </p>
+              {result.web_sources.map((source) => (
+                <a
+                  key={source.url}
+                  href={source.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block truncate text-primary hover:underline"
+                >
+                  {source.title}
+                </a>
+              ))}
+            </div>
+          )}
+          <SaveAnswer result={result} startOpen={last} onSaved={handlers.saved} />
+        </>
+      )}
+    </div>
+  );
+});
+
+function Steps({ steps }: { steps: WikiQueryStep[] }) {
+  const { t } = useTranslation();
+  return (
+    <ul className="space-y-1.5">
+      {steps.map((step) => {
+        const Icon = step.status === "running" ? LoaderCircle : STEP_ICONS[step.kind];
+        return (
+          <li key={step.id} className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Icon
+              className={cn("size-3.5 shrink-0", step.status === "running" && "animate-spin")}
+            />
+            <span className="min-w-0 truncate">
+              {t(`wiki.step.${step.kind}`, { label: step.label })}
+            </span>
+            {step.status === "failed" ? (
+              <span className="shrink-0 text-amber-700 dark:text-amber-300">
+                {t("wiki.stepFailed")}
+              </span>
+            ) : (
+              step.found !== null && (
+                <span className="shrink-0">{t("wiki.stepFound", { total: step.found })}</span>
+              )
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function Answer({ result, handlers }: { result: WikiQueryResult; handlers: SourceActions }) {
+  const chip =
+    "mx-0.5 inline-flex items-center rounded-md border px-1.5 py-0.5 text-xs leading-4.5 font-medium";
+  const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  const components: Components = {
+    a: ({ href, children }) => {
+      if (href?.startsWith(WIKI_KB_SCHEME)) {
+        const ref = decodeURIComponent(href.slice(WIKI_KB_SCHEME.length));
+        const found = result.cited_documents.find(
+          (d) => d.document_id === ref || same(d.title, ref),
+        );
+        // The model may name something that does not exist.
+        if (!found) return <span>{children}</span>;
+        return (
+          <button
+            type="button"
+            onClick={() => handlers.openDocument(found.document_id)}
+            className={`${chip} border-cyan-500/35 bg-cyan-500/10 text-cyan-700 hover:bg-cyan-500/20 dark:text-cyan-300`}
+          >
+            {children}
+          </button>
+        );
+      }
+      if (href?.startsWith(WIKI_NOTE_SCHEME)) {
+        const ref = decodeURIComponent(href.slice(WIKI_NOTE_SCHEME.length));
+        const found = result.cited_notes.find((n) => n.note_id === ref || same(n.title, ref));
+        if (!found) return <span>{children}</span>;
+        return (
+          <button
+            type="button"
+            onClick={() => handlers.openNote(found.note_id)}
+            className={`${chip} border-violet-500/35 bg-violet-500/10 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300`}
+          >
+            {children}
+          </button>
+        );
+      }
+      return (
+        <a href={href} target="_blank" rel="noreferrer">
+          {children}
+        </a>
+      );
+    },
+    // Another site is only contacted by a click: its address could contain parts of the notes.
+    img: ({ src, alt }) =>
+      typeof src === "string" && /^\/(?![/\\])/.test(src) ? <img src={src} alt={alt} /> : alt,
+  };
+  return (
+    <div className="markdown-body text-sm! leading-6.5! break-words [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        urlTransform={wikilinkUrlTransform}
+        components={components}
+      >
+        {preprocessWikilinks(result.answer)}
+      </ReactMarkdown>
+    </div>
+  );
+}
+
+function SaveAnswer({
+  result,
+  startOpen,
+  onSaved,
+}: {
+  result: WikiQueryResult;
+  startOpen: boolean;
+  onSaved: (note: Note) => void;
+}) {
+  const { t } = useTranslation();
+  const [title, setTitle] = useState(result.suggested_title);
+  const [opened, setOpened] = useState(false);
+  const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
+
+  const save = async () => {
+    if (!title.trim() || state !== "idle") return;
+    setState("saving");
+    try {
+      const { data } = await api.post<Note>("/wiki/save-answer", {
+        title: title.trim(),
+        content: result.answer,
+      });
+      setState("saved");
+      toast.add({ title: t("wiki.savedToWiki"), type: "success" });
+      onSaved(data);
+    } catch (err) {
+      setState("idle");
+      toast.add({ title: getApiError(err), type: "error" });
+    }
+  };
+
+  if (state === "saved") {
+    return (
+      <p className="flex items-center gap-1.5 border-t border-border/60 pt-3 text-xs text-muted-foreground">
+        <Check className="size-3.5 text-primary" />
+        {t("wiki.savedToWiki")}
+      </p>
+    );
+  }
+  if (!startOpen && !opened) {
+    return (
+      <Button
+        size="sm"
+        variant="ghost"
+        className="h-8 rounded-xl px-2 text-xs text-muted-foreground"
+        onClick={() => setOpened(true)}
+      >
+        <FilePlus2 className="size-3.5" />
+        {t("wiki.saveToWiki")}
+      </Button>
+    );
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
+      <Input
+        className="h-8.5 min-w-44 flex-1 rounded-xl bg-secondary text-xs"
+        value={title}
+        maxLength={255}
+        onChange={(e) => setTitle(e.target.value)}
+        placeholder={t("wiki.suggestedTitle")}
+        aria-label={t("wiki.suggestedTitle")}
+      />
+      <Button
+        size="sm"
+        className="h-8.5 rounded-xl text-xs"
+        disabled={state === "saving" || !title.trim()}
+        onClick={() => void save()}
+      >
+        <FilePlus2 className="size-3.5" />
+        {state === "saving" ? t("wiki.savingToWiki") : t("wiki.saveToWiki")}
+      </Button>
+    </div>
+  );
+}

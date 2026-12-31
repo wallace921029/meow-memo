@@ -106,6 +106,7 @@ from app.services import search as search_service
 from app.services import tasks as tasks_service
 from app.services import todos as todos_service
 from app.services import trash as trash_service
+from app.services import wiki_ask as wiki_ask_service
 from app.services import wiki_engine as wiki_engine_service
 from app.services import wiki_links as wiki_links_service
 from app.services.audit import ActorContext
@@ -1515,7 +1516,7 @@ async def query_wiki(
             return _dump(await wiki_engine_service.get_automation_status(db, actor.tenant_id))
         if view == "query":
             return _dump(
-                await wiki_engine_service.query_wiki(
+                await wiki_ask_service.query_wiki(
                     db,
                     actor,
                     WikiQueryRequest(

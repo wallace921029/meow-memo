@@ -177,6 +177,7 @@ class WikiConfigOut(BaseModel):
     auto_wiki_organize: bool = False
     has_active_llm: bool = False
     active_llm_model: str | None = None
+    supports_web_search: bool = False
 
 
 class WikiConfigUpdate(BaseModel):
@@ -323,9 +324,33 @@ class WikiCompileResultOut(BaseModel):
     log_note_id: str | None = None
 
 
+class WikiQueryTurn(BaseModel):
+    question: str = Field(max_length=2000)
+    answer: str = Field(max_length=100_000)
+
+
 class WikiQueryRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     group_id: str | None = None
+    history: list[WikiQueryTurn] = Field(
+        default_factory=list, max_length=50, description="Earlier turns, for a follow-up question."
+    )
+    use_web: bool = Field(default=False, description="Also search the web.")
+
+
+class WikiQueryStepOut(BaseModel):
+    """Something that was looked up for an answer."""
+
+    id: int
+    kind: Literal["search", "note", "document", "links", "web_search", "web_page"]
+    label: str
+    status: Literal["running", "done", "failed"] = "running"
+    found: int | None = Field(default=None, description="Results of a search.")
+
+
+class WikiWebSourceOut(BaseModel):
+    url: str
+    title: str
 
 
 class WikiQueryOut(BaseModel):
@@ -333,6 +358,12 @@ class WikiQueryOut(BaseModel):
     suggested_title: str
     cited_notes: list[BacklinkOut] = Field(default_factory=list)
     cited_documents: list[CitedSourceOut] = Field(default_factory=list)
+    web_sources: list[WikiWebSourceOut] = Field(default_factory=list)
+    steps: list[WikiQueryStepOut] = Field(default_factory=list)
+    single_pass: bool = Field(
+        default=False,
+        description="The model cannot use tools: it only saw the first search, and nothing of the web.",
+    )
 
 
 class WikiSaveAnswerRequest(BaseModel):

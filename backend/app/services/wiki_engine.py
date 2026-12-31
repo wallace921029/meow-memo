@@ -1,4 +1,7 @@
-"""LLM Wiki engine: Schema config, built-in LLM compilation (Ingest), Query, Save-Answer, and Lint."""
+"""LLM Wiki engine: Schema config, built-in LLM compilation (Ingest), Save-Answer, and Lint.
+
+Questions are answered in `wiki_ask`.
+"""
 
 from __future__ import annotations
 
@@ -16,11 +19,8 @@ from app.core.database import ensure_utc, utcnow
 from app.core.wiki_pages import WIKI_LOG_TAG, is_wiki_system_title
 from app.models.models import KnowledgeChunk, KnowledgeDocument, Note, NoteGroup, WikiConfig
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteOut, NoteUpdate
-from app.schemas.search import SearchRequest
 from app.schemas.wiki import (
     AutomationStatusOut,
-    BacklinkOut,
-    CitedSourceOut,
     NotePatchRequest,
     WikiCompiledNoteOut,
     WikiCompileRequest,
@@ -29,8 +29,6 @@ from app.schemas.wiki import (
     WikiConfigUpdate,
     WikiLintOut,
     WikiLintRequest,
-    WikiQueryOut,
-    WikiQueryRequest,
     WikiSaveAnswerRequest,
     WikiSemanticIssueOut,
 )
@@ -38,7 +36,6 @@ from app.services import embedding as embedding_service
 from app.services import embedding_queue
 from app.services import llm as llm_service
 from app.services import notes as notes_service
-from app.services import search as search_service
 from app.services import wiki_jobs
 from app.services import wiki_links as wiki_links_service
 from app.services import wiki_topics
@@ -133,6 +130,7 @@ async def get_wiki_config(db: AsyncSession, tenant_id: str) -> WikiConfigOut:
         auto_wiki_organize=bool(cfg.auto_wiki_organize) if cfg is not None else False,
         has_active_llm=(active_llm is not None),
         active_llm_model=active_llm.model if active_llm else None,
+        supports_web_search=llm_service.supports_web_search(active_llm),
     )
 
 
@@ -871,167 +869,6 @@ async def compile_sources_to_wiki(
         notes=compiled,
         index_note_id=index_id,
         log_note_id=log_id,
-    )
-
-
-async def query_wiki(
-    db: AsyncSession, actor: ActorContext, payload: WikiQueryRequest
-) -> WikiQueryOut:
-    cfg = await get_wiki_config(db, actor.tenant_id)
-    target_group_id = payload.group_id or cfg.wiki_group_id
-
-    # Retrieve relevant notes & knowledge docs via unified search
-    note_hits = await search_service.unified_search(
-        db,
-        actor.tenant_id,
-        SearchRequest(query=payload.question[:500], scope="notes", limit=8),
-        exclude_wiki_system_pages=True,
-    )
-    kb_hits = await search_service.unified_search(
-        db,
-        actor.tenant_id,
-        SearchRequest(query=payload.question[:500], scope="knowledge", limit=6),
-    )
-
-    note_ids: list[str] = [h.id for h in note_hits.hits if h.resource_type == "note"]
-    kb_doc_ids: list[str] = [h.id for h in kb_hits.hits if h.resource_type == "knowledge"]
-
-    # Also include recent Wiki group notes if search returned few note hits
-    if target_group_id and len(note_ids) < 6:
-        subtree = await wiki_links_service._collect_subtree_group_ids(
-            db, actor.tenant_id, target_group_id
-        )
-        recent = await db.execute(
-            select(Note.id, Note.title)
-            .where(
-                Note.tenant_id == actor.tenant_id,
-                Note.group_id.in_(subtree),
-                Note.deleted_at.is_(None),
-            )
-            .order_by(desc(Note.updated_at))
-            # Two more, as the index and the log are usually the latest.
-            .limit(10)
-        )
-        extra_ids = [nid for nid, title in recent if not is_wiki_system_title(title)][:8]
-        note_ids += [nid for nid in extra_ids if nid not in note_ids]
-
-    context_blocks: list[str] = []
-    loaded_notes: dict[str, Note] = {}
-    if note_ids:
-        for n in (
-            await db.execute(
-                select(Note).where(
-                    Note.tenant_id == actor.tenant_id,
-                    Note.id.in_(note_ids[:10]),
-                    Note.deleted_at.is_(None),
-                )
-            )
-        ).scalars().all():
-            loaded_notes[n.id] = n
-            context_blocks.append(
-                f"### [Wiki/笔记] [[{n.title}]]\n{(n.content or '')[:3500]}"
-            )
-
-    loaded_docs: dict[str, KnowledgeDocument] = {}
-    if kb_doc_ids:
-        for d in (
-            await db.execute(
-                select(KnowledgeDocument).where(
-                    KnowledgeDocument.tenant_id == actor.tenant_id,
-                    KnowledgeDocument.id.in_(kb_doc_ids[:6]),
-                    KnowledgeDocument.deleted_at.is_(None),
-                )
-            )
-        ).scalars().all():
-            loaded_docs[d.id] = d
-            txt = await _load_document_full_text(db, d)
-            context_blocks.append(
-                f"### [知识库原文] [[kb:{d.id}|{d.title}]]\n{txt[:3000]}"
-            )
-
-    if not context_blocks:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="当前笔记和知识库中暂无可供检索的内容，请先添加资料或编译 Wiki",
-        )
-
-    system_prompt = (
-        "你是用户的个人 LLM Wiki 知识助手。请严格基于下面提供的笔记与知识库资料回答问题。\n"
-        "要求：\n"
-        "1. 使用清晰的 Markdown 排版（要点、表格、结论）。\n"
-        "2. 引用笔记时必须使用双链语法 `[[笔记标题]]`；引用知识库原文时必须使用 `[[kb:文档ID|文档标题]]`。\n"
-        "3. 如果资料中存在分歧或缺失，诚实指出，不要编造。\n"
-        "4. 返回 JSON 对象：`{\"suggested_title\": \"适合沉淀为 Wiki 词条的简短标题\", \"answer\": \"完整 Markdown 回答\"}`"
-    )
-    user_prompt = (
-        f"## 用户问题\n{payload.question}\n\n"
-        f"## 检索到的上下文资料\n\n" + "\n\n---\n\n".join(context_blocks)
-    )
-
-    raw_reply = await llm_service.chat_completion(
-        db,
-        actor.tenant_id,
-        [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        json_mode=True,
-        temperature=0.2,
-        max_tokens=4096,
-    )
-    data = extract_json_object(raw_reply)
-    answer = str(data.get("answer") or "").strip() or raw_reply
-    suggested_title = str(data.get("suggested_title") or payload.question[:40]).strip()[:120]
-
-    # Parse which notes/docs were actually cited in the answer
-    parsed_links = wiki_links_service.extract_wikilinks(answer)
-    notes_by_key = {wiki_links_service._normalize_title_key(n.title): n for n in loaded_notes.values()}
-    docs_by_key = {wiki_links_service._normalize_title_key(d.title): d for d in loaded_docs.values()}
-
-    cited_notes: list[BacklinkOut] = []
-    seen_n: set[str] = set()
-    cited_docs: list[CitedSourceOut] = []
-    seen_d: set[str] = set()
-
-    for link in parsed_links:
-        if link.target_type == "note":
-            matched = loaded_notes.get(link.target_ref) or notes_by_key.get(
-                wiki_links_service._normalize_title_key(link.target_ref)
-            )
-            if matched and matched.id not in seen_n:
-                seen_n.add(matched.id)
-                cited_notes.append(
-                    BacklinkOut(
-                        note_id=matched.id,
-                        title=matched.title,
-                        group_id=matched.group_id,
-                        context_snippet=link.context_snippet,
-                        updated_at=matched.updated_at,
-                    )
-                )
-        else:
-            matched_d = loaded_docs.get(link.target_ref) or docs_by_key.get(
-                wiki_links_service._normalize_title_key(link.target_ref)
-            )
-            if matched_d and matched_d.id not in seen_d:
-                seen_d.add(matched_d.id)
-                cited_docs.append(
-                    CitedSourceOut(
-                        document_id=matched_d.id,
-                        base_id=matched_d.base_id,
-                        title=matched_d.title,
-                        kind=matched_d.kind,  # type: ignore[arg-type]
-                        source_url=matched_d.source_url,
-                        display_text=link.display_text,
-                        context_snippet=link.context_snippet,
-                    )
-                )
-
-    return WikiQueryOut(
-        answer=answer,
-        suggested_title=suggested_title,
-        cited_notes=cited_notes,
-        cited_documents=cited_docs,
     )
 
 

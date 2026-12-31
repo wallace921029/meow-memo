@@ -910,6 +910,7 @@ export interface WikiConfig {
   auto_wiki_compile: boolean;
   has_active_llm: boolean;
   active_llm_model: string | null;
+  supports_web_search: boolean;
 }
 
 export interface AutomationStatus {
@@ -1009,9 +1010,22 @@ export interface WikiCompileResult {
   log_note_id: string | null;
 }
 
+export interface WikiQueryStep {
+  id: number;
+  kind: "search" | "note" | "document" | "links" | "web_search" | "web_page";
+  label: string;
+  status: "running" | "done" | "failed";
+  /** Results of a search. */
+  found: number | null;
+}
+
 export interface WikiQueryResult {
   answer: string;
   suggested_title: string;
   cited_notes: BacklinkItem[];
   cited_documents: CitedSourceItem[];
+  web_sources: Array<{ url: string; title: string }>;
+  steps: WikiQueryStep[];
+  /** The model cannot use tools, so it only saw the first search. */
+  single_pass: boolean;
 }

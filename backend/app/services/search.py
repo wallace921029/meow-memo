@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import itertools
 import re
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import utcnow
+from app.core.database import ensure_utc, utcnow
 from app.core.wiki_pages import is_wiki_system_page
 from app.models.models import (
     EmbeddingChunk,
@@ -29,11 +30,19 @@ from app.services.friends import (
     load_user_briefs,
     pick_higher_role,
 )
-from app.services.knowledge import find_passages
+from app.services.knowledge import (
+    MIN_COVERAGE,
+    MIN_SIMILARITY,
+    coverage,
+    find_passages,
+    search_terms,
+)
 from app.services.memories import is_memory_expired
 
 # Collected documents must not push the user's own content out of a search across everything.
 MAX_DOCUMENTS_AMONG_ALL = 5
+# About the size of a section, in which the words of a question should occur together.
+MATCH_WINDOW = 800
 
 
 def _tokenize_query(query: str) -> list[str]:
@@ -76,6 +85,39 @@ def _keyword_score(query: str, title: str, content: str, tags: list[str]) -> flo
             score += 0.45 * (matched / len(sub_tokens))
 
     return min(score, 1.0)
+
+
+def _wording_score(terms: list[str], title: str, content: str) -> float:
+    """How many of the words of a question a note contains, for one that is not found literally.
+    A question in Chinese has no spaces, so it would only match a note that quotes it."""
+    title, content = title.lower(), content.lower()
+    score = 0.0
+    if (share := coverage(terms, content)) >= MIN_COVERAGE:
+        score = 0.6 * share
+    if (share := coverage(terms, title)) >= MIN_COVERAGE:
+        score += 0.25 * share
+    return score
+
+
+def _densest_match(terms: list[str], content: str) -> int | None:
+    """Where the part begins that contains most of the words."""
+    content = content.lower()
+    places = sorted(
+        (match.start(), term)
+        for term in terms
+        for match in itertools.islice(re.finditer(re.escape(term), content), 50)
+    )
+    best: tuple[int, int] | None = None
+    for index, (start, _) in enumerate(places):
+        near = {
+            term
+            for _, term in itertools.takewhile(
+                lambda place: place[0] < start + MATCH_WINDOW, itertools.islice(places, index, None)
+            )
+        }
+        if best is None or len(near) > best[0]:
+            best = (len(near), start)
+    return best[1] if best else None
 
 
 def _extract_snippet(content: str, query: str, max_len: int = 180) -> str:
@@ -291,15 +333,21 @@ async def unified_search(
                     closest[key] = (similarity, rec.start_offset, rec.end_offset)
 
     hits: list[SearchHit] = []
+    phrase, terms = query.lower(), search_terms(query)
 
     for note in notes:
         kw = _keyword_score(query, note.title, note.content, list(note.tags or []))
+        literal = note.content.lower().find(phrase)
+        if literal == -1 and phrase not in note.title.lower():
+            kw = max(kw, _wording_score(terms, note.title, note.content))
         sem = 0.0
         excerpt = note.content
+        match_start = literal if literal != -1 else None
         if note.tenant_id == tenant_id and (found := closest.get(("note", note.id))):
             sem = max(0.0, found[0])
             # Without a literal match, show the part of the note that matched by meaning.
-            if query.strip().lower() not in note.content.lower():
+            if literal == -1 and sem >= MIN_SIMILARITY:
+                match_start = found[1]
                 excerpt = note.content[found[1] : found[2] or None].strip() or note.content
 
         if search_mode == "hybrid" and note.tenant_id == tenant_id:
@@ -310,6 +358,12 @@ async def unified_search(
             final_score = kw
             if final_score <= 0.0:
                 continue
+
+        if match_start is None and (match_start := _densest_match(terms, note.content)):
+            # Without the beginning of the line, the snippet would start within a sentence.
+            line = note.content.rfind("\n", 0, match_start) + 1
+            match_start = max(line, match_start - 60)
+            excerpt = note.content[match_start:]
 
         is_shared = note.tenant_id != tenant_id
         owner_b = owner_briefs.get(note.tenant_id) if is_shared else None
@@ -322,6 +376,7 @@ async def unified_search(
                 score=round(final_score, 4),
                 tags=list(note.tags or []),
                 note_type=note.note_type,
+                match_start=match_start,
                 group_id=note_visible_groups.get(note.id),
                 is_shared_with_me=is_shared,
                 my_role=note_roles.get(note.id, "owner"),
@@ -465,7 +520,8 @@ async def unified_search(
             for passage in documents
         )
 
-    hits.sort(key=lambda h: (h.score, h.updated_at), reverse=True)
+    # SQLite returns times without a zone, but those of documents have one.
+    hits.sort(key=lambda h: (h.score, ensure_utc(h.updated_at)), reverse=True)
     limited = hits[: req.limit]
 
     return SearchResponse(

@@ -39,6 +39,8 @@ class SearchHit(BaseModel):
     passage_index: int | None = None
     page: int | None = None
     headings: str | None = None
+    # Notes: where in the content the match begins. Only used on the server.
+    match_start: int | None = Field(default=None, exclude=True)
     is_shared_with_me: bool = False
     my_role: AccessRole = "owner"
     owner_name: str | None = None

@@ -275,6 +275,11 @@ async def _read_source(origin: FileAsset | str, *, max_bytes: int | None = None)
     )
 
 
+async def read_web_page(url: str, *, max_bytes: int) -> DocumentText:
+    """The text of a page that is only read, not kept."""
+    return await _read_source(url, max_bytes=max_bytes)
+
+
 # --- Vectors -----------------------------------------------------------------
 
 

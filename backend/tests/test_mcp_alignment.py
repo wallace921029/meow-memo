@@ -150,6 +150,7 @@ COVERED |= {
     "POST /wiki/lint": "query_wiki",
     "POST /wiki/compile": "manage_wiki:compile",
     "POST /wiki/query": "query_wiki",
+    "POST /wiki/query/stream": "query_wiki",
     "POST /wiki/save-answer": "manage_wiki:save_answer",
     "POST /wiki/topics/assign": "manage_note:update",
     "PATCH /wiki/topics/{group_id}": "manage_note_group:update",

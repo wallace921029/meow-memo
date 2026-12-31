@@ -747,6 +747,7 @@ _WORD = re.compile(r"[a-z0-9][a-z0-9_.+#-]*[a-z0-9+#]|[a-z0-9]")
 _WIDE_RUN = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
 # Characters that say nothing about the topic of a question.
 _FILLER = frozenset("的了吗呢吧啊是在和与及或就都也很么什怎几哪谁这那有没个我你他她它们")
+_FILLER_WORDS = re.compile("请问|告诉|帮我|关于|应该|应当|可以|能否|如何|为何|多少|一下")
 
 
 def search_terms(query: str) -> list[str]:
@@ -754,13 +755,13 @@ def search_terms(query: str) -> list[str]:
     characters. That lets a whole question find passages without an embedding model."""
     text = query.lower()
     terms = _WORD.findall(text)
-    for run in _WIDE_RUN.findall(text):
+    for run in _WIDE_RUN.findall(_FILLER_WORDS.sub(" ", text)):
         pairs = [run[i : i + 2] for i in range(len(run) - 1)] or [run]
         terms += [pair for pair in pairs if not _FILLER.intersection(pair)]
     return list(dict.fromkeys(terms or [text.strip()]))[:16]
 
 
-def _coverage(terms: list[str], text: str) -> float:
+def coverage(terms: list[str], text: str) -> float:
     return sum(term in text for term in terms) / len(terms)
 
 
@@ -770,12 +771,12 @@ def _keyword_score(query: str, terms: list[str], title: str, body: str) -> float
     score = 0.0
     if phrase in body:
         score = 0.7 + 0.06 * min(body.count(phrase), 5)
-    elif (coverage := _coverage(terms, body)) >= MIN_COVERAGE:
-        score = 0.6 * coverage
+    elif (share := coverage(terms, body)) >= MIN_COVERAGE:
+        score = 0.6 * share
     if phrase in title:
         score += 0.4
-    elif (coverage := _coverage(terms, title)) >= MIN_COVERAGE:
-        score += 0.25 * coverage
+    elif (share := coverage(terms, title)) >= MIN_COVERAGE:
+        score += 0.25 * share
     return min(score, 1.0)
 
 

@@ -1,9 +1,17 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, status
+import asyncio
+import json
+import logging
+from collections.abc import AsyncIterator
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_actor
+from app.core import database
 from app.core.database import get_db
 from app.schemas.notes import NoteOut
 from app.schemas.wiki import (
@@ -16,15 +24,18 @@ from app.schemas.wiki import (
     WikiLintRequest,
     WikiQueryOut,
     WikiQueryRequest,
+    WikiQueryStepOut,
     WikiSaveAnswerRequest,
     WikiTopicAssignRequest,
     WikiTopicRenameRequest,
     WikiTopicsChangedOut,
     WikiTopicSuggestOut,
 )
+from app.services import wiki_ask, wiki_topics
 from app.services import wiki_engine as wiki_service
-from app.services import wiki_topics
 from app.services.audit import ActorContext
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/wiki", tags=["wiki"])
 
@@ -89,7 +100,55 @@ async def query_wiki(
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> WikiQueryOut:
-    return await wiki_service.query_wiki(db, actor, payload)
+    return await wiki_ask.query_wiki(db, actor, payload)
+
+
+async def _answer_events(actor: ActorContext, payload: WikiQueryRequest) -> AsyncIterator[str]:
+    """One JSON object per line: every step as it begins and ends, then the answer or a problem."""
+    events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def report(step: WikiQueryStepOut) -> None:
+        events.put_nowait({"type": "step", "step": step.model_dump(mode="json")})
+
+    async def answer() -> None:
+        try:
+            # Not the session of the request, which may end before the response does.
+            async with database.AsyncSessionLocal() as db:
+                result = await wiki_ask.query_wiki(db, actor, payload, on_step=report)
+            events.put_nowait({"type": "result", "result": result.model_dump(mode="json")})
+        except HTTPException as exc:
+            events.put_nowait({"type": "error", "detail": str(exc.detail)})
+        except Exception:
+            logger.exception("Answering a question failed")
+            events.put_nowait({"type": "error", "detail": "回答时出错，请稍后重试"})
+
+    task = asyncio.create_task(answer())
+    try:
+        while True:
+            event = await events.get()
+            yield json.dumps(event, ensure_ascii=False) + "\n"
+            if event["type"] != "step":
+                return
+    finally:
+        # Whoever closes the page or stops the question must not pay for the rest of it.
+        task.cancel()
+
+
+@router.post(
+    "/query/stream",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"application/x-ndjson": {}}}},
+)
+async def stream_wiki_query(
+    payload: WikiQueryRequest,
+    actor: ActorContext = Depends(get_current_actor),
+) -> StreamingResponse:
+    """Like `/query`, but also tells what is being looked up meanwhile."""
+    return StreamingResponse(
+        _answer_events(actor, payload),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/save-answer", response_model=NoteOut, status_code=status.HTTP_201_CREATED)

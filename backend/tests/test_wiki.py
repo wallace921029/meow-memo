@@ -200,15 +200,16 @@ async def test_llm_config_and_wiki_compile_query_lint_and_mcp(client, monkeypatc
                 },
                 ensure_ascii=False,
             )
-        return json.dumps(
-            {
-                "suggested_title": "SQLite 并发排查清单",
-                "answer": f"避免跨协程复用 AsyncSession [[FastAPI 异步最佳实践]]，出处 [[kb:{doc['id']}|FastAPI 并发实践]]。",
-            },
-            ensure_ascii=False,
+        raise AssertionError("not a question")
+
+    async def fake_answer(db, tenant_id, messages, tools, **kwargs):
+        return llm_service.ChatReply(
+            text="标题：SQLite 并发排查清单\n\n避免跨协程复用 AsyncSession [[FastAPI 异步最佳实践]]，"
+            f"出处 [[kb:{doc['id']}|FastAPI 并发实践]]。"
         )
 
     monkeypatch.setattr(llm_service, "chat_completion", fake_chat_completion)
+    monkeypatch.setattr(llm_service, "chat_with_tools", fake_answer)
 
     # 3. Compile into Wiki
     comp = await client.post(
@@ -369,13 +370,16 @@ async def _setup_wiki(client, monkeypatch, username: str, *, embedding: bool = T
 
     async def complete(db, tenant_id, messages, **kwargs):
         prompts.append(messages[-1]["content"])
-        if "operations" not in messages[0]["content"]:
-            return json.dumps({"suggested_title": "答", "answer": "答案"}, ensure_ascii=False)
         operation = {"action": "create", "title": "新词条", "content": "关于数据库的正文"}
         return json.dumps({"summary": "s", "operations": [operation]}, ensure_ascii=False)
 
     monkeypatch.setattr(embedding_service, "fetch_embeddings", by_topic)
+    async def answer(db, tenant_id, messages, tools, **kwargs):
+        prompts.append(messages[-1]["content"])
+        return llm_service.ChatReply(text="标题：答\n\n答案")
+
     monkeypatch.setattr(llm_service, "chat_completion", complete)
+    monkeypatch.setattr(llm_service, "chat_with_tools", answer)
     llm = {"provider": "openai", "api_key": "sk-test-key-12345678", "model": "m"}
     resp = await client.post("/api/v1/settings/llm/models", json=llm, headers=headers)
     assert resp.status_code == 201, resp.text
