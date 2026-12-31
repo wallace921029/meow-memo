@@ -9,9 +9,11 @@ import {
   ArrowLeft,
   BookOpen,
   Bot,
+  Download,
   FilePenLine,
   FilePlus2,
   FileText,
+  Globe,
   History,
   List,
   LoaderCircle,
@@ -22,6 +24,7 @@ import {
   ScrollText,
   Search,
   Settings2,
+  Share2,
   Sparkles,
   Stethoscope,
   Trash2,
@@ -29,13 +32,16 @@ import {
   Zap,
 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
+import { downloadNote } from "@/lib/export-note";
 import { parseFrontmatter, replaceFrontmatterBody } from "@/lib/frontmatter";
 import { preprocessWikilinks, WIKI_KB_SCHEME, WIKI_NOTE_SCHEME } from "@/lib/wikilinks";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { markIndexed, useEmbeddingProgress } from "@/hooks/use-embedding-progress";
+import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
 import { useHideMobileDock } from "@/components/layout/shell-sidebar-context";
 import { MarkdownSlashEditor } from "@/components/notes/markdown-slash-editor";
+import { NoteShareDialog } from "@/components/notes/note-share-dialog";
 import { NoteLinksPanel } from "@/components/wiki/note-links-panel";
 import { NoteRevisionsDialog } from "@/components/wiki/note-revisions-dialog";
 import {
@@ -69,6 +75,7 @@ import type {
   WikiQueryResult,
 } from "@/types/api";
 
+type WikiPageRef = Pick<Note, "id" | "title" | "is_shared">;
 type WorkbenchTab = "compile" | "lint" | "config" | "query";
 
 export default function WikiPage() {
@@ -114,8 +121,8 @@ export default function WikiPage() {
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>("compile");
   const [revisionsOpen, setRevisionsOpen] = useState(false);
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  const [discardOpen, setDiscardOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<WikiPageRef | null>(null);
+  const [shareTarget, setShareTarget] = useState<WikiPageRef | null>(null);
 
   const openWorkbench = (nextTab: WorkbenchTab) => {
     setWorkbenchTab(nextTab);
@@ -193,6 +200,18 @@ export default function WikiPage() {
     }
   }, [selectedId, loadNoteDetail]);
 
+  const leaveEditor = () => {
+    if (activeNote) {
+      setDraftTitle(activeNote.title);
+      setDraftContent(activeNote.content);
+    }
+    setDirty(false);
+    setWikiAutoMatch(null);
+    setEditing(false);
+  };
+
+  const unsavedChanges = useUnsavedChanges(dirty, leaveEditor);
+
   const selectPage = (id: string | null) => {
     setDrawerOpen(false);
     if (id) setSearchParams({ id });
@@ -238,7 +257,11 @@ export default function WikiPage() {
     }
   };
 
-  const handleCreateWikiPage = async (title = "") => {
+  /** Asks before creating, so that no new entry is left behind if the user keeps editing. */
+  const handleCreateWikiPage = (title = "") =>
+    unsavedChanges.guard(() => void createWikiPage(title));
+
+  const createWikiPage = async (title: string) => {
     if (creating) return;
     setCreating(true);
     try {
@@ -290,24 +313,16 @@ export default function WikiPage() {
     }
   };
 
-  const leaveEditor = () => {
-    setDiscardOpen(false);
-    if (activeNote) {
-      setDraftTitle(activeNote.title);
-      setDraftContent(activeNote.content);
-    }
-    setDirty(false);
-    setWikiAutoMatch(null);
-    setEditing(false);
-  };
-
   const handleDeleteNote = async () => {
-    if (!activeNote) return;
+    if (!deleteTarget) return;
     try {
-      await api.delete(`/notes/${activeNote.id}`);
+      await api.delete(`/notes/${deleteTarget.id}`);
       toast.add({ title: t("wiki.pageDeleted"), type: "success" });
-      setDeleteOpen(false);
-      selectPage(null);
+      setDeleteTarget(null);
+      if (selectedId === deleteTarget.id) {
+        unsavedChanges.release();
+        selectPage(null);
+      }
       await loadWorkspace();
     } catch (err) {
       toast.add({ title: getApiError(err), type: "error" });
@@ -339,7 +354,7 @@ export default function WikiPage() {
       jumpToTargetNote(local.id);
       return;
     }
-    void handleCreateWikiPage(ref);
+    handleCreateWikiPage(ref);
   };
 
   const openWikilinkKb = (ref: string) => {
@@ -405,6 +420,61 @@ export default function WikiPage() {
     }
   };
 
+  const editPage = (id: string) => {
+    if (activeNote?.id === id) {
+      setDrawerOpen(false);
+      setEditing(true);
+      return;
+    }
+    unsavedChanges.guard(() => {
+      editOnLoadId.current = id;
+      selectPage(id);
+    });
+  };
+
+  const handleExportPage = async (page: WikiPageRef) => {
+    try {
+      await downloadNote(page.id, page.title);
+    } catch (err) {
+      toast.add({ title: getApiError(err, t("notes.exportFailed")), type: "error" });
+    }
+  };
+
+  const setPageShared = (id: string, shared: boolean) => {
+    setPages((prev) => prev.map((p) => (p.id === id ? { ...p, is_shared: shared } : p)));
+    setActiveNote((prev) => (prev?.id === id ? { ...prev, is_shared: shared } : prev));
+  };
+
+  /** The same for a row of the list and for the open entry. */
+  const pageMenuItems = (page: WikiPageRef) => (
+    <>
+      <DropdownMenuItem
+        onClick={() => {
+          setDrawerOpen(false);
+          setShareTarget(page);
+        }}
+      >
+        <Share2 className={`size-3.5 ${page.is_shared ? "text-primary" : ""}`} />
+        {t("notes.shareNote")}
+      </DropdownMenuItem>
+      <DropdownMenuItem onClick={() => void handleExportPage(page)}>
+        <Download className="size-3.5" />
+        {t("notes.exportMd")}
+      </DropdownMenuItem>
+      <DropdownMenuSeparator />
+      <DropdownMenuItem
+        variant="destructive"
+        onClick={() => {
+          setDrawerOpen(false);
+          setDeleteTarget(page);
+        }}
+      >
+        <Trash2 className="size-3.5" />
+        {t("notes.moveToTrash")}
+      </DropdownMenuItem>
+    </>
+  );
+
   const moreMenu = (
     <DropdownMenu>
       <SimpleTooltip content={t("notes.moreActions")} side="bottom">
@@ -460,7 +530,7 @@ export default function WikiPage() {
           <Button
             size="icon-sm"
             className="size-8.5 shrink-0 rounded-[11px] shadow-2xs"
-            onClick={() => void handleCreateWikiPage()}
+            onClick={() => handleCreateWikiPage()}
             disabled={creating}
           >
             <Plus className="size-4" />
@@ -537,26 +607,60 @@ export default function WikiPage() {
               {regularPages.map((p) => {
                 const active = selectedId === p.id;
                 return (
-                  <button
+                  <div
                     key={p.id}
-                    type="button"
-                    onClick={() => selectPage(p.id)}
-                    className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left transition-colors ${
+                    className={`group flex w-full items-center gap-1 rounded-xl pr-1.5 transition-colors ${
                       active
                         ? "glass-active-row text-foreground"
                         : "text-foreground/85 hover:bg-foreground/[0.045]"
                     }`}
                   >
-                    <FileText
-                      className={`size-3.5 shrink-0 ${
-                        active ? "text-primary" : "text-muted-foreground/70"
-                      }`}
-                    />
-                    <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
-                      {p.title}
-                    </span>
-                    <EmbeddingBadge status={p.embedding_status} side="right" />
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => selectPage(p.id)}
+                      className="flex min-w-0 flex-1 items-center gap-2 py-2 pl-2.5 text-left"
+                    >
+                      <EmbeddingBadge
+                        status={p.embedding_status}
+                        side="right"
+                        className="size-3.5"
+                        fallback={
+                          <FileText
+                            className={`size-3.5 shrink-0 ${
+                              active ? "text-primary" : "text-muted-foreground/70"
+                            }`}
+                          />
+                        }
+                      />
+                      <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
+                        {p.title}
+                      </span>
+                      {p.is_shared && (
+                        <SimpleTooltip content={t("notes.sharedBadge")} side="right">
+                          <span className="shrink-0 text-emerald-500/85">
+                            <Globe className="size-3" />
+                          </span>
+                        </SimpleTooltip>
+                      )}
+                    </button>
+                    <DropdownMenu>
+                      <SimpleTooltip content={t("notes.moreActions")} side="right">
+                        <DropdownMenuTrigger
+                          aria-label={t("notes.moreActions")}
+                          className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-opacity outline-none hover:bg-foreground/[0.08] hover:text-foreground md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100 data-[popup-open]:opacity-100"
+                        >
+                          <MoreHorizontal className="size-3.5" />
+                        </DropdownMenuTrigger>
+                      </SimpleTooltip>
+                      <DropdownMenuContent align="end" className="w-44">
+                        <DropdownMenuItem onClick={() => editPage(p.id)}>
+                          <FilePenLine className="size-3.5" />
+                          {t("common.edit")}
+                        </DropdownMenuItem>
+                        {pageMenuItems(p)}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
                 );
               })}
             </div>
@@ -818,7 +922,7 @@ export default function WikiPage() {
                       size="sm"
                       variant="outline"
                       className="rounded-xl"
-                      onClick={() => void handleCreateWikiPage()}
+                      onClick={() => handleCreateWikiPage()}
                       disabled={creating}
                     >
                       <Plus className="size-3.5" />
@@ -911,7 +1015,7 @@ export default function WikiPage() {
                   size="sm"
                   className="h-8 shrink-0 rounded-[10px] px-3 text-xs"
                   disabled={saving}
-                  onClick={() => (dirty ? setDiscardOpen(true) : leaveEditor())}
+                  onClick={() => unsavedChanges.guard(leaveEditor)}
                 >
                   {t("common.cancel")}
                 </Button>
@@ -946,10 +1050,7 @@ export default function WikiPage() {
                     <MoreHorizontal className="size-4" />
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="w-44">
-                    <DropdownMenuItem variant="destructive" onClick={() => setDeleteOpen(true)}>
-                      <Trash2 className="size-3.5" />
-                      {t("notes.moveToTrash")}
-                    </DropdownMenuItem>
+                    {activeNote && pageMenuItems(activeNote)}
                   </DropdownMenuContent>
                 </DropdownMenu>
                 <Button
@@ -1055,7 +1156,7 @@ export default function WikiPage() {
                   links={noteLinks}
                   onOpenNote={jumpToTargetNote}
                   onOpenKnowledgeDoc={(docId) => navigate(`/knowledge/${docId}`)}
-                  onCreateMissingNote={(missingTitle) => void handleCreateWikiPage(missingTitle)}
+                  onCreateMissingNote={(missingTitle) => handleCreateWikiPage(missingTitle)}
                 />
               </div>
             </div>
@@ -1070,7 +1171,7 @@ export default function WikiPage() {
         onOpenNote={jumpToTargetNote}
         onWikiMutated={() => {
           void loadWorkspace();
-          if (selectedId) void loadNoteDetail(selectedId);
+          if (selectedId && !dirty) void loadNoteDetail(selectedId);
         }}
       />
 
@@ -1087,22 +1188,21 @@ export default function WikiPage() {
         }}
       />
 
-      <ConfirmDialog
-        open={discardOpen}
-        onOpenChange={setDiscardOpen}
-        title={t("wiki.discardTitle")}
-        description={t("wiki.discardDesc")}
-        cancelLabel={t("wiki.keepEditing")}
-        confirmLabel={t("wiki.discard")}
-        destructive
-        onConfirm={leaveEditor}
+      <NoteShareDialog
+        open={Boolean(shareTarget)}
+        onOpenChange={(open) => !open && setShareTarget(null)}
+        noteId={shareTarget?.id ?? null}
+        noteTitle={shareTarget?.title ?? ""}
+        onShareStatusChanged={setPageShared}
       />
 
+      {unsavedChanges.dialog}
+
       <ConfirmDialog
-        open={deleteOpen}
-        onOpenChange={setDeleteOpen}
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => !open && setDeleteTarget(null)}
         title={t("wiki.deletePageTitle")}
-        description={t("wiki.deletePageDesc", { title: activeNote?.title || "" })}
+        description={t("wiki.deletePageDesc", { title: deleteTarget?.title ?? "" })}
         confirmLabel={t("common.delete")}
         destructive
         onConfirm={() => void handleDeleteNote()}

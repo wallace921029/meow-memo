@@ -46,6 +46,7 @@ import axios from "axios";
 import { useAuth } from "@/context/auth-context";
 import { SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import { api, getApiError } from "@/lib/api";
+import { downloadNote } from "@/lib/export-note";
 import { formatFileSizeLimit, getUserLevelMeta, MIB } from "@/lib/user-levels";
 import { preprocessWikilinks, WIKI_KB_SCHEME, WIKI_NOTE_SCHEME } from "@/lib/wikilinks";
 import {
@@ -113,6 +114,7 @@ import {
 import { NoteAttachments } from "@/components/files/attachment-panel";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { markIndexed, useEmbeddingProgress } from "@/hooks/use-embedding-progress";
+import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { useAttachments } from "@/components/files/use-attachments";
 import { markdownFiles } from "@/components/files/markdown-files";
 import { buildMarkdownReference } from "@/lib/files";
@@ -238,7 +240,7 @@ export default function NotesPage() {
   const navigate = useNavigate();
   const { user, refreshMe } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
-  const requestedNoteId = searchParams.get("id");
+  const selectedNoteId = searchParams.get("id");
 
   const [groups, setGroups] = useState<NoteGroup[]>([]);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
@@ -246,7 +248,6 @@ export default function NotesPage() {
 
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [loadingList, setLoadingList] = useState(true);
-  const [selectedNoteId, setSelectedNoteId] = useState<string | null>(requestedNoteId);
   useHideMobileDock(Boolean(selectedNoteId));
   const [activeNote, setActiveNote] = useState<Note | null>(null);
   const [loadingNote, setLoadingNote] = useState(false);
@@ -416,7 +417,6 @@ export default function NotesPage() {
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
   const editorScrollToLineRef = useRef<((payload: EditorScrollSyncPayload) => void) | null>(null);
   const groupsRef = useRef<NoteGroup[]>(groups);
-  const prevRequestedIdRef = useRef<string | null>(requestedNoteId);
   const outlineScrollLockRef = useRef<number | null>(null);
   const scrollSyncLockRef = useRef<{
     source: "editor" | "preview" | null;
@@ -800,6 +800,33 @@ export default function NotesPage() {
     setActiveNote((prev) => prev && markIndexed([prev], ids)[0]);
   });
 
+  const fillEditor = useCallback((n: Note) => {
+    const parsed = parseFrontmatter(n.content);
+    const hydratedContent =
+      n.tags.length > 0 && parsed.tags.length === 0
+        ? upsertFrontmatterProperty(n.content, "tags", n.tags)
+        : n.content;
+    setTitle(isUntitledPlaceholder(n.title) && !n.content.trim() ? "" : n.title);
+    setContent(hydratedContent);
+    setGroupId(n.group_id || "");
+    setIsPinned(n.is_pinned);
+    setDirty(false);
+    setInsertedImages(new Set());
+  }, []);
+
+  const unsavedChanges = useUnsavedChanges(dirty, () => {
+    if (activeNote) fillEditor(activeNote);
+    else setDirty(false);
+  });
+
+  /** Closes a note that is gone, so there is nothing left to save. */
+  const closeMissingNote = () => {
+    unsavedChanges.release();
+    setDirty(false);
+    setActiveNote(null);
+    setSearchParams({});
+  };
+
   const loadNoteDetail = useCallback(
     async (id: string) => {
       setLoadingNote(true);
@@ -810,19 +837,9 @@ export default function NotesPage() {
         ]);
         const n = res.data;
         setNoteLinks(linksRes.data);
-        const parsed = parseFrontmatter(n.content);
-        const hydratedContent =
-          n.tags.length > 0 && parsed.tags.length === 0
-            ? upsertFrontmatterProperty(n.content, "tags", n.tags)
-            : n.content;
         setActiveNote(n);
-        setTitle(isUntitledPlaceholder(n.title) && !n.content.trim() ? "" : n.title);
-        setContent(hydratedContent);
-        setGroupId(n.group_id || "");
-        setIsPinned(n.is_pinned);
+        fillEditor(n);
         setActiveHeadingLine(null);
-        setDirty(false);
-        setInsertedImages(new Set());
         if (n.my_role === "viewer") {
           setViewMode("preview");
         }
@@ -843,7 +860,7 @@ export default function NotesPage() {
         setLoadingNote(false);
       }
     },
-    [t],
+    [t, fillEditor],
   );
 
   useEffect(() => {
@@ -865,17 +882,11 @@ export default function NotesPage() {
   }, [loadGroups, loadNotes, loadNoteDetail, selectedNoteId, dirty]);
 
   useEffect(() => {
-    if (requestedNoteId !== prevRequestedIdRef.current) {
-      prevRequestedIdRef.current = requestedNoteId;
-      setSelectedNoteId(requestedNoteId);
-    }
-  }, [requestedNoteId]);
-
-  useEffect(() => {
     if (selectedNoteId) {
       void loadNoteDetail(selectedNoteId);
     } else {
       setActiveNote(null);
+      setDirty(false);
     }
   }, [selectedNoteId, loadNoteDetail]);
 
@@ -956,7 +967,7 @@ export default function NotesPage() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [handleSave]);
 
-  const handleCreateNoteWithTitle = async (
+  const createNote = async (
     newTitle: string,
     targetGroupId: string | null = null,
   ) => {
@@ -971,7 +982,6 @@ export default function NotesPage() {
       if (targetGroupId) {
         setExpandedIds((prev) => new Set(prev).add(targetGroupId));
       }
-      setSelectedNoteId(res.data.id);
       setSearchParams({ id: res.data.id });
       setStatusMsg(t("notes.created"));
       await Promise.all([loadNotes(), loadGroups()]);
@@ -1002,7 +1012,7 @@ export default function NotesPage() {
       return;
     }
     if (!isReadOnlyNote) {
-      void handleCreateNoteWithTitle(ref, groupId || null);
+      handleCreateNote(groupId || null, ref);
     }
   };
 
@@ -1035,35 +1045,14 @@ export default function NotesPage() {
     });
   };
 
-  const handleCreateNote = async (targetGroupId: string | null = null) => {
-    try {
-      const res = await api.post<Note>("/notes", {
-        title: "",
-        note_type: "md",
-        content: "",
-        group_id: targetGroupId,
-        tags: [],
-      });
-      if (targetGroupId) {
-        setExpandedIds((prev) => new Set(prev).add(targetGroupId));
-      }
-      setSelectedNoteId(res.data.id);
-      setSearchParams({ id: res.data.id });
-      setStatusMsg(t("notes.created"));
-      await Promise.all([loadNotes(), loadGroups()]);
-    } catch (err) {
-      setStatusMsg(getApiError(err, t("notes.createFailed")));
-    }
-  };
+  /** Asks before creating, so that no empty note is left behind if the user keeps editing. */
+  const handleCreateNote = (targetGroupId: string | null = null, newTitle = "") =>
+    unsavedChanges.guard(() => void createNote(newTitle, targetGroupId));
 
   const handleDeleteNoteById = async (noteId: string) => {
     try {
       await api.delete(`/notes/${noteId}`);
-      if (selectedNoteId === noteId) {
-        setSelectedNoteId(null);
-        setActiveNote(null);
-        setSearchParams({});
-      }
+      if (selectedNoteId === noteId) closeMissingNote();
       setStatusMsg(t("notes.movedToTrash"));
       await Promise.all([loadNotes(), loadGroups()]);
     } catch (err) {
@@ -1117,13 +1106,7 @@ export default function NotesPage() {
 
   const handleExportNoteById = async (noteId: string, noteTitle: string) => {
     try {
-      const res = await api.get(`/notes/${noteId}/export`, { responseType: "blob" });
-      const url = URL.createObjectURL(res.data);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${noteTitle}.md`;
-      a.click();
-      URL.revokeObjectURL(url);
+      await downloadNote(noteId, noteTitle);
     } catch (err) {
       setStatusMsg(getApiError(err, t("notes.exportFailed")));
     }
@@ -1234,7 +1217,6 @@ export default function NotesPage() {
       });
       setStatusMsg(t("notes.importedCount", { count: res.data.length }));
       if (res.data[0]) {
-        setSelectedNoteId(res.data[0].id);
         setSearchParams({ id: res.data[0].id });
       }
       await Promise.all([loadNotes(), loadGroups()]);
@@ -1309,14 +1291,10 @@ export default function NotesPage() {
   };
 
   const selectNote = (id: string) => {
-    prevRequestedIdRef.current = id;
-    setSelectedNoteId(id);
     setSearchParams({ id });
   };
 
   const handleBackToList = () => {
-    prevRequestedIdRef.current = null;
-    setSelectedNoteId(null);
     setSearchParams({});
   };
 
@@ -1359,19 +1337,26 @@ export default function NotesPage() {
         >
           <span className="relative flex size-4 shrink-0 items-center justify-center">
             <GripVertical className="hidden size-3.5 cursor-grab text-muted-foreground/45 md:group-hover:block" />
-            {showPinIcon ? (
-              <Pin
-                className={`size-3.5 md:group-hover:hidden ${
-                  selected ? "text-primary" : "text-primary/75"
-                }`}
-              />
-            ) : (
-              <FileText
-                className={`size-3.5 md:group-hover:hidden ${
-                  selected ? "text-primary" : "text-muted-foreground/70"
-                }`}
-              />
-            )}
+            <EmbeddingBadge
+              status={n.embedding_status}
+              side="right"
+              className="md:group-hover:hidden"
+              fallback={
+                showPinIcon ? (
+                  <Pin
+                    className={`size-3.5 md:group-hover:hidden ${
+                      selected ? "text-primary" : "text-primary/75"
+                    }`}
+                  />
+                ) : (
+                  <FileText
+                    className={`size-3.5 md:group-hover:hidden ${
+                      selected ? "text-primary" : "text-muted-foreground/70"
+                    }`}
+                  />
+                )
+              }
+            />
           </span>
           <TruncatedText
             text={n.title}
@@ -1399,7 +1384,6 @@ export default function NotesPage() {
               </span>
             </SimpleTooltip>
           )}
-          <EmbeddingBadge status={n.embedding_status} side="right" />
           {n.source_type === "mcp" && (
             <SimpleTooltip
               content={t("notes.aiTooltip", { label: n.source_label || "MCP" })}
@@ -1563,7 +1547,7 @@ export default function NotesPage() {
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          void handleCreateNote(group.id);
+                          handleCreateNote(group.id);
                         }}
                         className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/[0.07] hover:text-foreground"
                       >
@@ -1584,7 +1568,7 @@ export default function NotesPage() {
                     <DropdownMenuContent align="end" className="w-44">
                       {group.my_role !== "viewer" && (
                         <>
-                          <DropdownMenuItem onClick={() => void handleCreateNote(group.id)}>
+                          <DropdownMenuItem onClick={() => handleCreateNote(group.id)}>
                             <Plus className="size-3.5" />
                             {t("notes.newNote")}
                           </DropdownMenuItem>
@@ -1648,7 +1632,7 @@ export default function NotesPage() {
                   {group.children.length === 0 && directNotes.length === 0 && (
                     <button
                       type="button"
-                      onClick={() => void handleCreateNote(group.id)}
+                      onClick={() => handleCreateNote(group.id)}
                       className="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground/65 transition-colors hover:bg-foreground/[0.03] hover:text-foreground"
                     >
                       <Plus className="size-3" />
@@ -1690,7 +1674,7 @@ export default function NotesPage() {
           <Button
             size="icon-sm"
             className="size-8.5 shrink-0 rounded-[11px] shadow-2xs"
-            onClick={() => void handleCreateNote(null)}
+            onClick={() => handleCreateNote(null)}
           >
             <Plus className="size-4" />
           </Button>
@@ -1758,10 +1742,17 @@ export default function NotesPage() {
                     }`}
                   >
                     <div className="flex items-center gap-1.5">
-                      <FileText
-                        className={`size-3.5 shrink-0 ${
-                          selected ? "text-primary" : "text-muted-foreground/70"
-                        }`}
+                      <EmbeddingBadge
+                        status={n.embedding_status}
+                        side="right"
+                        className="size-3.5"
+                        fallback={
+                          <FileText
+                            className={`size-3.5 shrink-0 ${
+                              selected ? "text-primary" : "text-muted-foreground/70"
+                            }`}
+                          />
+                        }
                       />
                       <TruncatedText
                         text={n.title}
@@ -1989,7 +1980,7 @@ export default function NotesPage() {
               {t("notes.emptyCanvasDesc")}
             </p>
             <div className="mt-5 flex items-center gap-2.5">
-              <Button size="sm" className="rounded-xl px-5" onClick={() => void handleCreateNote(null)}>
+              <Button size="sm" className="rounded-xl px-5" onClick={() => handleCreateNote(null)}>
                 <Plus className="size-3.5" />
                 {t("notes.newNote")}
               </Button>
@@ -2822,7 +2813,7 @@ export default function NotesPage() {
                     onCreateMissingNote={
                       isReadOnlyNote
                         ? undefined
-                        : (missingTitle) => void handleCreateNoteWithTitle(missingTitle, groupId || null)
+                        : (missingTitle) => handleCreateNote(groupId || null, missingTitle)
                     }
                   />
                   </div>
@@ -3052,11 +3043,7 @@ export default function NotesPage() {
           );
         }}
         onLeftShare={(nid) => {
-          if (selectedNoteId === nid) {
-            setSelectedNoteId(null);
-            setActiveNote(null);
-            setSearchParams({});
-          }
+          if (selectedNoteId === nid) closeMissingNote();
           void Promise.all([loadNotes(), loadGroups()]);
         }}
       />
@@ -3069,9 +3056,7 @@ export default function NotesPage() {
         resourceTitle={collabGroupTarget?.name ?? ""}
         onChanged={() => void loadGroups()}
         onLeft={() => {
-          setSelectedNoteId(null);
-          setActiveNote(null);
-          setSearchParams({});
+          closeMissingNote();
           void Promise.all([loadNotes(), loadGroups()]);
         }}
       />
@@ -3149,6 +3134,8 @@ export default function NotesPage() {
             .catch(() => {});
         }}
       />
+
+      {unsavedChanges.dialog}
     </div>
   );
 }

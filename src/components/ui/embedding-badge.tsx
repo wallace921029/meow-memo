@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Sparkles } from "lucide-react";
 import { cn } from "cn";
@@ -9,14 +10,17 @@ export function EmbeddingBadge({
   hint,
   side = "top",
   className,
+  fallback = null,
 }: {
   status?: EmbeddingItemStatus;
   hint?: string;
   side?: "top" | "bottom" | "left" | "right";
   className?: string;
+  /** Shown in its place while there is no status, such as the icon of a list row. */
+  fallback?: ReactNode;
 }) {
   const { t } = useTranslation();
-  if (!status || status === "disabled") return null;
+  if (!status || status === "disabled") return fallback;
 
   const indexed = status === "indexed";
   const label = indexed ? t("embedding.itemIndexed") : t("embedding.itemPending");
