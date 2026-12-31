@@ -219,6 +219,11 @@ export type NoteType = "md" | "txt";
 
 export type EmbeddingItemStatus = "indexed" | "pending" | "disabled";
 
+export interface EmbeddingProgress {
+  queued_ids: string[];
+  indexed_ids: string[];
+}
+
 export interface NoteSummary {
   id: string;
   group_id: string | null;
@@ -923,6 +928,8 @@ export interface AutomationStatus {
   wiki_running: boolean;
   wiki_current_item: string | null;
   wiki_last_error: string | null;
+  wiki_retry_at: string | null;
+  wiki_failed_count: number;
 }
 
 export interface WikiBrokenLink {

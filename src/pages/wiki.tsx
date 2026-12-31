@@ -9,8 +9,7 @@ import {
   ArrowLeft,
   BookOpen,
   Bot,
-  Edit3,
-  Eye,
+  FilePenLine,
   FilePlus2,
   FileText,
   History,
@@ -33,6 +32,7 @@ import { api, getApiError } from "@/lib/api";
 import { parseFrontmatter, replaceFrontmatterBody } from "@/lib/frontmatter";
 import { preprocessWikilinks, WIKI_KB_SCHEME, WIKI_NOTE_SCHEME } from "@/lib/wikilinks";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { markIndexed, useEmbeddingProgress } from "@/hooks/use-embedding-progress";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
 import { useHideMobileDock } from "@/components/layout/shell-sidebar-context";
 import { MarkdownSlashEditor } from "@/components/notes/markdown-slash-editor";
@@ -93,6 +93,9 @@ export default function WikiPage() {
   const [noteLinks, setNoteLinks] = useState<NoteLinksResponse | null>(null);
   const [loadingNote, setLoadingNote] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [creating, setCreating] = useState(false);
+  // The new entry to open in the editor once it is loaded.
+  const editOnLoadId = useRef<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
   const [draftContent, setDraftContent] = useState("");
   const [dirty, setDirty] = useState(false);
@@ -112,6 +115,7 @@ export default function WikiPage() {
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>("compile");
   const [revisionsOpen, setRevisionsOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [discardOpen, setDiscardOpen] = useState(false);
 
   const openWorkbench = (nextTab: WorkbenchTab) => {
     setWorkbenchTab(nextTab);
@@ -150,6 +154,12 @@ export default function WikiPage() {
     return () => window.clearInterval(timer);
   }, [automation?.wiki_running, loadWorkspace]);
 
+  const embeddingItems = useMemo(() => [...pages, activeNote], [pages, activeNote]);
+  useEmbeddingProgress("note", embeddingItems, (ids) => {
+    setPages((prev) => markIndexed(prev, ids));
+    setActiveNote((prev) => prev && markIndexed([prev], ids)[0]);
+  });
+
   const loadNoteDetail = useCallback(async (id: string) => {
     setLoadingNote(true);
     try {
@@ -162,7 +172,8 @@ export default function WikiPage() {
       setDraftTitle(noteRes.data.title);
       setDraftContent(noteRes.data.content);
       setDirty(false);
-      setEditing(false);
+      setEditing(editOnLoadId.current === id);
+      if (editOnLoadId.current === id) editOnLoadId.current = null;
     } catch (err) {
       toast.add({ title: getApiError(err), type: "error" });
       setActiveNote(null);
@@ -228,6 +239,8 @@ export default function WikiPage() {
   };
 
   const handleCreateWikiPage = async (title = "") => {
+    if (creating) return;
+    setCreating(true);
     try {
       const gid = await ensureWikiGroupId();
       const finalTitle = title.trim() || t("wiki.newPageTitle");
@@ -238,11 +251,14 @@ export default function WikiPage() {
         group_id: gid,
         tags: ["wiki"],
       });
-      await loadWorkspace();
+      editOnLoadId.current = res.data.id;
       selectPage(res.data.id);
-      setEditing(true);
+      // The lists follow, the new entry does not have to wait for them.
+      void loadWorkspace();
     } catch (err) {
       toast.add({ title: getApiError(err), type: "error" });
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -259,6 +275,8 @@ export default function WikiPage() {
       setDraftTitle(data.title);
       setDraftContent(data.content);
       setDirty(false);
+      setWikiAutoMatch(null);
+      setEditing(false);
       toast.add({ title: t("common.saved"), type: "success" });
       const linksRes = await api
         .get<NoteLinksResponse>(`/notes/${data.id}/links`)
@@ -272,11 +290,22 @@ export default function WikiPage() {
     }
   };
 
+  const leaveEditor = () => {
+    setDiscardOpen(false);
+    if (activeNote) {
+      setDraftTitle(activeNote.title);
+      setDraftContent(activeNote.content);
+    }
+    setDirty(false);
+    setWikiAutoMatch(null);
+    setEditing(false);
+  };
+
   const handleDeleteNote = async () => {
     if (!activeNote) return;
     try {
       await api.delete(`/notes/${activeNote.id}`);
-      toast.add({ title: t("common.deleted"), type: "success" });
+      toast.add({ title: t("wiki.pageDeleted"), type: "success" });
       setDeleteOpen(false);
       selectPage(null);
       await loadWorkspace();
@@ -432,6 +461,7 @@ export default function WikiPage() {
             size="icon-sm"
             className="size-8.5 shrink-0 rounded-[11px] shadow-2xs"
             onClick={() => void handleCreateWikiPage()}
+            disabled={creating}
           >
             <Plus className="size-4" />
           </Button>
@@ -789,6 +819,7 @@ export default function WikiPage() {
                       variant="outline"
                       className="rounded-xl"
                       onClick={() => void handleCreateWikiPage()}
+                      disabled={creating}
                     >
                       <Plus className="size-3.5" />
                       {t("wiki.newPage")}
@@ -873,60 +904,67 @@ export default function WikiPage() {
 
             <EmbeddingBadge status={activeNote?.embedding_status} side="bottom" />
 
-            <SimpleTooltip content={t("wiki.revisionsTitle")} side="bottom">
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="rounded-xl text-muted-foreground"
-                onClick={() => setRevisionsOpen(true)}
-                aria-label={t("wiki.revisionsTitle")}
-              >
-                <History className="size-4" />
-              </Button>
-            </SimpleTooltip>
-
             {editing ? (
               <>
                 <Button
+                  variant="outline"
                   size="sm"
-                  className="h-8 rounded-xl text-xs"
+                  className="h-8 shrink-0 rounded-[10px] px-3 text-xs"
+                  disabled={saving}
+                  onClick={() => (dirty ? setDiscardOpen(true) : leaveEditor())}
+                >
+                  {t("common.cancel")}
+                </Button>
+                <Button
+                  size="sm"
+                  className="h-8 shrink-0 rounded-[10px] px-3 text-xs"
                   disabled={saving || !dirty}
                   onClick={() => void handleSaveNote()}
                 >
                   <Save className="size-3.5" />
-                  {t("common.save")}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="rounded-xl"
-                  onClick={() => setEditing(false)}
-                  aria-label={t("notes.viewPreview")}
-                >
-                  <Eye className="size-4" />
+                  {saving ? t("common.saving") : t("common.save")}
                 </Button>
               </>
             ) : (
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="rounded-xl text-muted-foreground"
-                onClick={() => setEditing(true)}
-                aria-label={t("common.edit")}
-              >
-                <Edit3 className="size-4" />
-              </Button>
+              <>
+                <SimpleTooltip content={t("wiki.revisionsTitle")} side="bottom">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    className="rounded-xl text-muted-foreground"
+                    onClick={() => setRevisionsOpen(true)}
+                    aria-label={t("wiki.revisionsTitle")}
+                  >
+                    <History className="size-4" />
+                  </Button>
+                </SimpleTooltip>
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    aria-label={t("notes.moreActions")}
+                    className="flex size-8 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors outline-none hover:bg-foreground/[0.06] hover:text-foreground"
+                  >
+                    <MoreHorizontal className="size-4" />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-44">
+                    <DropdownMenuItem variant="destructive" onClick={() => setDeleteOpen(true)}>
+                      <Trash2 className="size-3.5" />
+                      {t("notes.moveToTrash")}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-label={t("common.edit")}
+                  className="h-8 shrink-0 rounded-[10px] px-2 text-xs sm:px-3"
+                  disabled={!activeNote}
+                  onClick={() => setEditing(true)}
+                >
+                  <FilePenLine className="size-3.5" />
+                  <span className="hidden sm:inline">{t("common.edit")}</span>
+                </Button>
+              </>
             )}
-
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="rounded-xl text-muted-foreground hover:text-destructive"
-              onClick={() => setDeleteOpen(true)}
-              aria-label={t("common.delete")}
-            >
-              <Trash2 className="size-4" />
-            </Button>
           </div>
 
           {loadingNote ? (
@@ -1050,10 +1088,21 @@ export default function WikiPage() {
       />
 
       <ConfirmDialog
+        open={discardOpen}
+        onOpenChange={setDiscardOpen}
+        title={t("wiki.discardTitle")}
+        description={t("wiki.discardDesc")}
+        cancelLabel={t("wiki.keepEditing")}
+        confirmLabel={t("wiki.discard")}
+        destructive
+        onConfirm={leaveEditor}
+      />
+
+      <ConfirmDialog
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
-        title={t("notes.deleteConfirmTitle")}
-        description={t("notes.deleteConfirmDesc", { title: activeNote?.title || "" })}
+        title={t("wiki.deletePageTitle")}
+        description={t("wiki.deletePageDesc", { title: activeNote?.title || "" })}
         confirmLabel={t("common.delete")}
         destructive
         onConfirm={() => void handleDeleteNote()}

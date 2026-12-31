@@ -376,8 +376,8 @@ export function NoteShareDialog({
                     onChange={(e) => setPasswordInput(e.target.value)}
                     placeholder={
                       share.has_password
-                        ? t("share.passwordChangePlaceholder")
-                        : t("share.passwordSetPlaceholder")
+                        ? t("share.passwordSetPlaceholder")
+                        : t("share.passwordNewPlaceholder")
                     }
                     className="h-10.5 rounded-xl bg-secondary text-xs sm:h-9.5"
                   />
@@ -412,7 +412,7 @@ export function NoteShareDialog({
                         )
                       }
                     >
-                      {t("share.clearPassword")}
+                      {t("share.passwordClear")}
                     </Button>
                   )}
                 </div>

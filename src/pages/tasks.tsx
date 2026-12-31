@@ -1008,13 +1008,13 @@ export default function TasksPage() {
                           <MoreHorizontal className="size-3.5" />
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="w-40">
-                          <DropdownMenuItem onClick={() => setCollabProjectTarget(proj)}>
-                            <Users className="size-3.5" />
-                            {t("collab.manageMembersBtn")}
-                          </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => openEditProject(proj)}>
                             <Pencil className="size-3.5" />
                             {t("tasks.editProject")}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => setCollabProjectTarget(proj)}>
+                            <Users className="size-3.5" />
+                            {t("collab.manageMembersBtn")}
                           </DropdownMenuItem>
                           <DropdownMenuSeparator />
                           <DropdownMenuItem
@@ -1093,16 +1093,18 @@ export default function TasksPage() {
                           <MoreHorizontal className="size-3.5" />
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="w-40">
+                          {proj.my_role === "owner" && (
+                            <DropdownMenuItem onClick={() => openEditProject(proj)}>
+                              <Pencil className="size-3.5" />
+                              {t("tasks.editProject")}
+                            </DropdownMenuItem>
+                          )}
                           <DropdownMenuItem onClick={() => setCollabProjectTarget(proj)}>
                             <Users className="size-3.5" />
                             {t("collab.manageMembersBtn")}
                           </DropdownMenuItem>
                           {proj.my_role === "owner" && (
                             <>
-                              <DropdownMenuItem onClick={() => openEditProject(proj)}>
-                                <Pencil className="size-3.5" />
-                                {t("tasks.editProject")}
-                              </DropdownMenuItem>
                               <DropdownMenuSeparator />
                               <DropdownMenuItem
                                 variant="destructive"
@@ -1700,20 +1702,20 @@ export default function TasksPage() {
                         <DropdownMenuItem
                           onClick={() => {
                             setMobileDrawerOpen(false);
-                            setCollabProjectTarget(proj);
-                          }}
-                        >
-                          <Users className="size-3.5" />
-                          {t("collab.manageMembersBtn")}
-                        </DropdownMenuItem>
-                        <DropdownMenuItem
-                          onClick={() => {
-                            setMobileDrawerOpen(false);
                             openEditProject(proj);
                           }}
                         >
                           <Pencil className="size-3.5" />
                           {t("tasks.editProject")}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          onClick={() => {
+                            setMobileDrawerOpen(false);
+                            setCollabProjectTarget(proj);
+                          }}
+                        >
+                          <Users className="size-3.5" />
+                          {t("collab.manageMembersBtn")}
                         </DropdownMenuItem>
                         <DropdownMenuSeparator />
                         <DropdownMenuItem
@@ -1778,6 +1780,17 @@ export default function TasksPage() {
                           <MoreHorizontal className="size-3.5" />
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="w-40">
+                          {proj.my_role === "owner" && (
+                            <DropdownMenuItem
+                              onClick={() => {
+                                setMobileDrawerOpen(false);
+                                openEditProject(proj);
+                              }}
+                            >
+                              <Pencil className="size-3.5" />
+                              {t("tasks.editProject")}
+                            </DropdownMenuItem>
+                          )}
                           <DropdownMenuItem
                             onClick={() => {
                               setMobileDrawerOpen(false);
@@ -1789,15 +1802,6 @@ export default function TasksPage() {
                           </DropdownMenuItem>
                           {proj.my_role === "owner" && (
                             <>
-                              <DropdownMenuItem
-                                onClick={() => {
-                                  setMobileDrawerOpen(false);
-                                  openEditProject(proj);
-                                }}
-                              >
-                                <Pencil className="size-3.5" />
-                                {t("tasks.editProject")}
-                              </DropdownMenuItem>
                               <DropdownMenuSeparator />
                               <DropdownMenuItem
                                 variant="destructive"

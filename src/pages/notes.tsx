@@ -44,7 +44,7 @@ import {
 } from "lucide-react";
 import axios from "axios";
 import { useAuth } from "@/context/auth-context";
-import { SPRING_BOUNCY, SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
+import { SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import { api, getApiError } from "@/lib/api";
 import { formatFileSizeLimit, getUserLevelMeta, MIB } from "@/lib/user-levels";
 import { preprocessWikilinks, WIKI_KB_SCHEME, WIKI_NOTE_SCHEME } from "@/lib/wikilinks";
@@ -112,6 +112,7 @@ import {
 } from "@/components/notes/markdown-slash-editor";
 import { NoteAttachments } from "@/components/files/attachment-panel";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { markIndexed, useEmbeddingProgress } from "@/hooks/use-embedding-progress";
 import { useAttachments } from "@/components/files/use-attachments";
 import { markdownFiles } from "@/components/files/markdown-files";
 import { buildMarkdownReference } from "@/lib/files";
@@ -793,6 +794,12 @@ export default function NotesPage() {
     }
   }, [t]);
 
+  const embeddingItems = useMemo(() => [...notes, activeNote], [notes, activeNote]);
+  useEmbeddingProgress("note", embeddingItems, (ids) => {
+    setNotes((prev) => markIndexed(prev, ids));
+    setActiveNote((prev) => prev && markIndexed([prev], ids)[0]);
+  });
+
   const loadNoteDetail = useCallback(
     async (id: string) => {
       setLoadingNote(true);
@@ -1423,12 +1430,6 @@ export default function NotesPage() {
             <DropdownMenuContent align="end" className="w-44">
               {n.my_role !== "viewer" && (
                 <>
-                  {n.my_role === "owner" && (
-                    <DropdownMenuItem onClick={() => openMoveNoteDialog(n)}>
-                      <FolderInput className="size-3.5" />
-                      {t("notes.moveToGroupMenu")}
-                    </DropdownMenuItem>
-                  )}
                   <DropdownMenuItem onClick={() => openRenameNoteDialog(n)}>
                     <Pencil className="size-3.5" />
                     {t("notes.rename")}
@@ -1437,6 +1438,12 @@ export default function NotesPage() {
                     {n.is_pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
                     {n.is_pinned ? t("notes.unpinNote") : t("notes.pinNote")}
                   </DropdownMenuItem>
+                  {n.my_role === "owner" && (
+                    <DropdownMenuItem onClick={() => openMoveNoteDialog(n)}>
+                      <FolderInput className="size-3.5" />
+                      {t("notes.moveToGroupMenu")}
+                    </DropdownMenuItem>
+                  )}
                 </>
               )}
               <DropdownMenuItem
@@ -1594,6 +1601,13 @@ export default function NotesPage() {
                           <DropdownMenuSeparator />
                         </>
                       )}
+                      {(group.my_role === "owner" ||
+                        (group.my_role === "editor" && Boolean(group.parent_id))) && (
+                        <DropdownMenuItem onClick={() => openRenameGroup(group)}>
+                          <Pencil className="size-3.5" />
+                          {t("notes.rename")}
+                        </DropdownMenuItem>
+                      )}
                       <DropdownMenuItem onClick={() => setCollabGroupTarget(group)}>
                         <Users className="size-3.5" />
                         {t("collab.folderCollaborators")}
@@ -1602,10 +1616,6 @@ export default function NotesPage() {
                         (group.my_role === "editor" && Boolean(group.parent_id))) && (
                         <>
                           <DropdownMenuSeparator />
-                          <DropdownMenuItem onClick={() => openRenameGroup(group)}>
-                            <Pencil className="size-3.5" />
-                            {t("notes.rename")}
-                          </DropdownMenuItem>
                           <DropdownMenuItem
                             variant="destructive"
                             onClick={() => setDeleteGroupTarget(group)}
@@ -1877,6 +1887,69 @@ export default function NotesPage() {
     </div>
   );
 
+  const openShareDialog = () => {
+    if (!activeNote) return;
+    setShareDialogNote({
+      id: activeNote.id,
+      title: title.trim() || activeNote.title,
+      myRole: activeNote.my_role,
+    });
+  };
+
+  const isActiveNoteShared = Boolean(
+    activeNote?.is_shared ||
+      activeNote?.is_shared_with_me ||
+      (activeNote?.collaborator_count ?? 0) > 0,
+  );
+
+  /** Actions of the open note, the same on mobile and desktop. */
+  const noteMenu = (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        aria-label={t("notes.moreNoteActions")}
+        className="flex size-8 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors outline-none hover:bg-foreground/[0.06] hover:text-foreground"
+      >
+        <MoreHorizontal className="size-4" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-44">
+        {!isReadOnlyNote && (
+          <DropdownMenuItem
+            onClick={() => {
+              setIsPinned(!isPinned);
+              setDirty(true);
+            }}
+          >
+            {isPinned ? <PinOff className="size-3.5 text-primary" /> : <Pin className="size-3.5" />}
+            {isPinned ? t("notes.unpinNote") : t("notes.pinNote")}
+          </DropdownMenuItem>
+        )}
+        {activeNote?.my_role === "owner" && (
+          <DropdownMenuItem onClick={() => openMoveNoteDialog({ ...activeNote, excerpt: "" })}>
+            <FolderInput className="size-3.5" />
+            {t("notes.moveToGroupMenu")}
+          </DropdownMenuItem>
+        )}
+        <DropdownMenuItem onClick={openShareDialog}>
+          <Share2 className={`size-3.5 ${isActiveNoteShared ? "text-primary" : ""}`} />
+          {t("notes.shareNote")}
+        </DropdownMenuItem>
+        <DropdownMenuItem onClick={() => void handleExportSingle()}>
+          <Download className="size-3.5" />
+          {t("notes.exportMd")}
+        </DropdownMenuItem>
+        {canDeleteActiveNote && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onClick={() => void handleDeleteNote()}>
+              <Trash2 className="size-3.5" />
+              {t("notes.moveToTrash")}
+            </DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+
   return (
     <div className="flex h-full w-full overflow-hidden bg-transparent">
       {/* Hidden File Input */}
@@ -2002,70 +2075,7 @@ export default function NotesPage() {
                     <SlidersHorizontal className="size-3.5" />
                   </Button>
 
-                  {/* Mobile More Actions Menu */}
-                  <DropdownMenu>
-                    <DropdownMenuTrigger
-                      aria-label={t("notes.moreNoteActions")}
-                      className="flex size-8 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors outline-none hover:bg-foreground/[0.06] hover:text-foreground"
-                    >
-                      <MoreHorizontal className="size-4" />
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end" className="w-44">
-                      <DropdownMenuItem
-                        onClick={() => {
-                          setIsPinned(!isPinned);
-                          setDirty(true);
-                        }}
-                      >
-                        {isPinned ? (
-                          <PinOff className="size-3.5 text-primary" />
-                        ) : (
-                          <Pin className="size-3.5" />
-                        )}
-                        {isPinned ? t("notes.unpinNote") : t("notes.pinNote")}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onClick={() => {
-                          if (activeNote) {
-                            openMoveNoteDialog({ ...activeNote, excerpt: "" });
-                          }
-                        }}
-                      >
-                        <FolderInput className="size-3.5" />
-                        {t("notes.moveToGroupMenu")}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onClick={() => {
-                          if (activeNote) {
-                            setShareDialogNote({
-                              id: activeNote.id,
-                              title: title.trim() || activeNote.title,
-                              myRole: activeNote.my_role,
-                            });
-                          }
-                        }}
-                      >
-                        <Share2 className="size-3.5" />
-                        {t("notes.shareNote")}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem onClick={() => void handleExportSingle()}>
-                        <Download className="size-3.5" />
-                        {t("notes.exportMd")}
-                      </DropdownMenuItem>
-                      {canDeleteActiveNote && (
-                        <>
-                          <DropdownMenuSeparator />
-                          <DropdownMenuItem
-                            variant="destructive"
-                            onClick={() => void handleDeleteNote()}
-                          >
-                            <Trash2 className="size-3.5" />
-                            {t("notes.moveToTrash")}
-                          </DropdownMenuItem>
-                        </>
-                      )}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
+                  {noteMenu}
 
                   {/* Mobile Primary Save Action */}
                   {!isReadOnlyNote && (
@@ -2299,7 +2309,8 @@ export default function NotesPage() {
                   <Button
                     variant="ghost"
                     size="sm"
-                    className={`h-7.5 rounded-[9px] px-2 text-xs @3xl/toolbar:px-2.5 transition-colors ${
+                    aria-label={metaExpanded ? t("notes.metaHide") : t("notes.metaShow")}
+                    className={`h-7.5 rounded-[9px] px-2 text-xs transition-colors ${
                       metaExpanded
                         ? "bg-accent text-accent-foreground hover:bg-accent/80"
                         : "text-muted-foreground hover:text-foreground"
@@ -2307,88 +2318,11 @@ export default function NotesPage() {
                     onClick={() => setMetaExpanded((prev) => !prev)}
                   >
                     <SlidersHorizontal className="size-3.5" />
-                    <span className="hidden @3xl/toolbar:inline">{t("notes.metaLabel")}</span>
                   </Button>
                 </SimpleTooltip>
 
                 {!isMobile && attachmentButton}
-                <SimpleTooltip
-                  content={isPinned ? t("notes.unpinNote") : t("notes.pinShort")}
-                  side="bottom"
-                >
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="rounded-xl text-muted-foreground"
-                    onClick={() => {
-                      setIsPinned(!isPinned);
-                      setDirty(true);
-                    }}
-                  >
-                    <motion.span
-                      key={String(isPinned)}
-                      initial={{ scale: 0.55, rotate: -25 }}
-                      animate={{ scale: 1, rotate: 0 }}
-                      transition={SPRING_BOUNCY}
-                      className="inline-flex items-center justify-center"
-                    >
-                      {isPinned ? (
-                        <PinOff className="size-3.5 text-primary" />
-                      ) : (
-                        <Pin className="size-3.5" />
-                      )}
-                    </motion.span>
-                  </Button>
-                </SimpleTooltip>
-                <SimpleTooltip
-                  content={activeNote?.is_shared ? t("notes.sharedBadge") : t("notes.shareNote")}
-                  side="bottom"
-                >
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className={`rounded-xl transition-colors ${
-                      activeNote?.is_shared ||
-                      activeNote?.is_shared_with_me ||
-                      (activeNote?.collaborator_count ?? 0) > 0
-                        ? "bg-primary/10 text-primary hover:bg-primary/15"
-                        : "text-muted-foreground"
-                    }`}
-                    onClick={() => {
-                      if (activeNote) {
-                        setShareDialogNote({
-                          id: activeNote.id,
-                          title: title.trim() || activeNote.title,
-                          myRole: activeNote.my_role,
-                        });
-                      }
-                    }}
-                  >
-                    <Share2 className="size-3.5" />
-                  </Button>
-                </SimpleTooltip>
-                <SimpleTooltip content={t("notes.exportMd")} side="bottom">
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="rounded-xl text-muted-foreground"
-                    onClick={() => void handleExportSingle()}
-                  >
-                    <Download className="size-3.5" />
-                  </Button>
-                </SimpleTooltip>
-                {canDeleteActiveNote && (
-                  <SimpleTooltip content={t("notes.moveToTrash")} side="bottom">
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      className="rounded-xl text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                      onClick={() => void handleDeleteNote()}
-                    >
-                      <Trash2 className="size-3.5" />
-                    </Button>
-                  </SimpleTooltip>
-                )}
+                {noteMenu}
                 {isReadOnlyNote ? (
                   <span className="inline-flex h-7.5 items-center gap-1 rounded-[9px] bg-secondary px-2.5 text-xs font-medium text-muted-foreground">
                     <Eye className="size-3.5" />
@@ -2398,7 +2332,7 @@ export default function NotesPage() {
                   <Button
                     size="sm"
                     aria-label={dirty ? t("common.save") : t("common.saved")}
-                    className="h-7.5 rounded-[9px] px-2 text-xs @xl/toolbar:px-3"
+                    className="h-8 shrink-0 rounded-[10px] px-2 text-xs @xl/toolbar:px-3"
                     disabled={saving || attachments.progress !== null || !dirty}
                     onClick={() => void handleSave()}
                   >

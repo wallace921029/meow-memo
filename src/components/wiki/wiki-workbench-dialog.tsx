@@ -72,7 +72,6 @@ interface WikiWorkbenchDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initialTab?: TabId;
-  initialDocIds?: string[];
   initialNoteIds?: string[];
   onOpenNote?: (noteId: string) => void;
   onWikiMutated?: () => void;
@@ -92,7 +91,6 @@ export function WikiWorkbenchDialog({
   open,
   onOpenChange,
   initialTab = "query",
-  initialDocIds,
   initialNoteIds,
   onOpenNote,
   onWikiMutated,
@@ -172,12 +170,11 @@ export function WikiWorkbenchDialog({
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
-    if (initialDocIds?.length) setSelectedDocIds(initialDocIds);
     if (initialNoteIds?.length) setSelectedNoteIds(initialNoteIds);
     setCompileResult(null);
     void loadBasics();
     if (initialTab === "lint") void runLint(false);
-  }, [open, initialTab, initialDocIds, initialNoteIds, loadBasics, runLint]);
+  }, [open, initialTab, initialNoteIds, loadBasics, runLint]);
 
   const flatGroups = useMemo(() => flattenGroups(groups), [groups]);
 

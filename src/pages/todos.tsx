@@ -745,13 +745,13 @@ export default function TodosPage() {
                           <MoreHorizontal className="size-3.5" />
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="w-40">
-                          <DropdownMenuItem onClick={() => setCollabListTarget(lst)}>
-                            <Users className="size-3.5" />
-                            {t("collab.manageMembersBtn")}
-                          </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => openEditList(lst)}>
                             <Pencil className="size-3.5" />
                             {t("todos.editList")}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => setCollabListTarget(lst)}>
+                            <Users className="size-3.5" />
+                            {t("collab.manageMembersBtn")}
                           </DropdownMenuItem>
                           <DropdownMenuSeparator />
                           <DropdownMenuItem
@@ -829,16 +829,18 @@ export default function TodosPage() {
                           <MoreHorizontal className="size-3.5" />
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="w-40">
+                          {lst.my_role === "owner" && (
+                            <DropdownMenuItem onClick={() => openEditList(lst)}>
+                              <Pencil className="size-3.5" />
+                              {t("todos.editList")}
+                            </DropdownMenuItem>
+                          )}
                           <DropdownMenuItem onClick={() => setCollabListTarget(lst)}>
                             <Users className="size-3.5" />
                             {t("collab.manageMembersBtn")}
                           </DropdownMenuItem>
                           {lst.my_role === "owner" && (
                             <>
-                              <DropdownMenuItem onClick={() => openEditList(lst)}>
-                                <Pencil className="size-3.5" />
-                                {t("todos.editList")}
-                              </DropdownMenuItem>
                               <DropdownMenuSeparator />
                               <DropdownMenuItem
                                 variant="destructive"
@@ -1596,20 +1598,20 @@ export default function TodosPage() {
                           <DropdownMenuItem
                             onClick={() => {
                               setMobileDrawerOpen(false);
-                              setCollabListTarget(lst);
-                            }}
-                          >
-                            <Users className="size-3.5" />
-                            {t("collab.manageMembersBtn")}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            onClick={() => {
-                              setMobileDrawerOpen(false);
                               openEditList(lst);
                             }}
                           >
                             <Pencil className="size-3.5" />
                             {t("todos.editList")}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            onClick={() => {
+                              setMobileDrawerOpen(false);
+                              setCollabListTarget(lst);
+                            }}
+                          >
+                            <Users className="size-3.5" />
+                            {t("collab.manageMembersBtn")}
                           </DropdownMenuItem>
                           <DropdownMenuSeparator />
                           <DropdownMenuItem
@@ -1676,6 +1678,17 @@ export default function TodosPage() {
                           <MoreHorizontal className="size-4" />
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="w-40">
+                          {lst.my_role === "owner" && (
+                            <DropdownMenuItem
+                              onClick={() => {
+                                setMobileDrawerOpen(false);
+                                openEditList(lst);
+                              }}
+                            >
+                              <Pencil className="size-3.5" />
+                              {t("todos.editList")}
+                            </DropdownMenuItem>
+                          )}
                           <DropdownMenuItem
                             onClick={() => {
                               setMobileDrawerOpen(false);
@@ -1687,15 +1700,6 @@ export default function TodosPage() {
                           </DropdownMenuItem>
                           {lst.my_role === "owner" && (
                             <>
-                              <DropdownMenuItem
-                                onClick={() => {
-                                  setMobileDrawerOpen(false);
-                                  openEditList(lst);
-                                }}
-                              >
-                                <Pencil className="size-3.5" />
-                                {t("todos.editList")}
-                              </DropdownMenuItem>
                               <DropdownMenuSeparator />
                               <DropdownMenuItem
                                 variant="destructive"

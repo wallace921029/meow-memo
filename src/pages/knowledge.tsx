@@ -58,6 +58,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { MeowEmptyCat } from "@/components/ui/meow-logo";
@@ -495,6 +496,7 @@ export default function KnowledgePage() {
                     <Pencil className="size-3.5" />
                     {t("knowledge.editBase")}
                   </DropdownMenuItem>
+                  <DropdownMenuSeparator />
                   <DropdownMenuItem variant="destructive" onClick={() => setDeleteTarget(base)}>
                     <Trash2 className="size-3.5" />
                     {t("common.delete")}

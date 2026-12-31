@@ -477,7 +477,8 @@ function Editor({
             <Button
               variant="ghost"
               size="sm"
-              className={`h-7.5 rounded-[9px] px-2 text-xs transition-colors @3xl/toolbar:px-2.5 ${
+              aria-label={metaExpanded ? t("notes.metaHide") : t("notes.metaShow")}
+              className={`h-7.5 rounded-[9px] px-2 text-xs transition-colors ${
                 metaExpanded
                   ? "bg-accent text-accent-foreground hover:bg-accent/80"
                   : "text-muted-foreground hover:text-foreground"
@@ -485,7 +486,6 @@ function Editor({
               onClick={() => setMetaExpanded((prev) => !prev)}
             >
               <SlidersHorizontal className="size-3.5" />
-              <span className="hidden @3xl/toolbar:inline">{t("notes.metaLabel")}</span>
             </Button>
           </SimpleTooltip>
 

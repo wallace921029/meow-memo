@@ -55,6 +55,19 @@ export default function AutomationSettingsPage() {
     }
   };
 
+  const retryWiki = async () => {
+    setSavingKey("wiki");
+    try {
+      // Turning it on again, even if it is on, puts failed items back in the queue.
+      await api.put("/wiki/config", { auto_wiki_compile: true });
+      await reload();
+    } catch (err) {
+      toast.add({ title: getApiError(err), type: "error" });
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
   const embPct =
     statusData && statusData.embedding_total_count > 0
       ? Math.round((statusData.embedding_indexed_count / statusData.embedding_total_count) * 100)
@@ -208,7 +221,28 @@ export default function AutomationSettingsPage() {
             {statusData.wiki_last_error && (
               <div className="flex items-start gap-2 rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive">
                 <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
-                <span className="break-all">{statusData.wiki_last_error}</span>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="break-all">{statusData.wiki_last_error}</p>
+                  <p className="text-muted-foreground">
+                    {statusData.wiki_retry_at
+                      ? t("automation.wikiRetryAt", {
+                          time: new Date(statusData.wiki_retry_at).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          }),
+                        })
+                      : t("automation.wikiGivenUp", { count: statusData.wiki_failed_count })}
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 shrink-0 rounded-[9px] px-2.5 text-xs text-foreground"
+                  disabled={savingKey === "wiki"}
+                  onClick={() => void retryWiki()}
+                >
+                  {t("automation.wikiRetryNow")}
+                </Button>
               </div>
             )}
 

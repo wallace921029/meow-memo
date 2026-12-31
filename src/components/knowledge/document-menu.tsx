@@ -54,16 +54,6 @@ export function DocumentMenu({
           <MoreHorizontal className="size-4" />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-44">
-          {(failed || missingVectors(document, semantic) > 0) && (
-            <DropdownMenuItem
-              onClick={() =>
-                void run(() => api.post(`/knowledge/documents/${document.id}/retry`), onChanged)
-              }
-            >
-              <RotateCw className="size-3.5" />
-              {t(failed ? "knowledge.retry" : "knowledge.computeVectors")}
-            </DropdownMenuItem>
-          )}
           {document.kind === "text" && (
             <DropdownMenuItem onClick={() => void navigate(`/knowledge/${document.id}/edit`)}>
               <FilePenLine className="size-3.5" />
@@ -74,6 +64,16 @@ export function DocumentMenu({
             <Pencil className="size-3.5" />
             {t("knowledge.editDocument")}
           </DropdownMenuItem>
+          {(failed || missingVectors(document, semantic) > 0) && (
+            <DropdownMenuItem
+              onClick={() =>
+                void run(() => api.post(`/knowledge/documents/${document.id}/retry`), onChanged)
+              }
+            >
+              <RotateCw className="size-3.5" />
+              {t(failed ? "knowledge.retry" : "knowledge.computeVectors")}
+            </DropdownMenuItem>
+          )}
           {document.file && (
             <DropdownMenuItem
               onClick={() =>

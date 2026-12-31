@@ -13,7 +13,6 @@ import {
   Link2,
   Quote,
   RotateCw,
-  Sparkles,
 } from "lucide-react";
 import { motion } from "motion/react";
 import ReactMarkdown from "react-markdown";
@@ -38,7 +37,6 @@ import { DocumentStatus, isProcessing } from "@/components/knowledge/document-st
 import { FailedReasonModal } from "@/components/knowledge/failed-reason-modal";
 import { SourceFileViewer } from "@/components/knowledge/source-file-viewer";
 import { SourceWebViewer } from "@/components/knowledge/source-web-viewer";
-import { WikiWorkbenchDialog } from "@/components/wiki/wiki-workbench-dialog";
 import { SidebarExpandLogoButton } from "@/components/layout/app-shell";
 import { Button } from "@/components/ui/button";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
@@ -189,7 +187,6 @@ function Reader({
   const [retrying, setRetrying] = useState(false);
   const [failedSheetOpen, setFailedSheetOpen] = useState(false);
   const [citations, setCitations] = useState<KnowledgeCitationItem[]>([]);
-  const [wikiOpen, setWikiOpen] = useState(false);
   const [selection, setSelection] = useState<Excerpt | null>(null);
   const [excerpt, setExcerpt] = useState<Excerpt | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
@@ -476,32 +473,6 @@ function Reader({
             </SimpleTooltip>
           </>
         )}
-        {document?.status === "ready" && (
-          <SimpleTooltip content={t("wiki.compileToWiki")} side="bottom">
-            <Button
-              variant="ghost"
-              size="sm"
-              aria-label={t("wiki.compileToWiki")}
-              className="size-8 shrink-0 rounded-[10px] p-0 text-xs text-primary hover:bg-primary/10 sm:w-auto sm:px-2.5"
-              onClick={() => setWikiOpen(true)}
-            >
-              <Sparkles className="size-4 sm:size-3.5" />
-              <span className="hidden lg:inline">{t("wiki.compileToWiki")}</span>
-            </Button>
-          </SimpleTooltip>
-        )}
-        {document?.kind === "text" && (
-          <Button
-            variant="ghost"
-            size="sm"
-            aria-label={t("knowledge.editContent")}
-            className="size-8 shrink-0 rounded-[10px] p-0 text-xs sm:w-auto sm:px-2.5"
-            onClick={() => void navigate(`/knowledge/${document.id}/edit`)}
-          >
-            <FilePenLine className="size-4 sm:size-3.5" />
-            <span className="hidden sm:inline">{t("common.edit")}</span>
-          </Button>
-        )}
         {document && (
           <DocumentMenu
             document={document}
@@ -510,6 +481,18 @@ function Reader({
             onChanged={() => void loadDocument()}
             onDeleted={back}
           />
+        )}
+        {document?.kind === "text" && (
+          <Button
+            variant="outline"
+            size="sm"
+            aria-label={t("knowledge.editContent")}
+            className="h-8 shrink-0 rounded-[10px] px-2 text-xs sm:px-3"
+            onClick={() => void navigate(`/knowledge/${document.id}/edit`)}
+          >
+            <FilePenLine className="size-3.5" />
+            <span className="hidden sm:inline">{t("common.edit")}</span>
+          </Button>
         )}
       </div>
 
@@ -716,15 +699,6 @@ function Reader({
           void handleRetry();
         }}
       />
-      {document && (
-        <WikiWorkbenchDialog
-          open={wikiOpen}
-          onOpenChange={setWikiOpen}
-          initialTab="compile"
-          initialDocIds={[document.id]}
-          onWikiMutated={() => void loadDocument()}
-        />
-      )}
     </div>
   );
 }

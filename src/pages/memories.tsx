@@ -46,6 +46,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { MemoryEditor } from "@/components/memories/memory-editor";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { markIndexed, useEmbeddingProgress } from "@/hooks/use-embedding-progress";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -306,6 +307,8 @@ export default function MemoriesPage() {
     },
     [buildFilterParams, isMobile, setPage, t],
   );
+
+  useEmbeddingProgress("memory", memories, (ids) => setMemories((prev) => markIndexed(prev, ids)));
 
   const reloadCurrentView = useCallback(async () => {
     if (isMobile) {
