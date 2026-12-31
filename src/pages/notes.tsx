@@ -187,7 +187,6 @@ export default function NotesPage() {
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
   const [groupId, setGroupId] = useState<string>("");
-  const [isPinned, setIsPinned] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [insertedImages, setInsertedImages] = useState<Set<string>>(() => new Set());
   const [saving, setSaving] = useState(false);
@@ -610,7 +609,6 @@ export default function NotesPage() {
     setTitle(isUntitledPlaceholder(n.title) && !n.content.trim() ? "" : n.title);
     setContent(hydratedContent);
     setGroupId(n.group_id || "");
-    setIsPinned(n.is_pinned);
     setDirty(false);
     setInsertedImages(new Set());
   }, []);
@@ -705,7 +703,6 @@ export default function NotesPage() {
           content,
           note_type: "md",
           tags: fm.tags,
-          is_pinned: isPinned,
         };
         if (activeNote.my_role === "owner") {
           payload.group_id = groupId || null;
@@ -754,7 +751,7 @@ export default function NotesPage() {
         setSaving(false);
       }
     },
-    [activeNote, saving, attachments.progress, reloadFiles, title, content, groupId, isPinned, loadNotes, loadGroups, t],
+    [activeNote, saving, attachments.progress, reloadFiles, title, content, groupId, loadNotes, loadGroups, t],
   );
 
   useEffect(() => {
@@ -866,17 +863,28 @@ export default function NotesPage() {
     await handleDeleteNoteById(activeNote.id);
   };
 
+  /** Something other than the text was changed at once. Unsaved text in the editor stays. */
+  const updateOpenNote = (saved: Note, change: Partial<Note>) => {
+    setActiveNote((prev) => {
+      if (prev?.id !== saved.id) return prev;
+      // Every change counts the version up. Taking more than one step would hide that someone
+      // else edited the note meanwhile, and saving would overwrite their text.
+      const onlyOurs = saved.version === (prev.version ?? 0) + 1;
+      return { ...prev, ...change, version: onlyOurs ? saved.version : prev.version };
+    });
+  };
+
   const handleMoveNoteToGroup = async (noteId: string, targetGroupId: string | null) => {
     const existing = notes.find((n) => n.id === noteId);
     if (existing && (existing.group_id || null) === targetGroupId) return;
     try {
-      await api.patch(`/notes/${noteId}`, { group_id: targetGroupId });
+      const { data } = await api.patch<Note>(`/notes/${noteId}`, { group_id: targetGroupId });
       if (targetGroupId) {
         setExpandedIds((prev) => new Set(prev).add(targetGroupId));
       }
       if (activeNote?.id === noteId) {
         setGroupId(targetGroupId || "");
-        setActiveNote((prev) => (prev ? { ...prev, group_id: targetGroupId } : null));
+        updateOpenNote(data, { group_id: targetGroupId });
       }
       setStatusMsg(
         targetGroupId
@@ -891,14 +899,10 @@ export default function NotesPage() {
     }
   };
 
-  const handleTogglePinNote = async (n: NoteSummary) => {
-    const nextPinned = !n.is_pinned;
+  const handleTogglePinNote = async (n: Pick<Note, "id" | "is_pinned">) => {
     try {
-      await api.patch(`/notes/${n.id}`, { is_pinned: nextPinned });
-      if (activeNote?.id === n.id) {
-        setIsPinned(nextPinned);
-        setActiveNote((prev) => (prev ? { ...prev, is_pinned: nextPinned } : null));
-      }
+      const { data } = await api.patch<Note>(`/notes/${n.id}`, { is_pinned: !n.is_pinned });
+      updateOpenNote(data, { is_pinned: data.is_pinned });
       await loadNotes();
     } catch (err) {
       setStatusMsg(getApiError(err, t("notes.pinUpdateFailed")));
@@ -942,10 +946,10 @@ export default function NotesPage() {
     if (!trimmed) return;
     const targetId = renameNoteTarget.id;
     try {
-      await api.patch(`/notes/${targetId}`, { title: trimmed });
+      const { data } = await api.patch<Note>(`/notes/${targetId}`, { title: trimmed });
       if (activeNote?.id === targetId) {
         setTitle(trimmed);
-        setActiveNote((prev) => (prev ? { ...prev, title: trimmed } : null));
+        updateOpenNote(data, { title: trimmed });
       }
       setRenameNoteTarget(null);
       await loadNotes();
@@ -1133,8 +1137,7 @@ export default function NotesPage() {
       setDirty(true);
     },
     togglePin: () => {
-      setIsPinned(!isPinned);
-      setDirty(true);
+      if (activeNote) void handleTogglePinNote(activeNote);
     },
     move: () => {
       if (activeNote) openMoveNoteDialog({ ...activeNote, excerpt: "" });
@@ -1205,7 +1208,6 @@ export default function NotesPage() {
       setTitle(latest.title);
       setContent(latest.content);
       setGroupId(latest.group_id || "");
-      setIsPinned(latest.is_pinned);
       setDirty(false);
       setInsertedImages(new Set());
       reloadFiles();
@@ -1312,7 +1314,6 @@ export default function NotesPage() {
               derivedTitle={derivedTitle}
               groupTrail={currentGroupTrail}
               attachments={visibleAttachments}
-              isPinned={isPinned}
               readOnly={isReadOnlyNote}
               dirty={dirty}
               saving={saving}

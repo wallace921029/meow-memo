@@ -69,7 +69,6 @@ interface NoteHeaderProps {
   derivedTitle: string;
   groupTrail: string[];
   attachments: ReturnType<typeof useAttachments>;
-  isPinned: boolean;
   readOnly: boolean;
   dirty: boolean;
   saving: boolean;
@@ -88,7 +87,6 @@ export const NoteHeader = memo(function NoteHeader({
   derivedTitle,
   groupTrail,
   attachments,
-  isPinned,
   readOnly,
   dirty,
   saving,
@@ -126,8 +124,8 @@ export const NoteHeader = memo(function NoteHeader({
       <DropdownMenuContent align="end" className="w-44">
         {!readOnly && (
           <DropdownMenuItem onClick={actions.togglePin}>
-            {isPinned ? <PinOff className="size-3.5 text-primary" /> : <Pin className="size-3.5" />}
-            {isPinned ? t("notes.unpinNote") : t("notes.pinNote")}
+            {note?.is_pinned ? <PinOff className="size-3.5 text-primary" /> : <Pin className="size-3.5" />}
+            {note?.is_pinned ? t("notes.unpinNote") : t("notes.pinNote")}
           </DropdownMenuItem>
         )}
         {note?.my_role === "owner" && (
