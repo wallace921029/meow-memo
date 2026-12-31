@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { ChevronLeft, Quote } from "lucide-react";
+import { ChevronLeft, FilePenLine, Quote } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
@@ -321,6 +321,18 @@ function Reader({
             total={document.page_count}
             onJump={(page) => void navigate(`/knowledge/${documentId}?page=${page}`, { replace: true })}
           />
+        )}
+        {document?.kind === "text" && (
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={t("knowledge.editContent")}
+            className="size-8 shrink-0 rounded-[10px] p-0 text-xs sm:w-auto sm:px-2.5"
+            onClick={() => void navigate(`/knowledge/${document.id}/edit`)}
+          >
+            <FilePenLine className="size-4 sm:size-3.5" />
+            <span className="hidden sm:inline">{t("common.edit")}</span>
+          </Button>
         )}
         {document && (
           <DocumentMenu

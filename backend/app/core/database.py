@@ -178,6 +178,10 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
                     sync_conn.execute(
                         text("ALTER TABLE knowledge_documents ADD COLUMN page_starts JSON")
                     )
+                if "content" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE knowledge_documents ADD COLUMN content TEXT")
+                    )
             if "todo_items" in tables:
                 cols = {c["name"] for c in inspector.get_columns("todo_items")}
                 if "assignee_user_id" not in cols:

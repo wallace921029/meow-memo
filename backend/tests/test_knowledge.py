@@ -589,3 +589,68 @@ async def test_workers_process_uploads_until_the_server_stops(tmp_path, monkeypa
                 await asyncio.sleep(0.05)
         assert page["total"] == 6 and {d["passage_count"] for d in page["items"]} == {1}
     await engine.dispose()
+
+
+async def test_text_documents_can_be_read_and_edited(client):
+    headers, _ = await register_and_headers(client, "admin", "admin@example.com")
+    base_id = await _base(client, headers, "笔记式资料")
+    doc = await _text(
+        client,
+        headers,
+        base_id,
+        "初始标题",
+        "# 概述\n\n第一版内容\n\n---\n\n旧关键词 alpha",
+        tags=["v1"],
+    )
+    assert await _work() == 1
+
+    # Read exact source text
+    resp = await client.get(f"{URL}/documents/{doc['id']}/text", headers=headers)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["title"] == "初始标题"
+    assert "---" in body["text"]
+    assert "旧关键词 alpha" in body["text"]
+
+    # Edit title, tags and body text
+    updated = await client.patch(
+        f"{URL}/documents/{doc['id']}",
+        json={
+            "title": "更新后的标题",
+            "tags": ["v2", "已校对"],
+            "text": "# 概述\n\n第二版内容\n\n新关键词 beta",
+        },
+        headers=headers,
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["status"] == "indexing"
+    assert updated.json()["title"] == "更新后的标题"
+    assert updated.json()["tags"] == ["v2", "已校对"]
+    assert await _work() == 1
+
+    # Old keyword is gone, new keyword is searchable
+    assert (await _search(client, headers, "alpha"))["hits"] == []
+    hits = (await _search(client, headers, "beta"))["hits"]
+    assert len(hits) == 1 and hits[0]["document_id"] == doc["id"]
+
+    # Legacy fallback when stored content column is NULL
+    async with database.AsyncSessionLocal() as db:
+        await db.execute(
+            update(KnowledgeDocument).where(KnowledgeDocument.id == doc["id"]).values(content=None)
+        )
+        await db.commit()
+    fallback = await client.get(f"{URL}/documents/{doc['id']}/text", headers=headers)
+    assert fallback.status_code == 200
+    assert "新关键词 beta" in fallback.json()["text"]
+
+    # Uploaded files cannot have their text body edited directly
+    uploaded = await _upload(client, headers, base_id, "note.txt", b"readonly file content")
+    assert uploaded.status_code == 201
+    file_doc_id = uploaded.json()["id"]
+    assert (await client.get(f"{URL}/documents/{file_doc_id}/text", headers=headers)).status_code == 400
+    assert (
+        await client.patch(
+            f"{URL}/documents/{file_doc_id}", json={"text": "overwrite"}, headers=headers
+        )
+    ).status_code == 400
+

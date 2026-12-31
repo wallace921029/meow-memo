@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { api, getApiError } from "@/lib/api";
 import type { KnowledgeBase, KnowledgeDocument } from "@/types/api";
-import { parseTags } from "@/components/knowledge/add-document-dialog";
+import { parseKnowledgeTags } from "@/lib/knowledge";
 import { BaseSelect } from "@/components/knowledge/base-select";
 import { Button } from "@/components/ui/button";
 import {
@@ -41,7 +41,7 @@ export function EditDocumentDialog({
     try {
       await api.patch(`/knowledge/documents/${document.id}`, {
         title,
-        tags: parseTags(tags),
+        tags: parseKnowledgeTags(tags),
         base_id: baseId,
       });
       onSaved();

@@ -1,6 +1,7 @@
 import { useState } from "react";
+import { useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
-import { Download, ExternalLink, MoreHorizontal, Pencil, RotateCw, Trash2 } from "lucide-react";
+import { Download, ExternalLink, FilePenLine, MoreHorizontal, Pencil, RotateCw, Trash2 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
 import type { KnowledgeBase, KnowledgeDocument } from "@/types/api";
 import { missingVectors } from "@/components/knowledge/document-status";
@@ -29,6 +30,7 @@ export function DocumentMenu({
   onDeleted: () => void;
 }) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const [editing, setEditing] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const failed = document.status === "failed";
@@ -60,6 +62,12 @@ export function DocumentMenu({
             >
               <RotateCw className="size-3.5" />
               {t(failed ? "knowledge.retry" : "knowledge.computeVectors")}
+            </DropdownMenuItem>
+          )}
+          {document.kind === "text" && (
+            <DropdownMenuItem onClick={() => void navigate(`/knowledge/${document.id}/edit`)}>
+              <FilePenLine className="size-3.5" />
+              {t("knowledge.editContent")}
             </DropdownMenuItem>
           )}
           <DropdownMenuItem onClick={() => setEditing(true)}>

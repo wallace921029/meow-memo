@@ -12,6 +12,7 @@ import TasksPage from "@/pages/tasks";
 import TaskEditorPage from "@/pages/task-editor";
 import KnowledgePage from "@/pages/knowledge";
 import KnowledgeDocumentPage from "@/pages/knowledge-document";
+import KnowledgeEditorPage from "@/pages/knowledge-editor";
 import MemoriesPage from "@/pages/memories";
 import MemoryEditorPage from "@/pages/memory-editor";
 import FriendsPage from "@/pages/friends";
@@ -81,7 +82,11 @@ export const router = createBrowserRouter([
       {
         path: "knowledge",
         element: <KnowledgePage />,
-        children: [{ path: ":documentId", element: <KnowledgeDocumentPage /> }],
+        children: [
+          { path: "new", element: <KnowledgeEditorPage /> },
+          { path: ":documentId", element: <KnowledgeDocumentPage /> },
+          { path: ":documentId/edit", element: <KnowledgeEditorPage /> },
+        ],
       },
       {
         path: "memories",

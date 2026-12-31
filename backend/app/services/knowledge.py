@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import HTTPException, UploadFile
-from sqlalchemy import and_, case, desc, func, insert, or_, select, update
+from sqlalchemy import and_, case, delete, desc, func, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import ensure_utc, utcnow
@@ -29,6 +29,7 @@ from app.schemas.knowledge import (
     KnowledgeBaseCreate,
     KnowledgeBaseOut,
     KnowledgeBaseUpdate,
+    KnowledgeDocumentContentOut,
     KnowledgeDocumentOut,
     KnowledgeDocumentPage,
     KnowledgeDocumentUpdate,
@@ -314,12 +315,15 @@ async def list_documents(
 
 
 async def store_passages(
-    db: AsyncSession, document: KnowledgeDocument, content: DocumentText
+    db: AsyncSession,
+    document: KnowledgeDocument,
+    content: DocumentText,
+    *,
+    previous_bytes: int = 0,
 ) -> None:
-    """Save the text of a new document. The caller commits."""
-    await check_storage_quota(
-        db, document.tenant_id, sum(text_bytes(p.text) for p in content.passages)
-    )
+    """Save the text of a new or updated document. The caller commits."""
+    new_bytes = sum(text_bytes(p.text) for p in content.passages)
+    await check_storage_quota(db, document.tenant_id, new_bytes - previous_bytes)
     rows = [
         {
             "id": new_uuid(),
@@ -343,6 +347,7 @@ async def store_passages(
     document.passage_count = len(rows)
     document.status = "indexing"
     document.error = None
+    document.index_error = None
     document.claimed_at = None
 
 
@@ -350,8 +355,9 @@ async def create_text_document(
     db: AsyncSession, actor: ActorContext, data: KnowledgeTextCreate
 ) -> KnowledgeDocumentOut:
     base = await get_base(db, actor.tenant_id, data.base_id)
+    cleaned = clean_text(data.text)
     try:
-        content = await asyncio.to_thread(cut_text, data.text)
+        content = await asyncio.to_thread(cut_text, cleaned)
     except DocumentError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     document = KnowledgeDocument(
@@ -360,6 +366,7 @@ async def create_text_document(
         base_id=base.id,
         title=data.title,
         kind="text",
+        content=cleaned,
         tags=_clean_tags(data.tags),
     )
     db.add(document)
@@ -371,11 +378,46 @@ async def create_text_document(
         "create_knowledge_document",
         "knowledge_document",
         document.id,
-        f"向知识库「{base.name}」添加文本「{document.title}」",
+        f"向知识库「{base.name}」创建文档「{document.title}」",
     )
     await db.commit()
     wake_workers()
     return await get_document(db, actor.tenant_id, document.id)
+
+
+async def get_text_content(
+    db: AsyncSession, tenant_id: str, document_id: str
+) -> KnowledgeDocumentContentOut:
+    document, base = await get_document_row(db, tenant_id, document_id)
+    if document.kind != "text":
+        raise HTTPException(status_code=400, detail="仅支持编辑文本文档")
+    text = document.content
+    if text is None:
+        # Backwards compatibility for text documents created before raw content was stored.
+        rows = list(
+            await db.scalars(
+                select(KnowledgeChunk)
+                .where(KnowledgeChunk.document_id == document.id)
+                .order_by(KnowledgeChunk.chunk_index)
+            )
+        )
+        parts: list[str] = []
+        previous: KnowledgeChunk | None = None
+        for row in rows:
+            if previous is not None:
+                parts.append("" if previous.end_offset == row.start_offset else "\n\n")
+            parts.append(row.text)
+            previous = row
+        text = "".join(parts)
+    return KnowledgeDocumentContentOut(
+        document_id=document.id,
+        base_id=document.base_id,
+        base_name=base.name,
+        title=document.title,
+        tags=list(document.tags or []),
+        text=text,
+        updated_at=ensure_utc(document.updated_at),
+    )
 
 
 def page_placeholder(url: str) -> str:
@@ -454,8 +496,7 @@ async def upload_document(
 async def update_document(
     db: AsyncSession, actor: ActorContext, document_id: str, data: KnowledgeDocumentUpdate
 ) -> KnowledgeDocumentOut:
-    """Vectors contain the title the document was added with. Renaming does not compute them
-    again, because the title is also matched by keyword."""
+    """Update metadata, and for text documents optionally replace body text and re-index."""
     document, _ = await get_document_row(db, actor.tenant_id, document_id)
     if data.base_id is not None:
         document.base_id = (await get_base(db, actor.tenant_id, data.base_id)).id
@@ -463,6 +504,26 @@ async def update_document(
         document.title = data.title
     if data.tags is not None:
         document.tags = _clean_tags(data.tags)
+    reindexed = False
+    if data.text is not None:
+        if document.kind != "text":
+            raise HTTPException(status_code=400, detail="仅支持编辑文本文档的正文")
+        cleaned = clean_text(data.text)
+        try:
+            content = await asyncio.to_thread(cut_text, cleaned)
+        except DocumentError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        existing_texts = list(
+            await db.scalars(
+                select(KnowledgeChunk.text).where(KnowledgeChunk.document_id == document.id)
+            )
+        )
+        previous_bytes = sum(text_bytes(chunk_text) for chunk_text in existing_texts)
+        await db.execute(delete(KnowledgeChunk).where(KnowledgeChunk.document_id == document.id))
+        document.content = cleaned
+        await store_passages(db, document, content, previous_bytes=previous_bytes)
+        reindexed = True
+    document.updated_at = utcnow()
     await record_audit(
         db,
         actor,
@@ -472,6 +533,8 @@ async def update_document(
         f"更新知识库文档「{document.title}」",
     )
     await db.commit()
+    if reindexed:
+        wake_workers()
     return await get_document(db, actor.tenant_id, document.id)
 
 

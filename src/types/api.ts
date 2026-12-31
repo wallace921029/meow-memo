@@ -728,6 +728,16 @@ export interface KnowledgeDocument {
   updated_at: string;
 }
 
+export interface KnowledgeDocumentContent {
+  document_id: string;
+  base_id: string;
+  base_name: string;
+  title: string;
+  tags: string[];
+  text: string;
+  updated_at: string;
+}
+
 export interface KnowledgeDocumentPage {
   items: KnowledgeDocument[];
   total: number;

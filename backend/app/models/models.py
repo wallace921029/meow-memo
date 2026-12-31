@@ -317,6 +317,8 @@ class KnowledgeDocument(Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     kind: Mapped[str] = mapped_column(String(16), nullable=False)  # "file" | "text" | "web"
     source_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    # Full editable Markdown/text source for kind="text" documents.
+    content: Mapped[str | None] = mapped_column(Text, nullable=True)
     tags: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     # pending -> parsing -> indexing -> ready, or failed. See knowledge_worker.
     status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)

@@ -2,7 +2,22 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { AnimatePresence, motion } from "motion/react";
-import { AlertCircle, Check, ChevronDown, Copy, Plus, Trash2 } from "lucide-react";
+import {
+  AlertCircle,
+  Brain,
+  Check,
+  CheckSquare,
+  ChevronDown,
+  Copy,
+  FileText,
+  Kanban,
+  Library,
+  Plus,
+  Shield,
+  Trash2,
+  Users,
+  type LucideIcon,
+} from "lucide-react";
 import { api, getApiError } from "@/lib/api";
 import { SPRING_GENTLE } from "@/lib/motion";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -26,44 +41,143 @@ import { useCopyText } from "@/hooks/use-copy-text";
 import type { McpApiKey, McpApiKeyCreated, McpScope } from "@/types/api";
 import { useSettingsData } from "./use-settings-data";
 
+interface ScopeItem {
+  value: McpScope;
+  kind: "read" | "write";
+  desc: string;
+}
+
+interface ScopeModuleGroup {
+  id: string;
+  label: string;
+  icon: LucideIcon;
+  sensitive?: boolean;
+  scopes: ScopeItem[];
+}
+
+const DEFAULT_SCOPES: McpScope[] = [
+  "notes:read",
+  "notes:write",
+  "todos:read",
+  "todos:write",
+  "tasks:read",
+  "tasks:write",
+  "knowledge:read",
+  "knowledge:write",
+  "memories:read",
+  "memories:write",
+];
+
 export default function McpPage() {
   const { t } = useTranslation();
   const { copiedId, copyText } = useCopyText();
 
-  const allScopes: Array<{ value: McpScope; label: string; desc: string }> = [
-    { value: "notes:read", label: "notes:read", desc: t("settings.scopeNotesRead") },
-    { value: "notes:write", label: "notes:write", desc: t("settings.scopeNotesWrite") },
-    { value: "todos:read", label: "todos:read", desc: t("settings.scopeTodosRead") },
-    { value: "todos:write", label: "todos:write", desc: t("settings.scopeTodosWrite") },
-    { value: "tasks:read", label: "tasks:read", desc: t("settings.scopeTasksRead") },
-    { value: "tasks:write", label: "tasks:write", desc: t("settings.scopeTasksWrite") },
-    { value: "knowledge:read", label: "knowledge:read", desc: t("settings.scopeKnowledgeRead") },
-    { value: "knowledge:write", label: "knowledge:write", desc: t("settings.scopeKnowledgeWrite") },
-    { value: "memories:read", label: "memories:read", desc: t("settings.scopeMemoriesRead") },
-    { value: "memories:write", label: "memories:write", desc: t("settings.scopeMemoriesWrite") },
-    { value: "friends:read", label: "friends:read", desc: t("settings.scopeFriendsRead") },
-    { value: "friends:write", label: "friends:write", desc: t("settings.scopeFriendsWrite") },
-    { value: "account:read", label: "account:read", desc: t("settings.scopeAccountRead") },
-    { value: "account:write", label: "account:write", desc: t("settings.scopeAccountWrite") },
+  const scopeSections: Array<{ title: string; modules: ScopeModuleGroup[] }> = [
+    {
+      title: t("settings.scopeGroupContent"),
+      modules: [
+        {
+          id: "notes",
+          label: t("settings.scopeModuleNotes"),
+          icon: FileText,
+          scopes: [
+            { value: "notes:read", kind: "read", desc: t("settings.scopeNotesRead") },
+            { value: "notes:write", kind: "write", desc: t("settings.scopeNotesWrite") },
+          ],
+        },
+        {
+          id: "todos",
+          label: t("settings.scopeModuleTodos"),
+          icon: CheckSquare,
+          scopes: [
+            { value: "todos:read", kind: "read", desc: t("settings.scopeTodosRead") },
+            { value: "todos:write", kind: "write", desc: t("settings.scopeTodosWrite") },
+          ],
+        },
+        {
+          id: "tasks",
+          label: t("settings.scopeModuleTasks"),
+          icon: Kanban,
+          scopes: [
+            { value: "tasks:read", kind: "read", desc: t("settings.scopeTasksRead") },
+            { value: "tasks:write", kind: "write", desc: t("settings.scopeTasksWrite") },
+          ],
+        },
+        {
+          id: "knowledge",
+          label: t("settings.scopeModuleKnowledge"),
+          icon: Library,
+          scopes: [
+            { value: "knowledge:read", kind: "read", desc: t("settings.scopeKnowledgeRead") },
+            { value: "knowledge:write", kind: "write", desc: t("settings.scopeKnowledgeWrite") },
+          ],
+        },
+        {
+          id: "memories",
+          label: t("settings.scopeModuleMemories"),
+          icon: Brain,
+          scopes: [
+            { value: "memories:read", kind: "read", desc: t("settings.scopeMemoriesRead") },
+            { value: "memories:write", kind: "write", desc: t("settings.scopeMemoriesWrite") },
+          ],
+        },
+      ],
+    },
+    {
+      title: t("settings.scopeGroupSensitive"),
+      modules: [
+        {
+          id: "friends",
+          label: t("settings.scopeModuleFriends"),
+          icon: Users,
+          scopes: [
+            { value: "friends:read", kind: "read", desc: t("settings.scopeFriendsRead") },
+            { value: "friends:write", kind: "write", desc: t("settings.scopeFriendsWrite") },
+          ],
+        },
+        {
+          id: "account",
+          label: t("settings.scopeModuleAccount"),
+          icon: Shield,
+          sensitive: true,
+          scopes: [
+            { value: "account:read", kind: "read", desc: t("settings.scopeAccountRead") },
+            { value: "account:write", kind: "write", desc: t("settings.scopeAccountWrite") },
+          ],
+        },
+      ],
+    },
   ];
+
+  const allScopeValues: McpScope[] = scopeSections.flatMap((section) =>
+    section.modules.flatMap((mod) => mod.scopes.map((sc) => sc.value)),
+  );
+  const readOnlyScopeValues: McpScope[] = scopeSections.flatMap((section) =>
+    section.modules.flatMap((mod) =>
+      mod.scopes.filter((sc) => sc.kind === "read").map((sc) => sc.value),
+    ),
+  );
+
+  const toggleScope = (scope: McpScope) => {
+    setNewKeyScopes((prev) =>
+      prev.includes(scope) ? prev.filter((x) => x !== scope) : [...prev, scope],
+    );
+  };
+
+  const toggleModuleScopes = (mod: ScopeModuleGroup) => {
+    const values = mod.scopes.map((sc) => sc.value);
+    const allChecked = values.every((v) => newKeyScopes.includes(v));
+    setNewKeyScopes((prev) =>
+      allChecked
+        ? prev.filter((x) => !values.includes(x))
+        : Array.from(new Set([...prev, ...values])),
+    );
+  };
 
   const [mcpKeys, setMcpKeys] = useState<McpApiKey[]>([]);
   const [keyDialogOpen, setKeyDialogOpen] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
-  const [newKeyScopes, setNewKeyScopes] = useState<McpScope[]>([
-    "notes:read",
-    "notes:write",
-    "todos:read",
-    "todos:write",
-    "tasks:read",
-    "tasks:write",
-    "knowledge:read",
-    "knowledge:write",
-    "memories:read",
-    "memories:write",
-    "friends:read",
-    // friends:write affects other people and account:* the account itself, so they stay opt-in.
-  ]);
+  const [newKeyScopes, setNewKeyScopes] = useState<McpScope[]>(DEFAULT_SCOPES);
   const [newKeyExpiry, setNewKeyExpiry] = useState("");
   const [expandedKeyIds, setExpandedKeyIds] = useState<Set<string>>(() => new Set());
 
@@ -337,7 +451,7 @@ export default function McpPage() {
 
       {/* Create Key Dialog */}
       <Dialog open={keyDialogOpen} onOpenChange={setKeyDialogOpen}>
-        <DialogContent className="rounded-2xl sm:max-w-md">
+        <DialogContent className="rounded-2xl sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>{t("settings.mcpDialogTitle")}</DialogTitle>
             <DialogDescription>{t("settings.mcpDialogDesc")}</DialogDescription>
@@ -353,34 +467,134 @@ export default function McpPage() {
               />
             </div>
 
-            <div className="space-y-2">
-              <Label className="text-xs">{t("settings.mcpScopesLabel")}</Label>
-              <div className="space-y-2 rounded-xl border border-border bg-secondary/50 p-3">
-                {allScopes.map((sc) => {
-                  const checked = newKeyScopes.includes(sc.value);
-                  return (
-                    <label
-                      key={sc.value}
-                      className="flex cursor-pointer items-start gap-2.5 text-xs"
-                    >
-                      <Checkbox
-                        checked={checked}
-                        onCheckedChange={() => {
-                          setNewKeyScopes((prev) =>
-                            prev.includes(sc.value)
-                              ? prev.filter((x) => x !== sc.value)
-                              : [...prev, sc.value],
-                          );
-                        }}
-                        className="mt-0.5"
-                      />
-                      <div>
-                        <div className="font-mono font-medium">{sc.label}</div>
-                        <div className="text-muted-foreground">{sc.desc}</div>
-                      </div>
-                    </label>
-                  );
-                })}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Label className="text-xs">{t("settings.mcpScopesLabel")}</Label>
+                  <span className="rounded-full bg-secondary px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground tabular-nums">
+                    {t("settings.scopeSelectedCount", {
+                      count: newKeyScopes.length,
+                      total: allScopeValues.length,
+                    })}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setNewKeyScopes(DEFAULT_SCOPES)}
+                    className="rounded-lg bg-secondary px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-secondary/80 hover:text-foreground"
+                  >
+                    {t("settings.scopePresetRecommended")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewKeyScopes(readOnlyScopeValues)}
+                    className="rounded-lg bg-secondary px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-secondary/80 hover:text-foreground"
+                  >
+                    {t("settings.scopePresetReadOnly")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewKeyScopes(allScopeValues)}
+                    className="rounded-lg bg-secondary px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-secondary/80 hover:text-foreground"
+                  >
+                    {t("settings.scopePresetAll")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewKeyScopes([])}
+                    className="rounded-lg bg-secondary px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-secondary/80 hover:text-foreground"
+                  >
+                    {t("settings.scopePresetClear")}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-3.5">
+                {scopeSections.map((section) => (
+                  <div key={section.title} className="space-y-2">
+                    <div className="px-0.5 text-[11px] font-semibold tracking-wide text-muted-foreground">
+                      {section.title}
+                    </div>
+                    <div className="space-y-2">
+                      {section.modules.map((mod) => {
+                        const Icon = mod.icon;
+                        const modValues = mod.scopes.map((sc) => sc.value);
+                        const checkedCount = modValues.filter((v) =>
+                          newKeyScopes.includes(v),
+                        ).length;
+                        const allChecked = checkedCount === modValues.length;
+                        const partiallyChecked = checkedCount > 0 && !allChecked;
+                        return (
+                          <div
+                            key={mod.id}
+                            className={`rounded-xl border p-2.5 transition-colors ${
+                              mod.sensitive
+                                ? "border-amber-500/25 bg-amber-500/[0.03]"
+                                : "border-border/80 bg-secondary/40"
+                            }`}
+                          >
+                            <div className="mb-2 flex items-center justify-between gap-2 px-0.5">
+                              <label className="inline-flex cursor-pointer items-center gap-1.5 text-left text-xs font-semibold text-foreground transition-colors hover:text-primary">
+                                <Checkbox
+                                  checked={allChecked}
+                                  indeterminate={partiallyChecked}
+                                  onCheckedChange={() => toggleModuleScopes(mod)}
+                                />
+                                <Icon className="size-3.5 text-primary/85" />
+                                <span>{mod.label}</span>
+                              </label>
+                              {mod.sensitive && (
+                                <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                  {t("settings.scopeSensitiveHint")}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                              {mod.scopes.map((sc) => {
+                                const checked = newKeyScopes.includes(sc.value);
+                                return (
+                                  <label
+                                    key={sc.value}
+                                    className={`flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 text-xs transition-colors ${
+                                      checked
+                                        ? "border-primary/35 bg-card/90"
+                                        : "border-transparent bg-card/45 hover:bg-card/75"
+                                    }`}
+                                  >
+                                    <Checkbox
+                                      checked={checked}
+                                      onCheckedChange={() => toggleScope(sc.value)}
+                                      className="mt-0.5 shrink-0"
+                                    />
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="font-medium text-foreground">
+                                          {t(
+                                            sc.kind === "read"
+                                              ? "settings.scopeReadBadge"
+                                              : "settings.scopeWriteBadge",
+                                          )}
+                                        </span>
+                                        <code className="truncate font-mono text-[10.5px] text-muted-foreground">
+                                          {sc.value}
+                                        </code>
+                                      </div>
+                                      <p className="mt-0.5 text-[11px] leading-4 text-muted-foreground">
+                                        {sc.desc}
+                                      </p>
+                                    </div>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
 

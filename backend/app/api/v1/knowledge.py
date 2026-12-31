@@ -12,6 +12,7 @@ from app.schemas.knowledge import (
     KnowledgeBaseCreate,
     KnowledgeBaseOut,
     KnowledgeBaseUpdate,
+    KnowledgeDocumentContentOut,
     KnowledgeDocumentOut,
     KnowledgeDocumentPage,
     KnowledgeDocumentUpdate,
@@ -136,6 +137,13 @@ async def upload_document_by_ticket(
 @router.get("/documents/{document_id}", response_model=KnowledgeDocumentOut)
 async def get_document(document_id: str, actor: CurrentActor, db: Database) -> KnowledgeDocumentOut:
     return await knowledge_service.get_document(db, actor.tenant_id, document_id)
+
+
+@router.get("/documents/{document_id}/text", response_model=KnowledgeDocumentContentOut)
+async def get_document_text(
+    document_id: str, actor: CurrentActor, db: Database
+) -> KnowledgeDocumentContentOut:
+    return await knowledge_service.get_text_content(db, actor.tenant_id, document_id)
 
 
 @router.get("/documents/{document_id}/passages", response_model=KnowledgePassagePage)

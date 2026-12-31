@@ -100,6 +100,7 @@ COVERED |= {
     "GET /knowledge/documents": "query_knowledge",
     "GET /knowledge/documents/{document_id}": "query_knowledge",
     "GET /knowledge/documents/{document_id}/passages": "query_knowledge",
+    "GET /knowledge/documents/{document_id}/text": "query_knowledge",
     "GET /knowledge/search": "query_knowledge",
     "POST /knowledge/bases": "manage_knowledge:create_base",
     "PATCH /knowledge/bases/{base_id}": "manage_knowledge:update_base",

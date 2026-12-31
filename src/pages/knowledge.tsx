@@ -5,6 +5,8 @@ import dayjs from "dayjs";
 import { motion } from "motion/react";
 import {
   BookOpen,
+  CheckCircle2,
+  FilePenLine,
   FileText,
   Globe,
   Layers,
@@ -13,11 +15,20 @@ import {
   PanelLeft,
   Pencil,
   Plus,
+  RotateCw,
   Search,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
+import {
+  ACCEPTED_KNOWLEDGE_EXTENSIONS,
+  ensureKnowledgeBase,
+  isSupportedKnowledgeFile,
+  resolvePreferredBaseId,
+  setLastKnowledgeBaseId,
+} from "@/lib/knowledge";
 import { SPRING_SNAPPY } from "@/lib/motion";
 import { formatBytes } from "@/lib/user-levels";
 import type {
@@ -26,24 +37,31 @@ import type {
   KnowledgeDocumentPage,
   KnowledgeSearchResponse,
 } from "@/types/api";
-import { AddDocumentDialog } from "@/components/knowledge/add-document-dialog";
 import { BaseDialog } from "@/components/knowledge/base-dialog";
+import { BaseSelect } from "@/components/knowledge/base-select";
 import { DocumentMenu } from "@/components/knowledge/document-menu";
 import { DocumentStatus, isProcessing } from "@/components/knowledge/document-status";
+import { ImportUrlSheet } from "@/components/knowledge/import-url-sheet";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
 import { SettingsPagination } from "@/components/settings/settings-pagination";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { MeowEmptyCat } from "@/components/ui/meow-logo";
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
+import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { TruncatedText } from "@/components/ui/truncated-tooltip";
 
@@ -51,9 +69,19 @@ const PAGE_SIZE = 20;
 const POLL_MS = 2000;
 
 type DialogState =
-  | { kind: "base"; base?: KnowledgeBase; thenAdd?: boolean }
-  | { kind: "add"; baseId: string | null }
+  | { kind: "base"; base?: KnowledgeBase }
+  | { kind: "url"; baseId: string | null }
   | null;
+
+interface UploadQueueItem {
+  id: number;
+  file: File;
+  baseId: string;
+  baseName: string;
+  state: "waiting" | "uploading" | "done" | "failed";
+  percent: number;
+  error?: string;
+}
 
 export default function KnowledgePage() {
   const { t } = useTranslation();
@@ -69,11 +97,20 @@ export default function KnowledgePage() {
   const [result, setResult] = useState<KnowledgeSearchResponse | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [addSheetOpen, setAddSheetOpen] = useState(false);
+  const [sheetTargetBaseId, setSheetTargetBaseId] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState>(null);
   const [dialogKey, setDialogKey] = useState(0);
   const [deleteTarget, setDeleteTarget] = useState<KnowledgeBase | null>(null);
+  const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+
   const requestSeq = useRef(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingUploadBaseRef = useRef<string | null>(null);
+  const nextUploadId = useRef(0);
+  const dragDepthRef = useRef(0);
 
   const openDialog = (next: DialogState) => {
     setDialogKey((key) => key + 1);
@@ -98,7 +135,6 @@ export default function KnowledgePage() {
         if (seq !== requestSeq.current) return;
         setBases(baseList.data);
         setDocuments(documentPage.data);
-        // The last document of the last page was removed.
         if (page > 1 && documentPage.data.items.length === 0) setPage(page - 1);
       } catch (err) {
         if (seq === requestSeq.current && !quiet) {
@@ -110,14 +146,12 @@ export default function KnowledgePage() {
   );
 
   useEffect(() => {
-    // Also after reading, because the document may have changed.
     void load(reading);
   }, [load, reading]);
 
   const processing = !reading && Boolean(documents?.items.some(isProcessing));
   useEffect(() => {
     if (!processing) return;
-    // Wait for each answer, so slow ones do not pile up.
     let timer: number;
     let active = true;
     const poll = () => {
@@ -161,9 +195,12 @@ export default function KnowledgePage() {
   const selected = bases?.find((base) => base.id === baseId);
   const title = selected?.name ?? t("knowledge.all");
   const semantic = documents?.semantic ?? false;
+  const preferredBaseId = resolvePreferredBaseId(bases ?? [], baseId);
+  const preferredBase = bases?.find((b) => b.id === preferredBaseId);
 
   const selectBase = (id: string | null) => {
     setDrawerOpen(false);
+    if (id) setLastKnowledgeBaseId(id);
     if (reading) void navigate("/knowledge");
     if (id === baseId) return;
     setBaseId(id);
@@ -171,10 +208,144 @@ export default function KnowledgePage() {
     setDocuments(null);
   };
 
-  const add = () => {
-    // Without a base there is nowhere to put a document.
-    if (bases?.length) openDialog({ kind: "add", baseId });
-    else openDialog({ kind: "base", thenAdd: true });
+  const handleBaseCreated = (created: KnowledgeBase) => {
+    setBases((current) => {
+      const list = current ?? [];
+      return list.some((b) => b.id === created.id) ? list : [...list, created];
+    });
+  };
+
+  const handleDocumentsAdded = (targetBaseId: string) => {
+    setLastKnowledgeBaseId(targetBaseId);
+    if (baseId !== null && baseId !== targetBaseId) selectBase(targetBaseId);
+    else if (page > 1) setPage(1);
+    else void load();
+  };
+
+  const updateQueueItem = (id: number, values: Partial<UploadQueueItem>) =>
+    setUploadQueue((current) => current.map((item) => (item.id === id ? { ...item, ...values } : item)));
+
+  const uploadBatch = async (picked: File[], overrideBaseId?: string | null) => {
+    if (!picked.length) return;
+    const accepted = picked.filter(isSupportedKnowledgeFile);
+    const rejected = picked.filter((f) => !isSupportedKnowledgeFile(f));
+    if (rejected.length > 0) {
+      toast.add({
+        title: t("knowledge.unsupported", { name: rejected.map((f) => f.name).join(", ") }),
+        type: "error",
+      });
+    }
+    if (!accepted.length) return;
+
+    let targetBase: KnowledgeBase;
+    try {
+      const ensured = await ensureKnowledgeBase(
+        bases ?? [],
+        overrideBaseId ?? baseId,
+        t("knowledge.defaultBaseName"),
+      );
+      targetBase = ensured.base;
+      if (ensured.created) handleBaseCreated(targetBase);
+      setLastKnowledgeBaseId(targetBase.id);
+    } catch (err) {
+      toast.add({ title: getApiError(err), type: "error" });
+      return;
+    }
+
+    const entries: UploadQueueItem[] = accepted.map((file) => {
+      nextUploadId.current += 1;
+      return {
+        id: nextUploadId.current,
+        file,
+        baseId: targetBase.id,
+        baseName: targetBase.name,
+        state: "waiting",
+        percent: 0,
+      };
+    });
+    setUploadQueue((current) => [...entries, ...current]);
+
+    let succeeded = 0;
+    let failed = 0;
+    for (const item of entries) {
+      updateQueueItem(item.id, { state: "uploading", percent: 0, error: undefined });
+      const form = new FormData();
+      form.append("base_id", item.baseId);
+      form.append("file", item.file);
+      try {
+        await api.post<KnowledgeDocument>("/knowledge/documents/upload", form, {
+          headers: { "Content-Type": "multipart/form-data" },
+          onUploadProgress: ({ loaded, total }) => {
+            if (total) updateQueueItem(item.id, { percent: Math.round((loaded / total) * 100) });
+          },
+        });
+        succeeded += 1;
+        updateQueueItem(item.id, { state: "done", percent: 100 });
+        window.setTimeout(() => {
+          setUploadQueue((current) => current.filter((q) => q.id !== item.id));
+        }, 2400);
+      } catch (err) {
+        failed += 1;
+        updateQueueItem(item.id, { state: "failed", error: getApiError(err) });
+      }
+    }
+
+    if (succeeded > 0) {
+      handleDocumentsAdded(targetBase.id);
+      if (failed === 0) {
+        toast.add({
+          title: t("knowledge.uploadedTo", { count: succeeded, name: targetBase.name }),
+          type: "success",
+        });
+      }
+    }
+    if (failed > 0) {
+      toast.add({ title: t("knowledge.uploadFailed", { count: failed }), type: "error" });
+    }
+  };
+
+  const retryUploadItem = async (item: UploadQueueItem) => {
+    updateQueueItem(item.id, { state: "uploading", percent: 0, error: undefined });
+    const form = new FormData();
+    form.append("base_id", item.baseId);
+    form.append("file", item.file);
+    try {
+      await api.post<KnowledgeDocument>("/knowledge/documents/upload", form, {
+        headers: { "Content-Type": "multipart/form-data" },
+        onUploadProgress: ({ loaded, total }) => {
+          if (total) updateQueueItem(item.id, { percent: Math.round((loaded / total) * 100) });
+        },
+      });
+      updateQueueItem(item.id, { state: "done", percent: 100 });
+      handleDocumentsAdded(item.baseId);
+      window.setTimeout(() => {
+        setUploadQueue((current) => current.filter((q) => q.id !== item.id));
+      }, 2400);
+    } catch (err) {
+      updateQueueItem(item.id, { state: "failed", error: getApiError(err) });
+    }
+  };
+
+  const triggerFilePicker = (targetBaseId?: string | null) => {
+    pendingUploadBaseRef.current = targetBaseId ?? baseId;
+    setAddSheetOpen(false);
+    fileInputRef.current?.click();
+  };
+
+  const openNewTextEditor = (targetBaseId?: string | null) => {
+    setAddSheetOpen(false);
+    const resolved = targetBaseId ?? baseId;
+    void navigate(resolved ? `/knowledge/new?base_id=${encodeURIComponent(resolved)}` : "/knowledge/new");
+  };
+
+  const openWebImport = (targetBaseId?: string | null) => {
+    setAddSheetOpen(false);
+    openDialog({ kind: "url", baseId: targetBaseId ?? baseId });
+  };
+
+  const openMobileAddSheet = () => {
+    setSheetTargetBaseId(resolvePreferredBaseId(bases ?? [], baseId));
+    setAddSheetOpen(true);
   };
 
   const deleteBase = async (base: KnowledgeBase) => {
@@ -195,7 +366,7 @@ export default function KnowledgePage() {
         ? `${document.file.filename.split(".").pop()?.toUpperCase()} · ${formatBytes(document.file.size_bytes)}`
         : document.source_url
           ? new URL(document.source_url).hostname.replace(/^www\./, "")
-          : t("knowledge.pastedText"),
+          : t("knowledge.textDoc"),
       document.page_count ? t("knowledge.pages", { count: document.page_count }) : null,
       document.char_count
         ? t("knowledge.chars", { amount: document.char_count.toLocaleString() })
@@ -262,7 +433,6 @@ export default function KnowledgePage() {
                     <Pencil className="size-3.5" />
                     {t("knowledge.editBase")}
                   </DropdownMenuItem>
-                  <DropdownMenuSeparator />
                   <DropdownMenuItem variant="destructive" onClick={() => setDeleteTarget(base)}>
                     <Trash2 className="size-3.5" />
                     {t("common.delete")}
@@ -281,8 +451,23 @@ export default function KnowledgePage() {
     </div>
   );
 
+  const dropTargetName = selected?.name ?? preferredBase?.name ?? t("knowledge.defaultBaseName");
+
   return (
     <>
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        hidden
+        accept={ACCEPTED_KNOWLEDGE_EXTENSIONS.join(",")}
+        onChange={(e) => {
+          const picked = Array.from(e.target.files ?? []);
+          e.target.value = "";
+          if (picked.length) void uploadBatch(picked, pendingUploadBaseRef.current);
+        }}
+      />
+
       <SidebarPortal>
         <motion.div layoutScroll className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pr-0.5">
           <div className="flex items-center justify-between pr-1 pl-2.5">
@@ -305,8 +490,44 @@ export default function KnowledgePage() {
       </SidebarPortal>
       {reader}
 
-      {/* Kept while reading, so going back returns to the same place in the results. */}
-      <div className={reading ? "hidden" : "relative flex h-full flex-col overflow-hidden"}>
+      {/* Kept while reading/editing, so going back returns to the same place. */}
+      <div
+        className={reading ? "hidden" : "relative flex h-full flex-col overflow-hidden"}
+        onDragEnter={(e) => {
+          if (!e.dataTransfer.types.includes("Files")) return;
+          e.preventDefault();
+          dragDepthRef.current += 1;
+          setDraggingFiles(true);
+        }}
+        onDragOver={(e) => {
+          if (!e.dataTransfer.types.includes("Files")) return;
+          e.preventDefault();
+        }}
+        onDragLeave={(e) => {
+          if (!e.dataTransfer.types.includes("Files")) return;
+          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+          if (dragDepthRef.current === 0) setDraggingFiles(false);
+        }}
+        onDrop={(e) => {
+          if (!e.dataTransfer.files?.length) return;
+          e.preventDefault();
+          dragDepthRef.current = 0;
+          setDraggingFiles(false);
+          void uploadBatch(Array.from(e.dataTransfer.files), baseId);
+        }}
+      >
+        {draggingFiles && (
+          <div className="pointer-events-none absolute inset-3 z-30 flex flex-col items-center justify-center gap-2 rounded-3xl border-2 border-dashed border-primary bg-background/85 backdrop-blur-md">
+            <div className="grid size-12 place-items-center rounded-2xl bg-primary/12 text-primary">
+              <Upload className="size-6" />
+            </div>
+            <p className="text-sm font-semibold text-foreground">
+              {t("knowledge.dropOverlayTitle", { name: dropTargetName })}
+            </p>
+            <p className="text-xs text-muted-foreground">{t("knowledge.fileHint")}</p>
+          </div>
+        )}
+
         <div className="flex h-12.5 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3 sm:px-5">
           <button
             type="button"
@@ -339,16 +560,83 @@ export default function KnowledgePage() {
               </span>
             )}
           </div>
+
+          {/* Mobile: opens thumb-friendly Bottom Sheet */}
           <Button
             size="sm"
             aria-label={t("knowledge.add")}
             disabled={bases === null}
-            className="size-8 shrink-0 rounded-[10px] p-0 text-xs md:w-auto md:px-3"
-            onClick={add}
+            className="size-8 shrink-0 rounded-[10px] p-0 md:hidden"
+            onClick={openMobileAddSheet}
           >
-            <Plus className="size-4 md:size-3.5" />
-            <span className="hidden md:inline">{t("knowledge.add")}</span>
+            <Plus className="size-4" />
           </Button>
+
+          {/* Desktop: crisp action DropdownMenu */}
+          <div className="hidden md:block">
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                disabled={bases === null}
+                className={buttonVariants({
+                  size: "sm",
+                  className: "h-8 shrink-0 rounded-[10px] px-3 text-xs",
+                })}
+              >
+                <Plus className="size-3.5" />
+                <span>{t("knowledge.add")}</span>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-60 p-1.5">
+                <DropdownMenuItem
+                  className="items-start gap-2.5 rounded-xl px-2.5 py-2"
+                  onClick={() => openNewTextEditor(baseId)}
+                >
+                  <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-primary/12 text-primary">
+                    <FilePenLine className="size-3.5" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs font-medium text-foreground">
+                      {t("knowledge.actionNewDoc")}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
+                      {t("knowledge.actionNewDocDesc")}
+                    </span>
+                  </span>
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  className="items-start gap-2.5 rounded-xl px-2.5 py-2"
+                  onClick={() => triggerFilePicker(baseId)}
+                >
+                  <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-sky-500/12 text-sky-600 dark:text-sky-400">
+                    <Upload className="size-3.5" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs font-medium text-foreground">
+                      {t("knowledge.actionUpload")}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
+                      {t("knowledge.actionUploadDesc")}
+                    </span>
+                  </span>
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  className="items-start gap-2.5 rounded-xl px-2.5 py-2"
+                  onClick={() => openWebImport(baseId)}
+                >
+                  <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+                    <Globe className="size-3.5" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs font-medium text-foreground">
+                      {t("knowledge.actionWeb")}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
+                      {t("knowledge.actionWebDesc")}
+                    </span>
+                  </span>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
         </div>
 
         <div
@@ -356,6 +644,69 @@ export default function KnowledgePage() {
           className="flex-1 overflow-y-auto px-4 py-4 pb-28 sm:px-7 sm:py-6 md:pb-8"
         >
           <div className="mx-auto max-w-4xl">
+            {uploadQueue.length > 0 && (
+              <div className="glass-card mb-4 divide-y divide-border/50 rounded-2xl">
+                {uploadQueue.map((item) => (
+                  <div key={item.id} className="flex items-center gap-3 px-3.5 py-2.5">
+                    <FileText className="size-4 shrink-0 text-primary/80" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-xs font-medium">{item.file.name}</span>
+                        <span className="shrink-0 rounded-md bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                          {item.baseName}
+                        </span>
+                      </div>
+                      <div
+                        className={`mt-0.5 truncate text-[11px] ${
+                          item.state === "failed" ? "text-destructive" : "text-muted-foreground"
+                        }`}
+                        title={item.error}
+                      >
+                        {item.error ?? formatBytes(item.file.size)}
+                      </div>
+                      {item.state === "uploading" && (
+                        <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-secondary">
+                          <div
+                            className="h-full rounded-full bg-primary transition-[width] duration-150"
+                            style={{ width: `${item.percent}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                    {item.state === "uploading" || item.state === "waiting" ? (
+                      <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+                        <Spinner className="size-3.5" />
+                        {item.percent}%
+                      </span>
+                    ) : item.state === "done" ? (
+                      <CheckCircle2 className="size-4 shrink-0 text-emerald-500" />
+                    ) : (
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          aria-label={t("knowledge.retry")}
+                          onClick={() => void retryUploadItem(item)}
+                          className="grid size-7 place-items-center rounded-lg text-primary hover:bg-primary/10"
+                        >
+                          <RotateCw className="size-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={t("knowledge.removeFile", { name: item.file.name })}
+                          onClick={() =>
+                            setUploadQueue((all) => all.filter((q) => q.id !== item.id))
+                          }
+                          className="grid size-7 place-items-center rounded-lg text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground"
+                        >
+                          <X className="size-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
             {(documents?.total || query) && (
               <div className="glass-pill mb-4 flex h-11 items-center gap-2.5 rounded-2xl px-3.5 transition-colors focus-within:border-primary/60">
                 <Search className="size-4 shrink-0 text-muted-foreground/75" />
@@ -392,7 +743,7 @@ export default function KnowledgePage() {
                 {t("common.loading")}
               </div>
             ) : documents.total === 0 ? (
-              <div className="mx-auto mt-8 flex max-w-sm flex-col items-center rounded-3xl border border-dashed border-border bg-secondary/40 px-6 py-12 text-center">
+              <div className="mx-auto mt-8 flex max-w-md flex-col items-center rounded-3xl border border-dashed border-border bg-secondary/40 px-6 py-11 text-center">
                 <MeowEmptyCat variant="search" size={68} className="mb-3" />
                 <div className="text-sm font-semibold">
                   {t(bases?.length ? "knowledge.emptyTitle" : "knowledge.introTitle")}
@@ -400,16 +751,45 @@ export default function KnowledgePage() {
                 <p className="mt-1.5 text-xs leading-5 text-muted-foreground">
                   {t(bases?.length ? "knowledge.emptyDesc" : "knowledge.introDesc")}
                 </p>
-                <Button size="sm" className="mt-5 rounded-xl px-4" onClick={add}>
-                  <Plus className="size-3.5" />
-                  {t(bases?.length ? "knowledge.add" : "knowledge.newBase")}
-                </Button>
+                <div className="mt-5 flex flex-wrap justify-center gap-2">
+                  <Button
+                    size="sm"
+                    className="rounded-xl px-3.5 text-xs"
+                    onClick={() => openNewTextEditor(baseId)}
+                  >
+                    <FilePenLine className="size-3.5" />
+                    {t("knowledge.actionNewDoc")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="rounded-xl px-3.5 text-xs"
+                    onClick={() => triggerFilePicker(baseId)}
+                  >
+                    <Upload className="size-3.5" />
+                    {t("knowledge.actionUpload")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="rounded-xl px-3.5 text-xs"
+                    onClick={() => openWebImport(baseId)}
+                  >
+                    <Globe className="size-3.5" />
+                    {t("knowledge.actionWeb")}
+                  </Button>
+                </div>
               </div>
             ) : (
               <>
                 <ul className="glass-card divide-y divide-border/50 rounded-[18px]">
                   {documents.items.map((document) => {
-                  const Icon = document.kind === "web" ? Globe : FileText;
+                    const Icon =
+                      document.kind === "web"
+                        ? Globe
+                        : document.kind === "text"
+                          ? FilePenLine
+                          : FileText;
                     const readable = document.passage_count > 0;
                     return (
                       <li key={document.id} className="flex items-center gap-1 pr-2">
@@ -477,6 +857,7 @@ export default function KnowledgePage() {
         </div>
       </div>
 
+      {/* Mobile Left Drawer: Knowledge Bases */}
       <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
         <SheetContent side="left" className="w-[min(82vw,19rem)] p-0">
           <SheetHeader className="border-b border-border/60 px-4 py-3.5">
@@ -496,6 +877,98 @@ export default function KnowledgePage() {
         </SheetContent>
       </Sheet>
 
+      {/* Mobile Bottom Action Sheet: Add Knowledge */}
+      <Sheet open={addSheetOpen} onOpenChange={setAddSheetOpen}>
+        <SheetContent
+          side="bottom"
+          className="gap-0 rounded-t-[24px] p-0 pb-[calc(env(safe-area-inset-bottom)+14px)]"
+        >
+          <div className="flex justify-center pt-2.5 pb-1">
+            <span className="h-1 w-9 rounded-full bg-foreground/15" />
+          </div>
+          <SheetHeader className="px-5 pt-2 pb-3 text-left">
+            <SheetTitle className="text-base font-bold">{t("knowledge.addTitle")}</SheetTitle>
+            <SheetDescription className="text-xs">
+              {selected
+                ? t("knowledge.addingToBase", { name: selected.name })
+                : bases && bases.length === 0
+                  ? t("knowledge.autoBaseHint", { name: t("knowledge.defaultBaseName") })
+                  : t("knowledge.addSheetDesc")}
+            </SheetDescription>
+          </SheetHeader>
+
+          {!selected && bases && bases.length > 1 && (
+            <div className="px-5 pb-3">
+              <BaseSelect
+                id="knowledge-sheet-target-base"
+                bases={bases}
+                value={sheetTargetBaseId}
+                onChange={(next) => {
+                  setSheetTargetBaseId(next);
+                  setLastKnowledgeBaseId(next);
+                }}
+              />
+            </div>
+          )}
+
+          <div className="space-y-2 px-4 pb-2">
+            <button
+              type="button"
+              onClick={() => openNewTextEditor(selected?.id ?? sheetTargetBaseId)}
+              className="flex w-full items-center gap-3.5 rounded-2xl bg-secondary/65 px-4 py-3.5 text-left transition-colors active:bg-secondary"
+            >
+              <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-primary/14 text-primary">
+                <FilePenLine className="size-5" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-[14px] font-semibold text-foreground">
+                  {t("knowledge.actionNewDoc")}
+                </span>
+                <span className="mt-0.5 block text-xs text-muted-foreground">
+                  {t("knowledge.actionNewDocDesc")}
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => triggerFilePicker(selected?.id ?? sheetTargetBaseId)}
+              className="flex w-full items-center gap-3.5 rounded-2xl bg-secondary/65 px-4 py-3.5 text-left transition-colors active:bg-secondary"
+            >
+              <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-sky-500/14 text-sky-600 dark:text-sky-400">
+                <Upload className="size-5" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-[14px] font-semibold text-foreground">
+                  {t("knowledge.actionUpload")}
+                </span>
+                <span className="mt-0.5 block text-xs text-muted-foreground">
+                  {t("knowledge.actionUploadDesc")}
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openWebImport(selected?.id ?? sheetTargetBaseId)}
+              className="flex w-full items-center gap-3.5 rounded-2xl bg-secondary/65 px-4 py-3.5 text-left transition-colors active:bg-secondary"
+            >
+              <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-emerald-500/14 text-emerald-600 dark:text-emerald-400">
+                <Globe className="size-5" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-[14px] font-semibold text-foreground">
+                  {t("knowledge.actionWeb")}
+                </span>
+                <span className="mt-0.5 block text-xs text-muted-foreground">
+                  {t("knowledge.actionWebDesc")}
+                </span>
+              </span>
+            </button>
+          </div>
+        </SheetContent>
+      </Sheet>
+
       <BaseDialog
         key={`base-${dialogKey}`}
         open={dialog?.kind === "base"}
@@ -503,7 +976,6 @@ export default function KnowledgePage() {
         onClose={() => setDialog(null)}
         onSaved={(saved) => {
           const isNew = dialog?.kind === "base" && !dialog.base;
-          const thenAdd = dialog?.kind === "base" && dialog.thenAdd;
           setBases((current) =>
             isNew
               ? [...(current ?? []), saved]
@@ -511,22 +983,17 @@ export default function KnowledgePage() {
           );
           if (isNew) selectBase(saved.id);
           else void load(true);
-          if (thenAdd) openDialog({ kind: "add", baseId: saved.id });
-          else setDialog(null);
+          setDialog(null);
         }}
       />
-      <AddDocumentDialog
-        key={`add-${dialogKey}`}
-        open={dialog?.kind === "add"}
+      <ImportUrlSheet
+        key={`url-${dialogKey}`}
+        open={dialog?.kind === "url"}
         bases={bases ?? []}
-        initialBaseId={dialog?.kind === "add" ? dialog.baseId : null}
+        initialBaseId={dialog?.kind === "url" ? dialog.baseId : null}
         onClose={() => setDialog(null)}
-        onAdded={(target) => {
-          // Show where the documents went.
-          if (baseId !== null && baseId !== target) selectBase(target);
-          else if (page > 1) setPage(1);
-          else void load();
-        }}
+        onBaseCreated={handleBaseCreated}
+        onAdded={handleDocumentsAdded}
       />
       <ConfirmDialog
         open={Boolean(deleteTarget)}

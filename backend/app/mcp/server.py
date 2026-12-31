@@ -1203,9 +1203,9 @@ def _dump_document(document: KnowledgeDocumentOut) -> dict[str, Any]:
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def query_knowledge(
     view: Annotated[
-        Literal["search", "bases", "documents", "read"],
+        Literal["search", "bases", "documents", "read", "text"],
         Field(
-            description="search 按问题查找原文片段（需 query）；bases 列出知识库；documents 列出文档及处理状态；read 按顺序读取一篇文档（需 document_id）"
+            description="search 按问题查找原文片段（需 query）；bases 列出知识库；documents 列出文档及处理状态；read 按顺序读取一篇文档（需 document_id）；text 读取文本文档的可编辑完整正文（需 document_id）"
         ),
     ] = "search",
     query: Annotated[str | None, Field(description="仅 search：关键词或自然语言问题")] = None,
@@ -1250,6 +1250,14 @@ async def query_knowledge(
                 **page.model_dump(mode="json", exclude={"items"}),
                 "items": [_dump_document(d) for d in page.items],
             }
+        if view == "text":
+            return _dump(
+                await knowledge_service.get_text_content(
+                    db,
+                    actor.tenant_id,
+                    _need(doc_ref, "view='text' 必须提供 document_id"),
+                )
+            )
         if view == "read":
             passages = await knowledge_service.read_passages(
                 db,
@@ -1315,14 +1323,14 @@ async def manage_knowledge(
     tags: Tags = None,
     url: Annotated[str | None, Field(description="仅 add_url：网址")] = None,
     text: Annotated[
-        str | None, Field(description="add_text：正文，支持 Markdown；upload：文本文件内容")
+        str | None, Field(description="add_text / update_document：正文，支持 Markdown；upload：文本文件内容")
     ] = None,
     filename: Annotated[
         str | None, Field(description="仅 upload：含扩展名的文件名，支持 pdf / docx / md / txt")
     ] = None,
     base64: Annotated[str | None, Field(description="仅 upload：二进制文件的 Base64")] = None,
 ) -> dict[str, Any]:
-    """管理知识库 knowledge base 与其中的文档：建库，添加文本、网页、PDF、Word、Markdown 资料，改名、移动、打标签、删除与恢复。网页和文件在后台解析，用 query_knowledge(view='documents') 查看 status。文档内容只读，要改请重新添加。"""
+    """管理知识库 knowledge base 与其中的文档：建库，添加文本、网页、PDF、Word、Markdown 资料，改名、编辑文本文档、移动、打标签、删除与恢复。网页和文件在后台解析，用 query_knowledge(view='documents') 查看 status。文本文档可直接通过 update_document(text=...) 更新正文，文件和网页文档正文只读。"""
     actor = _require_actor("knowledge:write")
     async with _mcp_session() as db:
         if action == "create_base":
@@ -1392,7 +1400,7 @@ async def manage_knowledge(
         if action == "retry_document":
             return _dump_document(await knowledge_service.retry_document(db, actor, doc_ref))
         changes = KnowledgeDocumentUpdate(
-            **_given(base_id=_clean(base_id), title=title, tags=tags)
+            **_given(base_id=_clean(base_id), title=title, tags=tags, text=text)
         )
         return _dump_document(
             await knowledge_service.update_document(db, actor, doc_ref, changes)

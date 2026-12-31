@@ -48,6 +48,22 @@ class KnowledgeDocumentUpdate(BaseModel):
     base_id: str | None = Field(default=None, description="Move to another base.")
     title: Title | None = None
     tags: list[str] | None = Field(default=None, max_length=20)
+    text: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=1_000_000,
+        description="Updated body text (only for text documents).",
+    )
+
+
+class KnowledgeDocumentContentOut(BaseModel):
+    document_id: str
+    base_id: str
+    base_name: str
+    title: str
+    tags: list[str]
+    text: str
+    updated_at: datetime
 
 
 class KnowledgeFileOut(BaseModel):
