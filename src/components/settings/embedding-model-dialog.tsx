@@ -4,14 +4,14 @@ import { AlertCircle, CheckCircle2, ExternalLink } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  ResponsiveModal,
+  ResponsiveModalBody,
+  ResponsiveModalDescription,
+  ResponsiveModalFooter,
+  ResponsiveModalForm,
+  ResponsiveModalHeader,
+  ResponsiveModalTitle,
+} from "@/components/ui/responsive-modal";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -41,13 +41,15 @@ export function EmbeddingModelDialog({
   onOpenChange,
   onSaved,
 }: EmbeddingModelDialogProps) {
-  // The form lives inside the popup, so it starts fresh every time the dialog opens.
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="rounded-2xl sm:max-w-md">
-        <EmbeddingModelForm saved={model} onClose={() => onOpenChange(false)} onSaved={onSaved} />
-      </DialogContent>
-    </Dialog>
+    <ResponsiveModal
+      open={open}
+      onOpenChange={onOpenChange}
+      mobileVariant="sheet"
+      desktopClassName="sm:max-w-md"
+    >
+      <EmbeddingModelForm saved={model} onClose={() => onOpenChange(false)} onSaved={onSaved} />
+    </ResponsiveModal>
   );
 }
 
@@ -191,20 +193,21 @@ function EmbeddingModelForm({
   };
 
   return (
-    <form
+    <ResponsiveModalForm
       onSubmit={(e: FormEvent) => {
         e.preventDefault();
         void run("save");
       }}
-      className="flex min-h-0 flex-col gap-4"
     >
-      <DialogHeader>
-        <DialogTitle>{t(saved ? "embedding.editTitle" : "embedding.addTitle")}</DialogTitle>
-        <DialogDescription>
+      <ResponsiveModalHeader>
+        <ResponsiveModalTitle>
+          {t(saved ? "embedding.editTitle" : "embedding.addTitle")}
+        </ResponsiveModalTitle>
+        <ResponsiveModalDescription>
           {t(saved?.is_active ? "embedding.editActiveDesc" : "embedding.dialogDesc")}
-        </DialogDescription>
-      </DialogHeader>
-      <DialogBody className="space-y-4">
+        </ResponsiveModalDescription>
+      </ResponsiveModalHeader>
+      <ResponsiveModalBody className="space-y-4">
         <Segmented
           label={t("embedding.provider")}
           value={provider}
@@ -352,8 +355,8 @@ function EmbeddingModelForm({
             {result.text}
           </p>
         )}
-      </DialogBody>
-      <DialogFooter>
+      </ResponsiveModalBody>
+      <ResponsiveModalFooter>
         <Button
           type="button"
           variant="outline"
@@ -365,13 +368,13 @@ function EmbeddingModelForm({
         >
           {t(busy === "test" ? "embedding.testing" : "embedding.test")}
         </Button>
-        <Button type="button" variant="outline" className="rounded-xl" onClick={onClose}>
+        <Button type="button" variant="outline" className="hidden rounded-xl sm:inline-flex" onClick={onClose}>
           {t("common.cancel")}
         </Button>
         <Button type="submit" className="rounded-xl" disabled={busy !== null}>
           {busy === "save" ? t("common.saving") : t(saved ? "common.save" : "embedding.addSubmit")}
         </Button>
-      </DialogFooter>
-    </form>
+      </ResponsiveModalFooter>
+    </ResponsiveModalForm>
   );
 }

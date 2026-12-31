@@ -1,0 +1,946 @@
+"""LLM Wiki engine: Schema config, built-in LLM compilation (Ingest), Query, Save-Answer, and Lint."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Any
+
+from fastapi import HTTPException, status
+from sqlalchemy import asc, desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import utcnow
+from app.models.models import KnowledgeChunk, KnowledgeDocument, Note, NoteGroup, WikiConfig
+from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteOut, NoteUpdate
+from app.schemas.search import SearchRequest
+from app.schemas.wiki import (
+    AutomationStatusOut,
+    BacklinkOut,
+    CitedSourceOut,
+    NotePatchRequest,
+    WikiCompiledNoteOut,
+    WikiCompileRequest,
+    WikiCompileResultOut,
+    WikiConfigOut,
+    WikiConfigUpdate,
+    WikiLintOut,
+    WikiLintRequest,
+    WikiQueryOut,
+    WikiQueryRequest,
+    WikiSaveAnswerRequest,
+    WikiSemanticIssueOut,
+)
+from app.services import embedding as embedding_service
+from app.services import llm as llm_service
+from app.services import notes as notes_service
+from app.services import search as search_service
+from app.services import wiki_links as wiki_links_service
+from app.services.audit import ActorContext, record_audit
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_WIKI_SCHEMA = """# Meow Memo LLM Wiki 编纂规范（Schema）
+
+你正在维护用户的个人 LLM Wiki（结构化 Markdown 知识百科）。请遵守以下约定：
+
+1. **三层分离原则**：
+   - 知识库文档与原始随手记是只读事实源（Layer 1），绝不篡改原文。
+   - Wiki 目录下的 Markdown 笔记是持续演化、高度提炼的知识词条（Layer 2）。
+
+2. **双链与源文件引用语法（必须使用）**：
+   - 引用另一篇 Wiki 笔记：`[[目标笔记标题]]` 或 `[[目标笔记标题|显示名]]`
+   - 引用知识库原始文档（只读溯源）：`[[kb:文档ID|文档标题]]`（例如 `[[kb:abc-123|手冲水温指南]]`）
+   - 每篇 Wiki 词条的关键事实都应尽量挂上对应的 `[[kb:...]]` 原文出处或 `[[笔记标题]]` 关联。
+
+3. **词条结构建议**：
+   - 开头使用 YAML Frontmatter 记录 `tags` 与 `status: wiki`。
+   - 先用 1~2 句话概括核心定义，再用小标题、要点列表或对比表格组织知识。
+   - 已有同名或同主题词条时，**优先增量更新 / 局部 Patch 融合新信息**，不要制造重复词条。
+
+4. **索引与日志**：
+   - `index`（总目录）按主题维护词条导航与一句话摘要。
+   - `log`（变更日志）按时间记录每次编译（ingest）、沉淀（query-save）与巡检（lint）。
+"""
+
+_MAX_SOURCE_CHARS = 18_000
+_MAX_TOTAL_SOURCE_CHARS = 48_000
+
+
+def _build_effective_schema(custom_schema: str) -> str:
+    extra = (custom_schema or "").strip()
+    if not extra:
+        return DEFAULT_WIKI_SCHEMA.strip()
+    return f"{DEFAULT_WIKI_SCHEMA.strip()}\n\n## 用户自定义规则\n{extra}"
+
+
+async def _get_or_init_config_row(db: AsyncSession, tenant_id: str) -> WikiConfig | None:
+    return (
+        await db.execute(select(WikiConfig).where(WikiConfig.tenant_id == tenant_id))
+    ).scalar_one_or_none()
+
+
+async def get_wiki_config(db: AsyncSession, tenant_id: str) -> WikiConfigOut:
+    cfg = await _get_or_init_config_row(db, tenant_id)
+    group_id = cfg.wiki_group_id if cfg else None
+    group_name: str | None = None
+    if group_id:
+        grp = (
+            await db.execute(
+                select(NoteGroup).where(
+                    NoteGroup.id == group_id,
+                    NoteGroup.tenant_id == tenant_id,
+                    NoteGroup.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if grp is not None:
+            group_name = grp.name
+        else:
+            group_id = None
+
+    active_llm = await llm_service.get_active_llm_model(db, tenant_id)
+    custom_schema = cfg.custom_schema if cfg else ""
+    return WikiConfigOut(
+        wiki_group_id=group_id,
+        wiki_group_name=group_name,
+        custom_schema=custom_schema,
+        effective_schema=_build_effective_schema(custom_schema),
+        auto_embedding=bool(cfg.auto_embedding) if cfg is not None else True,
+        auto_wiki_compile=bool(cfg.auto_wiki_compile) if cfg is not None else False,
+        has_active_llm=(active_llm is not None),
+        active_llm_model=active_llm.model if active_llm else None,
+    )
+
+
+async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationStatusOut:
+    from app.services.wiki_worker import get_automation_runtime
+
+    cfg = await get_wiki_config(db, tenant_id)
+    emb_overview = await embedding_service.get_embedding_overview(db, tenant_id)
+    active_emb = next((m for m in emb_overview.models if m.is_active), None)
+    lint = await wiki_links_service.lint_wiki_graph(db, tenant_id, group_id=cfg.wiki_group_id)
+    runtime = get_automation_runtime(tenant_id)
+    return AutomationStatusOut(
+        auto_embedding=cfg.auto_embedding,
+        auto_wiki_compile=cfg.auto_wiki_compile,
+        has_active_embedding=(active_emb is not None),
+        active_embedding_model=active_emb.model if active_emb else None,
+        embedding_indexed_count=emb_overview.indexed_count,
+        embedding_total_count=emb_overview.indexable_count,
+        embedding_running=bool(runtime["embedding_running"]),
+        has_active_llm=cfg.has_active_llm,
+        active_llm_model=cfg.active_llm_model,
+        wiki_compiled_docs=lint.stats.cited_document_count,
+        wiki_uncompiled_docs=lint.stats.uncompiled_document_count,
+        wiki_queue_pending=int(runtime["wiki_queue_pending"]),
+        wiki_running=bool(runtime["wiki_running"]),
+        wiki_current_item=runtime["wiki_current_item"],  # type: ignore[arg-type]
+        wiki_last_error=runtime["wiki_last_error"],  # type: ignore[arg-type]
+    )
+
+
+async def update_wiki_config(
+    db: AsyncSession, actor: ActorContext, payload: WikiConfigUpdate
+) -> WikiConfigOut:
+    from app.services.wiki_worker import (
+        stop_tenant_embedding_worker,
+        stop_tenant_wiki_worker,
+        trigger_auto_embedding_catchup,
+        trigger_auto_wiki_catchup,
+    )
+
+    cfg = await _get_or_init_config_row(db, actor.tenant_id)
+    if cfg is None:
+        cfg = WikiConfig(
+            tenant_id=actor.tenant_id,
+            custom_schema="",
+            auto_embedding=True,
+            auto_wiki_compile=False,
+        )
+        db.add(cfg)
+
+    prev_auto_embed = bool(cfg.auto_embedding)
+    prev_auto_wiki = bool(cfg.auto_wiki_compile)
+
+    fields = payload.model_fields_set
+    if "wiki_group_id" in fields:
+        if payload.wiki_group_id:
+            grp = (
+                await db.execute(
+                    select(NoteGroup).where(
+                        NoteGroup.id == payload.wiki_group_id,
+                        NoteGroup.tenant_id == actor.tenant_id,
+                        NoteGroup.deleted_at.is_(None),
+                    )
+                )
+            ).scalar_one_or_none()
+            if grp is None:
+                raise HTTPException(status_code=404, detail="指定的 Wiki 笔记分组不存在")
+            cfg.wiki_group_id = grp.id
+        else:
+            cfg.wiki_group_id = None
+    if "custom_schema" in fields and payload.custom_schema is not None:
+        cfg.custom_schema = payload.custom_schema
+    if "auto_embedding" in fields and payload.auto_embedding is not None:
+        cfg.auto_embedding = payload.auto_embedding
+    if "auto_wiki_compile" in fields and payload.auto_wiki_compile is not None:
+        cfg.auto_wiki_compile = payload.auto_wiki_compile
+
+    cfg.updated_at = utcnow()
+    await record_audit(db, actor, "update_wiki_config", "wiki", cfg.id, "更新 LLM Wiki 与自动化配置")
+    await db.commit()
+
+    if "auto_embedding" in fields and payload.auto_embedding is not None:
+        if payload.auto_embedding and not prev_auto_embed:
+            trigger_auto_embedding_catchup(actor.tenant_id)
+        elif not payload.auto_embedding:
+            stop_tenant_embedding_worker(actor.tenant_id)
+
+    if "auto_wiki_compile" in fields and payload.auto_wiki_compile is not None:
+        if payload.auto_wiki_compile and not prev_auto_wiki:
+            await trigger_auto_wiki_catchup(actor.tenant_id)
+        elif not payload.auto_wiki_compile:
+            stop_tenant_wiki_worker(actor.tenant_id)
+
+    return await get_wiki_config(db, actor.tenant_id)
+
+
+async def ensure_wiki_group(
+    db: AsyncSession, actor: ActorContext, requested_group_id: str | None = None
+) -> NoteGroup:
+    """Resolve target Wiki group: explicit request -> configured group -> existing 'Wiki' -> auto-create."""
+    if requested_group_id:
+        grp = (
+            await db.execute(
+                select(NoteGroup).where(
+                    NoteGroup.id == requested_group_id,
+                    NoteGroup.tenant_id == actor.tenant_id,
+                    NoteGroup.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if grp is None:
+            raise HTTPException(status_code=404, detail="指定的 Wiki 分组不存在")
+        return grp
+
+    cfg = await _get_or_init_config_row(db, actor.tenant_id)
+    if cfg and cfg.wiki_group_id:
+        grp = (
+            await db.execute(
+                select(NoteGroup).where(
+                    NoteGroup.id == cfg.wiki_group_id,
+                    NoteGroup.tenant_id == actor.tenant_id,
+                    NoteGroup.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if grp is not None:
+            return grp
+
+    existing_wiki = (
+        await db.execute(
+            select(NoteGroup)
+            .where(
+                NoteGroup.tenant_id == actor.tenant_id,
+                NoteGroup.deleted_at.is_(None),
+                NoteGroup.name.in_(["Wiki", "wiki", "LLM Wiki"]),
+            )
+            .order_by(asc(NoteGroup.created_at))
+        )
+    ).scalar_one_or_none()
+    if existing_wiki is not None:
+        if cfg is None:
+            cfg = WikiConfig(tenant_id=actor.tenant_id, wiki_group_id=existing_wiki.id)
+            db.add(cfg)
+        else:
+            cfg.wiki_group_id = existing_wiki.id
+        await db.commit()
+        return existing_wiki
+
+    created = await notes_service.create_group(db, actor, NoteGroupCreate(name="Wiki"))
+    grp = await db.get(NoteGroup, created.id)
+    assert grp is not None
+    if cfg is None:
+        cfg = WikiConfig(tenant_id=actor.tenant_id, wiki_group_id=grp.id)
+        db.add(cfg)
+    else:
+        cfg.wiki_group_id = grp.id
+    await db.commit()
+    return grp
+
+
+async def _load_document_full_text(db: AsyncSession, doc: KnowledgeDocument) -> str:
+    if doc.kind == "text" and doc.content:
+        return doc.content[:_MAX_SOURCE_CHARS]
+    chunks = list(
+        (
+            await db.execute(
+                select(KnowledgeChunk.text)
+                .where(KnowledgeChunk.document_id == doc.id)
+                .order_by(asc(KnowledgeChunk.chunk_index))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    joined = "\n\n".join(chunks)
+    return joined[:_MAX_SOURCE_CHARS]
+
+
+def _extract_json_object(raw: str) -> dict[str, Any]:
+    text = raw.strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if fence:
+        text = fence.group(1).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        text = text[start : end + 1]
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"大模型返回的结构化结果格式异常，请重试：{exc}",
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=502, detail="大模型返回结果不是有效的 JSON 对象")
+    return parsed
+
+
+async def _upsert_index_and_log(
+    db: AsyncSession,
+    actor: ActorContext,
+    wiki_group_id: str,
+    compiled_notes: list[WikiCompiledNoteOut],
+    index_entries: list[dict[str, Any]],
+    log_line: str,
+) -> tuple[str | None, str | None]:
+    """Maintain `index` and `log` notes inside the Wiki folder."""
+    existing_rows = list(
+        (
+            await db.execute(
+                select(Note).where(
+                    Note.tenant_id == actor.tenant_id,
+                    Note.group_id == wiki_group_id,
+                    Note.deleted_at.is_(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    by_lower = {n.title.strip().lower(): n for n in existing_rows}
+
+    # Update or create index
+    index_note = by_lower.get("index") or by_lower.get("index.md")
+    new_lines: list[str] = []
+    entry_map = {
+        str(e.get("title", "")).strip(): str(e.get("one_liner", "")).strip()
+        for e in index_entries
+        if isinstance(e, dict) and e.get("title")
+    }
+    for cn in compiled_notes:
+        desc_text = entry_map.get(cn.title) or cn.summary or "Wiki 词条"
+        bullet = f"- [[{cn.title}]] — {desc_text}"
+        new_lines.append(bullet)
+
+    index_id: str | None = None
+    if new_lines:
+        if index_note is None:
+            idx_content = (
+                "---\ntags:\n  - wiki-index\nstatus: wiki\n---\n\n"
+                "# Wiki 总目录\n\n"
+                + "\n".join(new_lines)
+                + "\n"
+            )
+            created_idx = await notes_service.create_note(
+                db,
+                actor,
+                NoteCreate(
+                    title="index",
+                    content=idx_content,
+                    group_id=wiki_group_id,
+                    tags=["wiki-index"],
+                    is_pinned=True,
+                ),
+            )
+            index_id = created_idx.id
+        else:
+            missing_lines = [
+                line for line, cn in zip(new_lines, compiled_notes)
+                if f"[[{cn.title}]]" not in (index_note.content or "")
+            ]
+            if missing_lines:
+                await notes_service.update_note(
+                    db,
+                    actor,
+                    index_note.id,
+                    NoteUpdate(),
+                    append_content="\n".join(missing_lines),
+                    change_source="llm_wiki",
+                    change_summary="LLM Wiki 更新总目录",
+                )
+            index_id = index_note.id
+    elif index_note is not None:
+        index_id = index_note.id
+
+    # Update or create log
+    log_note = by_lower.get("log") or by_lower.get("log.md")
+    stamp = utcnow().strftime("%Y-%m-%d %H:%M UTC")
+    formatted_log = f"- `[{stamp}]` {log_line}"
+    if log_note is None:
+        log_content = (
+            "---\ntags:\n  - wiki-log\nstatus: wiki\n---\n\n"
+            "# Wiki 变更日志\n\n"
+            f"{formatted_log}\n"
+        )
+        created_log = await notes_service.create_note(
+            db,
+            actor,
+            NoteCreate(
+                title="log",
+                content=log_content,
+                group_id=wiki_group_id,
+                tags=["wiki-log"],
+            ),
+        )
+        log_id = created_log.id
+    else:
+        await notes_service.update_note(
+            db,
+            actor,
+            log_note.id,
+            NoteUpdate(),
+            append_content=formatted_log,
+            change_source="llm_wiki",
+            change_summary="LLM Wiki 追加变更日志",
+        )
+        log_id = log_note.id
+
+    return index_id, log_id
+
+
+async def compile_sources_to_wiki(
+    db: AsyncSession, actor: ActorContext, payload: WikiCompileRequest
+) -> WikiCompileResultOut:
+    if not payload.document_ids and not payload.note_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请至少选择 1 篇知识库文档或笔记作为编译原料",
+        )
+
+    wiki_group = await ensure_wiki_group(db, actor, payload.wiki_group_id)
+    cfg = await get_wiki_config(db, actor.tenant_id)
+
+    # Collect source texts
+    sources_blocks: list[str] = []
+    source_labels: list[str] = []
+    budget = _MAX_TOTAL_SOURCE_CHARS
+
+    if payload.document_ids:
+        docs = list(
+            (
+                await db.execute(
+                    select(KnowledgeDocument).where(
+                        KnowledgeDocument.tenant_id == actor.tenant_id,
+                        KnowledgeDocument.id.in_(payload.document_ids),
+                        KnowledgeDocument.deleted_at.is_(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for doc in docs:
+            text = await _load_document_full_text(db, doc)
+            if not text.strip():
+                continue
+            chunk = text[: max(1000, budget)]
+            budget -= len(chunk)
+            sources_blocks.append(
+                f"### [知识库文档] 标题: {doc.title}\n"
+                f"- 文档ID: {doc.id}\n"
+                f"- 引用语法: [[kb:{doc.id}|{doc.title}]]\n"
+                f"- 来源URL: {doc.source_url or '无'}\n"
+                f"正文:\n{chunk}"
+            )
+            source_labels.append(f"[[kb:{doc.id}|{doc.title}]]")
+            if budget <= 0:
+                break
+
+    if payload.note_ids and budget > 0:
+        src_notes = list(
+            (
+                await db.execute(
+                    select(Note).where(
+                        Note.tenant_id == actor.tenant_id,
+                        Note.id.in_(payload.note_ids),
+                        Note.deleted_at.is_(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for sn in src_notes:
+            chunk = (sn.content or "")[: max(1000, budget)]
+            budget -= len(chunk)
+            sources_blocks.append(
+                f"### [原始笔记] 标题: {sn.title}\n"
+                f"- 笔记ID: {sn.id}\n"
+                f"- 引用语法: [[{sn.title}]]\n"
+                f"正文:\n{chunk}"
+            )
+            source_labels.append(f"[[{sn.title}]]")
+            if budget <= 0:
+                break
+
+    if not sources_blocks:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="所选资料均无可用文本内容（请先确认知识库文档已解析成功）",
+        )
+
+    # Load existing Wiki notes in this group (for incremental update & avoiding duplicates)
+    subtree_ids = await wiki_links_service._collect_subtree_group_ids(
+        db, actor.tenant_id, wiki_group.id
+    )
+    existing_wiki_notes = list(
+        (
+            await db.execute(
+                select(Note)
+                .where(
+                    Note.tenant_id == actor.tenant_id,
+                    Note.group_id.in_(subtree_ids),
+                    Note.deleted_at.is_(None),
+                )
+                .order_by(desc(Note.updated_at))
+                .limit(40)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    existing_by_id = {n.id: n for n in existing_wiki_notes}
+    existing_by_title = {n.title.strip().lower(): n for n in existing_wiki_notes}
+
+    existing_catalog = "\n".join(
+        f"- id={n.id} | title={n.title} | 摘要: {(n.content or '')[:160].replace(chr(10), ' ')}"
+        for n in existing_wiki_notes
+        if n.title.strip().lower() not in ("index", "index.md", "log", "log.md")
+    ) or "（当前 Wiki 目录为空）"
+
+    system_prompt = (
+        f"{cfg.effective_schema}\n\n"
+        "请严格返回单个 JSON 对象（不要输出 JSON 以外的解释文字），格式如下：\n"
+        "{\n"
+        '  "summary": "本次编译的一句话总结",\n'
+        '  "operations": [\n'
+        "    {\n"
+        '      "action": "create 或 update",\n'
+        '      "note_id": "若更新已有词条则填其 id，否则 null",\n'
+        '      "title": "词条标题（不要包含 .md，不要使用 index 或 log）",\n'
+        '      "tags": ["标签1", "标签2"],\n'
+        '      "content": "完整 Markdown 正文（必须含 YAML frontmatter、[[词条双链]] 以及 [[kb:文档ID|文档标题]] 源文件引用）",\n'
+        '      "summary": "这篇词条的一句话摘要"\n'
+        "    }\n"
+        "  ],\n"
+        '  "index_entries": [{"title": "词条标题", "one_liner": "一句话摘要"}]\n'
+        "}\n"
+        "约束：\n"
+        "1. 每次编译生成或更新 1~5 篇高度提炼的主题词条，避免碎片化。\n"
+        "2. 若新资料属于已有词条主题，务必使用 update 融合原有内容与新内容，不要覆盖丢失旧事实。\n"
+        "3. 关键事实务必标注原始引用 `[[kb:文档ID|文档标题]]` 或 `[[笔记标题]]`。\n"
+        "4. 不要在 operations 中修改 index 或 log，系统会自动维护它们。"
+    )
+
+    user_prompt = (
+        f"## 现有 Wiki 词条目录\n{existing_catalog}\n\n"
+        f"## 本次待编译的原始资料\n\n" + "\n\n---\n\n".join(sources_blocks)
+    )
+    if payload.instruction and payload.instruction.strip():
+        user_prompt += f"\n\n## 用户额外要求\n{payload.instruction.strip()}"
+
+    raw_reply = await llm_service.chat_completion(
+        db,
+        actor.tenant_id,
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        json_mode=True,
+        temperature=0.2,
+        max_tokens=6000,
+    )
+    data = _extract_json_object(raw_reply)
+    ops = data.get("operations")
+    if not isinstance(ops, list) or not ops:
+        raise HTTPException(status_code=502, detail="大模型未生成任何 Wiki 词条操作，请重试")
+
+    compiled: list[WikiCompiledNoteOut] = []
+    for op in ops[:8]:
+        if not isinstance(op, dict):
+            continue
+        title = str(op.get("title") or "").strip()[:255]
+        content = str(op.get("content") or "").strip()
+        if not title or not content:
+            continue
+        if title.lower() in ("index", "index.md", "log", "log.md"):
+            continue
+        tags = [str(t).strip() for t in (op.get("tags") or []) if str(t).strip()][:10]
+        op_summary = str(op.get("summary") or "").strip()[:200]
+        action = str(op.get("action") or "create").lower()
+        target_id = str(op.get("note_id") or "").strip()
+
+        target_note = existing_by_id.get(target_id) or existing_by_title.get(title.lower())
+        if action == "update" and target_note is not None:
+            updated = await notes_service.update_note(
+                db,
+                actor,
+                target_note.id,
+                NoteUpdate(title=title, content=content, tags=tags or None),
+                change_source="llm_wiki",
+                change_summary=op_summary or "LLM Wiki 增量编译更新",
+            )
+            compiled.append(
+                WikiCompiledNoteOut(
+                    note_id=updated.id,
+                    title=updated.title,
+                    action="updated",
+                    summary=op_summary,
+                )
+            )
+        else:
+            created = await notes_service.create_note(
+                db,
+                actor,
+                NoteCreate(
+                    title=title,
+                    content=content,
+                    group_id=wiki_group.id,
+                    tags=tags,
+                ),
+            )
+            compiled.append(
+                WikiCompiledNoteOut(
+                    note_id=created.id,
+                    title=created.title,
+                    action="created",
+                    summary=op_summary,
+                )
+            )
+
+    if not compiled:
+        raise HTTPException(status_code=502, detail="大模型返回的词条内容为空，未执行写入")
+
+    overall_summary = str(data.get("summary") or "").strip() or f"已编译生成/更新 {len(compiled)} 篇 Wiki 词条"
+    links_summary = "、".join(f"[[{c.title}]]" for c in compiled)
+    log_line = f"**ingest** 来源：{'、'.join(source_labels)} → {links_summary}（{overall_summary}）"
+    index_id, log_id = await _upsert_index_and_log(
+        db,
+        actor,
+        wiki_group.id,
+        compiled,
+        data.get("index_entries") if isinstance(data.get("index_entries"), list) else [],
+        log_line,
+    )
+
+    await record_audit(
+        db,
+        actor,
+        "wiki_compile",
+        "wiki",
+        wiki_group.id,
+        f"LLM Wiki 编译 {len(compiled)} 篇词条：{overall_summary[:120]}",
+    )
+    await db.commit()
+
+    return WikiCompileResultOut(
+        wiki_group_id=wiki_group.id,
+        summary=overall_summary,
+        notes=compiled,
+        index_note_id=index_id,
+        log_note_id=log_id,
+    )
+
+
+async def query_wiki(
+    db: AsyncSession, actor: ActorContext, payload: WikiQueryRequest
+) -> WikiQueryOut:
+    cfg = await get_wiki_config(db, actor.tenant_id)
+    target_group_id = payload.group_id or cfg.wiki_group_id
+
+    # Retrieve relevant notes & knowledge docs via unified search
+    note_hits = await search_service.unified_search(
+        db,
+        actor.tenant_id,
+        SearchRequest(query=payload.question[:500], scope="notes", limit=8),
+    )
+    kb_hits = await search_service.unified_search(
+        db,
+        actor.tenant_id,
+        SearchRequest(query=payload.question[:500], scope="knowledge", limit=6),
+    )
+
+    note_ids: list[str] = [h.id for h in note_hits.hits if h.resource_type == "note"]
+    kb_doc_ids: list[str] = [h.id for h in kb_hits.hits if h.resource_type == "knowledge"]
+
+    # Also include recent Wiki group notes if search returned few note hits
+    if target_group_id and len(note_ids) < 6:
+        subtree = await wiki_links_service._collect_subtree_group_ids(
+            db, actor.tenant_id, target_group_id
+        )
+        extra_notes = list(
+            (
+                await db.execute(
+                    select(Note.id)
+                    .where(
+                        Note.tenant_id == actor.tenant_id,
+                        Note.group_id.in_(subtree),
+                        Note.deleted_at.is_(None),
+                    )
+                    .order_by(desc(Note.updated_at))
+                    .limit(8)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for nid in extra_notes:
+            if nid not in note_ids:
+                note_ids.append(nid)
+
+    context_blocks: list[str] = []
+    loaded_notes: dict[str, Note] = {}
+    if note_ids:
+        for n in (
+            await db.execute(
+                select(Note).where(
+                    Note.tenant_id == actor.tenant_id,
+                    Note.id.in_(note_ids[:10]),
+                    Note.deleted_at.is_(None),
+                )
+            )
+        ).scalars().all():
+            loaded_notes[n.id] = n
+            context_blocks.append(
+                f"### [Wiki/笔记] [[{n.title}]]\n{(n.content or '')[:3500]}"
+            )
+
+    loaded_docs: dict[str, KnowledgeDocument] = {}
+    if kb_doc_ids:
+        for d in (
+            await db.execute(
+                select(KnowledgeDocument).where(
+                    KnowledgeDocument.tenant_id == actor.tenant_id,
+                    KnowledgeDocument.id.in_(kb_doc_ids[:6]),
+                    KnowledgeDocument.deleted_at.is_(None),
+                )
+            )
+        ).scalars().all():
+            loaded_docs[d.id] = d
+            txt = await _load_document_full_text(db, d)
+            context_blocks.append(
+                f"### [知识库原文] [[kb:{d.id}|{d.title}]]\n{txt[:3000]}"
+            )
+
+    if not context_blocks:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="当前笔记和知识库中暂无可供检索的内容，请先添加资料或编译 Wiki",
+        )
+
+    system_prompt = (
+        "你是用户的个人 LLM Wiki 知识助手。请严格基于下面提供的笔记与知识库资料回答问题。\n"
+        "要求：\n"
+        "1. 使用清晰的 Markdown 排版（要点、表格、结论）。\n"
+        "2. 引用笔记时必须使用双链语法 `[[笔记标题]]`；引用知识库原文时必须使用 `[[kb:文档ID|文档标题]]`。\n"
+        "3. 如果资料中存在分歧或缺失，诚实指出，不要编造。\n"
+        "4. 返回 JSON 对象：`{\"suggested_title\": \"适合沉淀为 Wiki 词条的简短标题\", \"answer\": \"完整 Markdown 回答\"}`"
+    )
+    user_prompt = (
+        f"## 用户问题\n{payload.question}\n\n"
+        f"## 检索到的上下文资料\n\n" + "\n\n---\n\n".join(context_blocks)
+    )
+
+    raw_reply = await llm_service.chat_completion(
+        db,
+        actor.tenant_id,
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        json_mode=True,
+        temperature=0.2,
+        max_tokens=4096,
+    )
+    data = _extract_json_object(raw_reply)
+    answer = str(data.get("answer") or "").strip() or raw_reply
+    suggested_title = str(data.get("suggested_title") or payload.question[:40]).strip()[:120]
+
+    # Parse which notes/docs were actually cited in the answer
+    parsed_links = wiki_links_service.extract_wikilinks(answer)
+    notes_by_key = {wiki_links_service._normalize_title_key(n.title): n for n in loaded_notes.values()}
+    docs_by_key = {wiki_links_service._normalize_title_key(d.title): d for d in loaded_docs.values()}
+
+    cited_notes: list[BacklinkOut] = []
+    seen_n: set[str] = set()
+    cited_docs: list[CitedSourceOut] = []
+    seen_d: set[str] = set()
+
+    for link in parsed_links:
+        if link.target_type == "note":
+            matched = loaded_notes.get(link.target_ref) or notes_by_key.get(
+                wiki_links_service._normalize_title_key(link.target_ref)
+            )
+            if matched and matched.id not in seen_n:
+                seen_n.add(matched.id)
+                cited_notes.append(
+                    BacklinkOut(
+                        note_id=matched.id,
+                        title=matched.title,
+                        group_id=matched.group_id,
+                        context_snippet=link.context_snippet,
+                        updated_at=matched.updated_at,
+                    )
+                )
+        else:
+            matched_d = loaded_docs.get(link.target_ref) or docs_by_key.get(
+                wiki_links_service._normalize_title_key(link.target_ref)
+            )
+            if matched_d and matched_d.id not in seen_d:
+                seen_d.add(matched_d.id)
+                cited_docs.append(
+                    CitedSourceOut(
+                        document_id=matched_d.id,
+                        base_id=matched_d.base_id,
+                        title=matched_d.title,
+                        kind=matched_d.kind,  # type: ignore[arg-type]
+                        source_url=matched_d.source_url,
+                        display_text=link.display_text,
+                        context_snippet=link.context_snippet,
+                    )
+                )
+
+    return WikiQueryOut(
+        answer=answer,
+        suggested_title=suggested_title,
+        cited_notes=cited_notes,
+        cited_documents=cited_docs,
+    )
+
+
+async def save_answer_to_wiki(
+    db: AsyncSession, actor: ActorContext, payload: WikiSaveAnswerRequest
+) -> NoteOut:
+    wiki_group = await ensure_wiki_group(db, actor, payload.wiki_group_id)
+    content = payload.content.strip()
+    if not content.startswith("---"):
+        tag_lines = "\n".join(f"  - {t}" for t in (payload.tags or ["wiki-synthesis"]))
+        content = f"---\ntags:\n{tag_lines}\nstatus: wiki\n---\n\n{content}"
+
+    created = await notes_service.create_note(
+        db,
+        actor,
+        NoteCreate(
+            title=payload.title.strip(),
+            content=content,
+            group_id=wiki_group.id,
+            tags=payload.tags or ["wiki-synthesis"],
+        ),
+    )
+    compiled_item = WikiCompiledNoteOut(
+        note_id=created.id,
+        title=created.title,
+        action="created",
+        summary="问答沉淀词条",
+    )
+    await _upsert_index_and_log(
+        db,
+        actor,
+        wiki_group.id,
+        [compiled_item],
+        [{"title": created.title, "one_liner": "由 Wiki 问答沉淀的专题词条"}],
+        f"**query-save** 沉淀专题词条 [[{created.title}]]",
+    )
+    return created
+
+
+async def run_wiki_lint(
+    db: AsyncSession, actor: ActorContext, payload: WikiLintRequest
+) -> WikiLintOut:
+    cfg = await get_wiki_config(db, actor.tenant_id)
+    target_group = payload.group_id if payload.group_id is not None else cfg.wiki_group_id
+    report = await wiki_links_service.lint_wiki_graph(db, actor.tenant_id, group_id=target_group)
+
+    if not payload.use_llm or report.stats.total_notes == 0:
+        return report
+
+    # Optional LLM semantic contradiction / gap / duplicate audit
+    note_stmt = select(Note).where(Note.tenant_id == actor.tenant_id, Note.deleted_at.is_(None))
+    if target_group:
+        subtree = await wiki_links_service._collect_subtree_group_ids(
+            db, actor.tenant_id, target_group
+        )
+        note_stmt = note_stmt.where(Note.group_id.in_(subtree))
+    notes = list(
+        (await db.execute(note_stmt.order_by(desc(Note.updated_at)).limit(25))).scalars().all()
+    )
+    corpus = "\n\n---\n\n".join(
+        f"## {n.title}\n{(n.content or '')[:1400]}"
+        for n in notes
+        if n.title.strip().lower() not in ("index", "index.md", "log", "log.md")
+    )
+    if not corpus.strip():
+        return report
+
+    raw = await llm_service.chat_completion(
+        db,
+        actor.tenant_id,
+        [
+            {
+                "role": "system",
+                "content": (
+                    "你是 LLM Wiki 健康巡检助手。请审阅以下 Wiki 词条，找出真正有价值的 0~8 个问题："
+                    "矛盾陈述(contradiction)、重复主题(duplicate)、明显缺失的交叉链接(missing_link)、"
+                    "过时或需补充的内容(stale/suggestion)。\n"
+                    '严格返回 JSON：`{"issues": [{"severity": "warning|info", "kind": "contradiction|stale|missing_link|duplicate|suggestion", "title": "简短标题", "detail": "具体说明与修复建议", "note_titles": ["相关词条标题"]}]}`'
+                ),
+            },
+            {"role": "user", "content": corpus[:36000]},
+        ],
+        json_mode=True,
+        temperature=0.1,
+        max_tokens=2048,
+    )
+    try:
+        parsed = _extract_json_object(raw)
+        raw_issues = parsed.get("issues") or []
+        valid_kinds = {"contradiction", "stale", "missing_link", "duplicate", "suggestion"}
+        for item in raw_issues[:10]:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "suggestion")
+            if kind not in valid_kinds:
+                kind = "suggestion"
+            sev = "warning" if item.get("severity") == "warning" else "info"
+            title = str(item.get("title") or "").strip()
+            detail = str(item.get("detail") or "").strip()
+            if not title or not detail:
+                continue
+            report.semantic_issues.append(
+                WikiSemanticIssueOut(
+                    severity=sev,  # type: ignore[arg-type]
+                    kind=kind,  # type: ignore[arg-type]
+                    title=title[:120],
+                    detail=detail[:500],
+                    note_titles=[str(x) for x in (item.get("note_titles") or []) if str(x).strip()][:5],
+                )
+            )
+    except HTTPException:
+        logger.warning("LLM lint response could not be parsed cleanly; returning deterministic lint.")
+
+    return report

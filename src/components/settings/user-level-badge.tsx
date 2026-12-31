@@ -147,10 +147,10 @@ export function StorageOverviewCard() {
 
   const breakdownItems = [
     { key: "notes", label: t("nav.notes"), bytes: info.breakdown.notes_bytes },
+    { key: "knowledge", label: t("nav.knowledge"), bytes: info.breakdown.knowledge_bytes },
     { key: "todos", label: t("nav.todos"), bytes: info.breakdown.todos_bytes },
     { key: "tasks", label: t("nav.tasks"), bytes: info.breakdown.tasks_bytes },
     { key: "files", label: t("files.storageLabel"), bytes: info.breakdown.files_bytes },
-    { key: "knowledge", label: t("nav.knowledge"), bytes: info.breakdown.knowledge_bytes },
     { key: "memories", label: t("nav.memories"), bytes: info.breakdown.memories_bytes },
     {
       key: "embeddings",

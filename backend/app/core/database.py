@@ -216,5 +216,27 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
                     sync_conn.execute(
                         text("ALTER TABLE task_items ADD COLUMN updated_by_user_id VARCHAR(36)")
                     )
+            if "llm_models" in tables:
+                cols = {c["name"] for c in inspector.get_columns("llm_models")}
+                if "temperature" not in cols:
+                    sync_conn.execute(text("ALTER TABLE llm_models ADD COLUMN temperature FLOAT"))
+                if "top_p" not in cols:
+                    sync_conn.execute(text("ALTER TABLE llm_models ADD COLUMN top_p FLOAT"))
+                if "max_tokens" not in cols:
+                    sync_conn.execute(text("ALTER TABLE llm_models ADD COLUMN max_tokens INTEGER"))
+                if "timeout_seconds" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE llm_models ADD COLUMN timeout_seconds INTEGER")
+                    )
+            if "wiki_configs" in tables:
+                cols = {c["name"] for c in inspector.get_columns("wiki_configs")}
+                if "auto_embedding" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE wiki_configs ADD COLUMN auto_embedding BOOLEAN NOT NULL DEFAULT 1")
+                    )
+                if "auto_wiki_compile" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE wiki_configs ADD COLUMN auto_wiki_compile BOOLEAN NOT NULL DEFAULT 0")
+                    )
 
         await conn.run_sync(_ensure_sqlite_compat_columns)

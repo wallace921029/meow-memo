@@ -52,15 +52,15 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { EmbeddingBadge } from "@/components/ui/embedding-badge";
+import { Dialog, DialogContent } from "@/components/ui/dialog";
 import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  ResponsiveModal,
+  ResponsiveModalBody,
+  ResponsiveModalDescription,
+  ResponsiveModalFooter,
+  ResponsiveModalHeader,
+  ResponsiveModalTitle,
+} from "@/components/ui/responsive-modal";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -1202,17 +1202,21 @@ export default function MemoriesPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Promote / Distill Dialog */}
-      <Dialog open={promoteOpen} onOpenChange={setPromoteOpen}>
-        <DialogContent className="rounded-2xl sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Sparkles className="size-4 text-primary" />
-              {t("memories.promoteDialogTitle", { count: promoteSourceIds.length })}
-            </DialogTitle>
-            <DialogDescription>{t("memories.promoteDialogDesc")}</DialogDescription>
-          </DialogHeader>
-          <DialogBody className="space-y-3.5">
+      {/* Promote / Distill Modal (Bottom Sheet on mobile) */}
+      <ResponsiveModal
+        open={promoteOpen}
+        onOpenChange={setPromoteOpen}
+        mobileVariant="sheet"
+        desktopClassName="sm:max-w-lg"
+      >
+        <ResponsiveModalHeader>
+          <ResponsiveModalTitle className="flex items-center gap-2">
+            <Sparkles className="size-4 text-primary" />
+            {t("memories.promoteDialogTitle", { count: promoteSourceIds.length })}
+          </ResponsiveModalTitle>
+          <ResponsiveModalDescription>{t("memories.promoteDialogDesc")}</ResponsiveModalDescription>
+        </ResponsiveModalHeader>
+        <ResponsiveModalBody className="space-y-3.5">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label className="text-xs">{t("memories.promoteTargetLabel")}</Label>
@@ -1280,21 +1284,20 @@ export default function MemoriesPage() {
                 className="h-9.5 rounded-xl bg-secondary"
               />
             </div>
-          </DialogBody>
-          <DialogFooter>
-            <Button variant="outline" className="rounded-xl" onClick={() => setPromoteOpen(false)}>
-              {t("common.cancel")}
-            </Button>
-            <Button
-              className="rounded-xl"
-              disabled={submitting || !promoteContent.trim()}
-              onClick={() => void handleConfirmPromote()}
-            >
-              {submitting ? t("memories.promoting") : t("memories.confirmPromote")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        </ResponsiveModalBody>
+        <ResponsiveModalFooter>
+          <Button variant="outline" className="rounded-xl" onClick={() => setPromoteOpen(false)}>
+            {t("common.cancel")}
+          </Button>
+          <Button
+            className="rounded-xl"
+            disabled={submitting || !promoteContent.trim()}
+            onClick={() => void handleConfirmPromote()}
+          >
+            {submitting ? t("memories.promoting") : t("memories.confirmPromote")}
+          </Button>
+        </ResponsiveModalFooter>
+      </ResponsiveModal>
     </div>
   );
 }

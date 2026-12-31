@@ -1,0 +1,581 @@
+"""OpenAI-compatible Chat LLM model configuration and completion client."""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+from fastapi import HTTPException, status
+from sqlalchemy import desc, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import utcnow
+from app.core.embedding_models import BAILIAN_BASE_URLS, OPENROUTER_BASE_URL
+from app.core.outbound import PrivateAddressError, pin_public_address
+from app.core.security import decrypt_secret, encrypt_secret
+from app.models.models import LlmModel, User
+from app.schemas.wiki import (
+    LlmModelIn,
+    LlmModelOut,
+    LlmModelTest,
+    LlmOverviewOut,
+    LlmProvider,
+    LlmRemoteModelItem,
+    LlmRemoteModelsRequest,
+    LlmRemoteModelsResponse,
+    LlmTestResponse,
+)
+from app.services.audit import ActorContext, record_audit
+
+logger = logging.getLogger(__name__)
+
+MAX_LLM_MODELS = 20
+
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+
+PROVIDER_BASE_URLS: dict[str, str] = {
+    "openrouter": OPENROUTER_BASE_URL,
+    "openai": OPENAI_BASE_URL,
+    "deepseek": DEEPSEEK_BASE_URL,
+}
+
+
+@dataclass(frozen=True)
+class LlmTarget:
+    base_url: str
+    api_key: str | None
+    model: str
+    public_only: bool
+
+
+def _mask_key(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = raw.strip()
+    if len(s) <= 8:
+        return "****"
+    return f"{s[:4]}...{s[-4:]}"
+
+
+def _resolve_base_url(provider: LlmProvider, raw_url: str | None) -> str:
+    if provider in PROVIDER_BASE_URLS:
+        return PROVIDER_BASE_URLS[provider]
+    if provider == "bailian":
+        cleaned = (raw_url or "").strip().rstrip("/")
+        if cleaned in BAILIAN_BASE_URLS:
+            return cleaned
+        return BAILIAN_BASE_URLS[0]
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned or not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="自定义接口地址必须以 http:// 或 https:// 开头",
+        )
+    return cleaned
+
+
+def _to_out(row: LlmModel) -> LlmModelOut:
+    raw_key = decrypt_secret(row.api_key_encrypted) if row.api_key_encrypted else None
+    return LlmModelOut(
+        id=row.id,
+        provider=row.provider,  # type: ignore[arg-type]
+        base_url=row.base_url,
+        has_api_key=bool(row.api_key_encrypted),
+        api_key_hint=_mask_key(raw_key),
+        model=row.model,
+        temperature=row.temperature,
+        top_p=row.top_p,
+        max_tokens=row.max_tokens,
+        timeout_seconds=row.timeout_seconds,
+        is_active=row.is_active,
+        last_tested_at=row.last_tested_at,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+async def _is_superadmin(db: AsyncSession, tenant_id: str) -> bool:
+    return bool(
+        await db.scalar(select(User.is_superadmin).where(User.id == tenant_id))
+    )
+
+
+async def get_llm_overview(db: AsyncSession, tenant_id: str) -> LlmOverviewOut:
+    rows = list(
+        (
+            await db.execute(
+                select(LlmModel)
+                .where(LlmModel.tenant_id == tenant_id, LlmModel.deleted_at.is_(None))
+                .order_by(desc(LlmModel.is_active), desc(LlmModel.created_at))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return LlmOverviewOut(models=[_to_out(r) for r in rows])
+
+
+async def get_active_llm_model(db: AsyncSession, tenant_id: str) -> LlmModel | None:
+    return (
+        await db.execute(
+            select(LlmModel).where(
+                LlmModel.tenant_id == tenant_id,
+                LlmModel.is_active.is_(True),
+                LlmModel.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def create_llm_model(
+    db: AsyncSession, actor: ActorContext, payload: LlmModelIn
+) -> LlmModelOut:
+    existing = list(
+        (
+            await db.execute(
+                select(LlmModel).where(
+                    LlmModel.tenant_id == actor.tenant_id,
+                    LlmModel.deleted_at.is_(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if len(existing) >= MAX_LLM_MODELS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"最多保存 {MAX_LLM_MODELS} 个大模型配置",
+        )
+
+    base_url = _resolve_base_url(payload.provider, payload.base_url)
+    api_key = (payload.api_key or "").strip()
+    if payload.provider != "custom" and not api_key:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="请填写 API Key")
+
+    should_activate = not any(m.is_active for m in existing)
+    row = LlmModel(
+        tenant_id=actor.tenant_id,
+        provider=payload.provider,
+        base_url=base_url,
+        api_key_encrypted=encrypt_secret(api_key) if api_key else None,
+        model=payload.model.strip(),
+        temperature=payload.temperature,
+        top_p=payload.top_p,
+        max_tokens=payload.max_tokens,
+        timeout_seconds=payload.timeout_seconds,
+        is_active=should_activate,
+    )
+    db.add(row)
+    await db.flush()
+    await record_audit(
+        db, actor, "create_llm_model", "llm_model", row.id, f"添加大模型「{row.model}」"
+    )
+    await db.commit()
+    await db.refresh(row)
+    return _to_out(row)
+
+
+async def update_llm_model(
+    db: AsyncSession, actor: ActorContext, model_id: str, payload: LlmModelIn
+) -> LlmModelOut:
+    row = (
+        await db.execute(
+            select(LlmModel).where(
+                LlmModel.id == model_id,
+                LlmModel.tenant_id == actor.tenant_id,
+                LlmModel.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="大模型配置不存在")
+
+    base_url = _resolve_base_url(payload.provider, payload.base_url)
+    same_endpoint = row.provider == payload.provider and row.base_url == base_url
+
+    row.provider = payload.provider
+    row.base_url = base_url
+    row.model = payload.model.strip()
+    row.temperature = payload.temperature
+    row.top_p = payload.top_p
+    row.max_tokens = payload.max_tokens
+    row.timeout_seconds = payload.timeout_seconds
+
+    new_key = (payload.api_key or "").strip()
+    if new_key:
+        row.api_key_encrypted = encrypt_secret(new_key)
+    elif not same_endpoint:
+        if payload.provider != "custom":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="切换服务商或地址后请重新填写 API Key"
+            )
+        row.api_key_encrypted = None
+
+    row.updated_at = utcnow()
+    await record_audit(
+        db, actor, "update_llm_model", "llm_model", row.id, f"更新大模型「{row.model}」"
+    )
+    await db.commit()
+    await db.refresh(row)
+    return _to_out(row)
+
+
+async def delete_llm_model(db: AsyncSession, actor: ActorContext, model_id: str) -> None:
+    row = (
+        await db.execute(
+            select(LlmModel).where(
+                LlmModel.id == model_id,
+                LlmModel.tenant_id == actor.tenant_id,
+                LlmModel.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="大模型配置不存在")
+
+    row.is_active = False
+    row.deleted_at = utcnow()
+    await record_audit(
+        db, actor, "delete_llm_model", "llm_model", row.id, f"删除大模型「{row.model}」"
+    )
+    await db.commit()
+
+
+async def use_llm_model(db: AsyncSession, actor: ActorContext, model_id: str | None) -> None:
+    await db.execute(
+        update(LlmModel)
+        .where(LlmModel.tenant_id == actor.tenant_id, LlmModel.is_active.is_(True))
+        .values(is_active=False)
+    )
+    if model_id is not None:
+        row = (
+            await db.execute(
+                select(LlmModel).where(
+                    LlmModel.id == model_id,
+                    LlmModel.tenant_id == actor.tenant_id,
+                    LlmModel.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="大模型配置不存在")
+        row.is_active = True
+        await record_audit(
+            db, actor, "activate_llm_model", "llm_model", row.id, f"启用大模型「{row.model}」"
+        )
+    else:
+        await record_audit(db, actor, "disable_llm_model", "llm_model", None, "关闭内置大模型")
+    await db.commit()
+
+
+async def _call_chat_completions(
+    target: LlmTarget,
+    messages: list[dict[str, str]],
+    *,
+    json_mode: bool = False,
+    temperature: float = 0.2,
+    top_p: float | None = None,
+    max_tokens: int = 4096,
+    timeout_seconds: float = 120.0,
+) -> str:
+    endpoint = f"{target.base_url.rstrip('/')}/chat/completions"
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if target.api_key:
+        headers["Authorization"] = f"Bearer {target.api_key}"
+
+    body: dict[str, Any] = {
+        "model": target.model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if top_p is not None:
+        body["top_p"] = top_p
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+
+    req_url = endpoint
+    extra_kwargs: dict[str, Any] = {}
+    if target.public_only:
+        try:
+            pinned_url, pin_kwargs = await pin_public_address(endpoint)
+        except PrivateAddressError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        req_url = pinned_url
+        if "headers" in pin_kwargs:
+            headers.update(pin_kwargs.pop("headers"))
+        extra_kwargs = pin_kwargs
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
+            resp = await client.post(req_url, headers=headers, json=body, **extra_kwargs)
+            # Some OpenAI-compatible servers reject response_format=json_object; retry without it
+            if resp.status_code == 400 and json_mode:
+                body.pop("response_format", None)
+                resp = await client.post(req_url, headers=headers, json=body, **extra_kwargs)
+    except httpx.TimeoutException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="大模型响应超时，请稍后重试或减少单次编译的资料数量",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"无法连接到大模型接口：{exc}",
+        ) from exc
+
+    if resp.status_code >= 400:
+        err_msg = resp.text[:300]
+        try:
+            err_json = resp.json()
+            if isinstance(err_json, dict):
+                err_obj = err_json.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("message"):
+                    err_msg = str(err_obj["message"])[:300]
+                elif isinstance(err_obj, str):
+                    err_msg = err_obj[:300]
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"大模型接口返回错误 ({resp.status_code})：{err_msg}",
+        )
+
+    try:
+        data = resp.json()
+        choices = data.get("choices") or []
+        content = choices[0]["message"]["content"]
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") for part in content if isinstance(part, dict)
+            )
+        return str(content or "").strip()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"大模型返回格式无法解析：{exc}",
+        ) from exc
+
+
+async def test_llm_model(
+    db: AsyncSession, tenant_id: str, payload: LlmModelTest
+) -> LlmTestResponse:
+    base_url = _resolve_base_url(payload.provider, payload.base_url)
+    api_key = (payload.api_key or "").strip() or None
+    saved_row: LlmModel | None = None
+
+    if payload.model_id:
+        saved_row = (
+            await db.execute(
+                select(LlmModel).where(
+                    LlmModel.id == payload.model_id,
+                    LlmModel.tenant_id == tenant_id,
+                    LlmModel.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if (
+            not api_key
+            and saved_row
+            and saved_row.api_key_encrypted
+            and saved_row.provider == payload.provider
+            and saved_row.base_url == base_url
+        ):
+            api_key = decrypt_secret(saved_row.api_key_encrypted)
+
+    public_only = payload.provider == "custom" and not await _is_superadmin(db, tenant_id)
+    target = LlmTarget(
+        base_url=base_url,
+        api_key=api_key,
+        model=payload.model.strip(),
+        public_only=public_only,
+    )
+    t0 = time.perf_counter()
+    try:
+        reply = await _call_chat_completions(
+            target,
+            [{"role": "user", "content": "请回复 OK 表示连通正常。"}],
+            temperature=0.0,
+            max_tokens=32,
+            timeout_seconds=30.0,
+        )
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        if saved_row is not None:
+            saved_row.last_tested_at = utcnow()
+            await db.commit()
+        return LlmTestResponse(ok=True, latency_ms=latency_ms, reply_preview=reply[:120])
+    except HTTPException as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return LlmTestResponse(ok=False, latency_ms=latency_ms, error=str(exc.detail))
+
+
+_NON_CHAT_MODEL_HINTS = (
+    "embedding",
+    "embed-",
+    "rerank",
+    "whisper",
+    "tts-",
+    "dall-e",
+    "moderation",
+    "sora",
+    "wanx",
+    "paraformer",
+    "cosyvoice",
+    "sambert",
+    "bge-",
+)
+
+
+async def fetch_remote_llm_models(
+    db: AsyncSession, tenant_id: str, payload: LlmRemoteModelsRequest
+) -> LlmRemoteModelsResponse:
+    """Fetch available chat models dynamically from the provider's OpenAI-compatible GET /models."""
+    base_url = _resolve_base_url(payload.provider, payload.base_url)
+    api_key = (payload.api_key or "").strip() or None
+
+    if payload.model_id and not api_key:
+        saved_row = (
+            await db.execute(
+                select(LlmModel).where(
+                    LlmModel.id == payload.model_id,
+                    LlmModel.tenant_id == tenant_id,
+                    LlmModel.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if (
+            saved_row
+            and saved_row.api_key_encrypted
+            and saved_row.provider == payload.provider
+            and saved_row.base_url == base_url
+        ):
+            api_key = decrypt_secret(saved_row.api_key_encrypted)
+
+    public_only = payload.provider == "custom" and not await _is_superadmin(db, tenant_id)
+    endpoint = f"{base_url.rstrip('/')}/models"
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    req_url = endpoint
+    extra_kwargs: dict[str, Any] = {}
+    if public_only:
+        try:
+            pinned_url, pin_kwargs = await pin_public_address(endpoint)
+        except PrivateAddressError as exc:
+            return LlmRemoteModelsResponse(ok=False, error=str(exc))
+        req_url = pinned_url
+        if "headers" in pin_kwargs:
+            headers.update(pin_kwargs.pop("headers"))
+        extra_kwargs = pin_kwargs
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
+            resp = await client.get(req_url, headers=headers, **extra_kwargs)
+    except httpx.TimeoutException:
+        return LlmRemoteModelsResponse(ok=False, error="拉取模型列表超时，请稍后重试或手动输入模型 ID")
+    except httpx.HTTPError as exc:
+        return LlmRemoteModelsResponse(ok=False, error=f"无法连接到接口：{exc}")
+
+    if resp.status_code >= 400:
+        err_msg = resp.text[:240]
+        try:
+            err_json = resp.json()
+            if isinstance(err_json, dict):
+                err_obj = err_json.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("message"):
+                    err_msg = str(err_obj["message"])[:240]
+                elif isinstance(err_obj, str):
+                    err_msg = err_obj[:240]
+        except Exception:
+            pass
+        return LlmRemoteModelsResponse(
+            ok=False, error=f"接口返回错误 ({resp.status_code})：{err_msg}"
+        )
+
+    try:
+        body = resp.json()
+    except Exception as exc:
+        return LlmRemoteModelsResponse(ok=False, error=f"无法解析模型列表 JSON：{exc}")
+
+    raw_items: list[Any]
+    if isinstance(body, dict) and isinstance(body.get("data"), list):
+        raw_items = body["data"]
+    elif isinstance(body, dict) and isinstance(body.get("models"), list):
+        raw_items = body["models"]
+    elif isinstance(body, list):
+        raw_items = body
+    else:
+        return LlmRemoteModelsResponse(ok=False, error="接口未返回标准的模型列表结构")
+
+    seen: set[str] = set()
+    parsed: list[tuple[int, LlmRemoteModelItem]] = []
+    for entry in raw_items:
+        if isinstance(entry, str):
+            mid = entry.strip()
+            name = None
+            owned_by = None
+            created = 0
+        elif isinstance(entry, dict):
+            mid = str(entry.get("id") or entry.get("name") or "").strip()
+            name = str(entry.get("name")).strip() if entry.get("name") and entry.get("name") != mid else None
+            owned_by = str(entry.get("owned_by")).strip() if entry.get("owned_by") else None
+            raw_created = entry.get("created")
+            created = int(raw_created) if isinstance(raw_created, (int, float)) else 0
+        else:
+            continue
+
+        if not mid or mid in seen:
+            continue
+        low = mid.lower()
+        if any(hint in low for hint in _NON_CHAT_MODEL_HINTS):
+            continue
+        seen.add(mid)
+        parsed.append((created, LlmRemoteModelItem(id=mid, name=name, owned_by=owned_by)))
+
+    # Sort newest first when `created` timestamps exist, then alphabetically by id
+    if any(ts > 0 for ts, _ in parsed):
+        parsed.sort(key=lambda pair: (-pair[0], pair[1].id.lower()))
+    else:
+        parsed.sort(key=lambda pair: pair[1].id.lower())
+
+    return LlmRemoteModelsResponse(ok=True, models=[item for _, item in parsed[:600]])
+
+
+async def chat_completion(
+    db: AsyncSession,
+    tenant_id: str,
+    messages: list[dict[str, str]],
+    *,
+    json_mode: bool = False,
+    temperature: float = 0.2,
+    max_tokens: int = 4096,
+) -> str:
+    row = await get_active_llm_model(db, tenant_id)
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="尚未启用内置 AI 大模型，请先前往「设置 → AI 大模型」添加并启用一个模型",
+        )
+    api_key = decrypt_secret(row.api_key_encrypted) if row.api_key_encrypted else None
+    public_only = row.provider == "custom" and not await _is_superadmin(db, tenant_id)
+    target = LlmTarget(
+        base_url=row.base_url,
+        api_key=api_key,
+        model=row.model,
+        public_only=public_only,
+    )
+    return await _call_chat_completions(
+        target,
+        messages,
+        json_mode=json_mode,
+        temperature=row.temperature if row.temperature is not None else temperature,
+        top_p=row.top_p,
+        max_tokens=row.max_tokens if row.max_tokens is not None else max_tokens,
+        timeout_seconds=float(row.timeout_seconds) if row.timeout_seconds is not None else 120.0,
+    )

@@ -12,13 +12,13 @@ import {
 } from "@/components/todos/todo-editor";
 import { Button } from "@/components/ui/button";
 import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  ResponsiveModal,
+  ResponsiveModalBody,
+  ResponsiveModalFooter,
+  ResponsiveModalForm,
+  ResponsiveModalHeader,
+  ResponsiveModalTitle,
+} from "@/components/ui/responsive-modal";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -61,13 +61,19 @@ export function BaseDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
-      <DialogContent className="rounded-2xl sm:max-w-sm">
-        <form onSubmit={(e) => void save(e)} className="flex min-h-0 flex-col gap-4">
-          <DialogHeader>
-            <DialogTitle>{base ? t("knowledge.editBase") : t("knowledge.newBase")}</DialogTitle>
-          </DialogHeader>
-          <DialogBody className="space-y-4">
+    <ResponsiveModal
+      open={open}
+      onOpenChange={(next) => !next && onClose()}
+      mobileVariant="sheet"
+      desktopClassName="sm:max-w-sm"
+    >
+      <ResponsiveModalForm onSubmit={(e) => void save(e)}>
+        <ResponsiveModalHeader>
+          <ResponsiveModalTitle>
+            {base ? t("knowledge.editBase") : t("knowledge.newBase")}
+          </ResponsiveModalTitle>
+        </ResponsiveModalHeader>
+        <ResponsiveModalBody className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="knowledge-base-name" className="text-xs">
                 {t("knowledge.baseName")}
@@ -155,17 +161,16 @@ export function BaseDialog({
                 </div>
               </label>
             </div>
-          </DialogBody>
-          <DialogFooter>
-            <Button type="button" variant="outline" className="rounded-xl" onClick={onClose}>
-              {t("common.cancel")}
-            </Button>
-            <Button type="submit" className="rounded-xl" disabled={saving || !name.trim()}>
-              {t("common.save")}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+        </ResponsiveModalBody>
+        <ResponsiveModalFooter>
+          <Button type="button" variant="outline" className="rounded-xl" onClick={onClose}>
+            {t("common.cancel")}
+          </Button>
+          <Button type="submit" className="rounded-xl" disabled={saving || !name.trim()}>
+            {t("common.save")}
+          </Button>
+        </ResponsiveModalFooter>
+      </ResponsiveModalForm>
+    </ResponsiveModal>
   );
 }

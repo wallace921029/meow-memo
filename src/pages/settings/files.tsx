@@ -16,7 +16,7 @@ import { formatBytes } from "@/lib/user-levels";
 
 const PAGE_SIZE = 10;
 const filters = {
-  resource_type: ["allModules", "note", "todo", "task", "knowledge"],
+  resource_type: ["allModules", "note", "knowledge", "todo", "task"],
   category: ["allCategories", "image", "document", "media", "archive", "other"],
 } as const;
 

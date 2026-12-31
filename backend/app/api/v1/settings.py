@@ -19,8 +19,19 @@ from app.schemas.settings import (
     McpApiKeyOut,
     ReindexResponse,
 )
+from app.schemas.wiki import (
+    LlmActiveUpdate,
+    LlmModelIn,
+    LlmModelOut,
+    LlmModelTest,
+    LlmOverviewOut,
+    LlmRemoteModelsRequest,
+    LlmRemoteModelsResponse,
+    LlmTestResponse,
+)
 from app.services import audit as audit_service
 from app.services import embedding as embedding_service
+from app.services import llm as llm_service
 from app.services import mcp_keys as mcp_keys_service
 from app.services.audit import ActorContext
 
@@ -96,6 +107,74 @@ async def reindex_embeddings(
     return await embedding_service.reindex_tenant_embeddings(
         db, actor.tenant_id, cursor=cursor, limit=limit
     )
+
+
+@router.get("/settings/llm", response_model=LlmOverviewOut)
+async def get_llm_settings(
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> LlmOverviewOut:
+    return await llm_service.get_llm_overview(db, actor.tenant_id)
+
+
+@router.post(
+    "/settings/llm/models",
+    response_model=LlmModelOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_llm_model(
+    payload: LlmModelIn,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> LlmModelOut:
+    return await llm_service.create_llm_model(db, actor, payload)
+
+
+@router.put("/settings/llm/models/{model_id}", response_model=LlmModelOut)
+async def update_llm_model(
+    model_id: str,
+    payload: LlmModelIn,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> LlmModelOut:
+    return await llm_service.update_llm_model(db, actor, model_id, payload)
+
+
+@router.delete("/settings/llm/models/{model_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_llm_model(
+    model_id: str,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    await llm_service.delete_llm_model(db, actor, model_id)
+
+
+@router.put("/settings/llm/active", response_model=LlmOverviewOut)
+async def use_llm_model(
+    payload: LlmActiveUpdate,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> LlmOverviewOut:
+    await llm_service.use_llm_model(db, actor, payload.model_id)
+    return await llm_service.get_llm_overview(db, actor.tenant_id)
+
+
+@router.post("/settings/llm/test", response_model=LlmTestResponse)
+async def test_llm_model(
+    payload: LlmModelTest,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> LlmTestResponse:
+    return await llm_service.test_llm_model(db, actor.tenant_id, payload)
+
+
+@router.post("/settings/llm/remote-models", response_model=LlmRemoteModelsResponse)
+async def fetch_remote_llm_models(
+    payload: LlmRemoteModelsRequest,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> LlmRemoteModelsResponse:
+    return await llm_service.fetch_remote_llm_models(db, actor.tenant_id, payload)
 
 
 @router.get("/mcp-keys", response_model=list[McpApiKeyOut])

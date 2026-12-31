@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import logging
 import math
+import re
 import struct
 import time
 from collections.abc import Sequence
@@ -36,6 +37,7 @@ from app.models.models import (
     Memory,
     Note,
     User,
+    WikiConfig,
 )
 from app.schemas.settings import (
     EmbeddingModelIn,
@@ -115,7 +117,22 @@ class EmbeddingText:
     end: int = 0
 
 
+_FRONTMATTER_RE = re.compile(
+    r"\A\ufeff?---[ \t]*\r?\n(?:.*?\r?\n)?---[ \t]*(?:\r?\n|\Z)", re.DOTALL
+)
+
+
+def note_has_embeddable_content(content: str | None) -> bool:
+    """Empty or frontmatter-only notes/wiki entries have no body worth vectorizing."""
+    if not content:
+        return False
+    body = _FRONTMATTER_RE.sub("", content, count=1)
+    return bool(body.strip())
+
+
 def build_note_texts(note: Note | Row) -> list[EmbeddingText]:
+    if not note_has_embeddable_content(note.content):
+        return []
     head = [note.title]
     if note.tags:
         head.append(f"Tags: {', '.join(note.tags)}")
@@ -325,30 +342,45 @@ async def get_embedding_overview(db: AsyncSession, tenant_id: str) -> EmbeddingO
     memory_live = and_(
         Memory.tenant_id == tenant_id, Memory.deleted_at.is_(None), Memory.status == "active"
     )
-    notes = await db.scalar(select(func.count()).select_from(Note).where(note_live))
+    embeddable_note_ids = {
+        note_id
+        for note_id, content in (
+            await db.execute(select(Note.id, Note.content).where(note_live))
+        ).all()
+        if note_has_embeddable_content(content)
+    }
+    notes = len(embeddable_note_ids)
     memories = await db.scalar(select(func.count()).select_from(Memory).where(memory_live))
     indexed = 0
     if active is not None:
         # Vectors of trashed notes and inactive memories are kept, but do not count as progress.
         # An empty source hash marks vectors that are out of date, see sync_item_embedding.
-        indexed = await db.scalar(
-            select(func.count(func.distinct(EmbeddingChunk.target_id)))
-            .select_from(EmbeddingChunk)
-            .outerjoin(
-                Note,
-                and_(EmbeddingChunk.target_type == "note", Note.id == EmbeddingChunk.target_id),
+        indexed_rows = (
+            await db.execute(
+                select(EmbeddingChunk.target_type, EmbeddingChunk.target_id)
+                .distinct()
+                .select_from(EmbeddingChunk)
+                .outerjoin(
+                    Note,
+                    and_(EmbeddingChunk.target_type == "note", Note.id == EmbeddingChunk.target_id),
+                )
+                .outerjoin(
+                    Memory,
+                    and_(EmbeddingChunk.target_type == "memory", Memory.id == EmbeddingChunk.target_id),
+                )
+                .where(
+                    EmbeddingChunk.tenant_id == tenant_id,
+                    EmbeddingChunk.model_signature
+                    == build_model_signature(active.base_url, active.model, active.dimensions),
+                    EmbeddingChunk.source_hash != "",
+                    or_(note_live, memory_live),
+                )
             )
-            .outerjoin(
-                Memory,
-                and_(EmbeddingChunk.target_type == "memory", Memory.id == EmbeddingChunk.target_id),
-            )
-            .where(
-                EmbeddingChunk.tenant_id == tenant_id,
-                EmbeddingChunk.model_signature
-                == build_model_signature(active.base_url, active.model, active.dimensions),
-                EmbeddingChunk.source_hash != "",
-                or_(note_live, memory_live),
-            )
+        ).all()
+        indexed = sum(
+            1
+            for target_type, target_id in indexed_rows
+            if target_type != "note" or target_id in embeddable_note_ids
         )
     documents = await db.scalar(
         select(func.count()).select_from(KnowledgeDocument).join(KnowledgeBase).where(
@@ -518,7 +550,13 @@ class _Item:
         self.hashes = [compute_content_hash(t.text) for t in self.texts]
         # A single text keeps its own hash, as before notes were cut into chunks.
         self.source_hash = (
-            self.hashes[0] if len(self.hashes) == 1 else compute_content_hash("".join(self.hashes))
+            ""
+            if not self.hashes
+            else (
+                self.hashes[0]
+                if len(self.hashes) == 1
+                else compute_content_hash("".join(self.hashes))
+            )
         )
 
     def is_current(self, signature: str) -> bool:
@@ -610,6 +648,13 @@ async def _store_item(
         logger.info("Vectors of %s:%s were stored concurrently.", item.kind, item.id)
 
 
+async def is_auto_embedding_enabled(db: AsyncSession, tenant_id: str) -> bool:
+    val = await db.scalar(
+        select(WikiConfig.auto_embedding).where(WikiConfig.tenant_id == tenant_id)
+    )
+    return True if val is None else bool(val)
+
+
 async def sync_item_embedding(
     db: AsyncSession,
     tenant_id: str,
@@ -618,8 +663,15 @@ async def sync_item_embedding(
     texts: list[EmbeddingText],
 ) -> bool:
     key = (target_type, target_id)
-    item = _Item(*key, texts, (await _load_stored(db, tenant_id, [key]))[key])
-    target = await get_active_target(db, tenant_id)
+    stored = (await _load_stored(db, tenant_id, [key]))[key]
+    if not texts:
+        if stored:
+            await delete_item_embedding(db, tenant_id, target_type, target_id)
+            await db.commit()
+        return False
+    item = _Item(*key, texts, stored)
+    auto_enabled = await is_auto_embedding_enabled(db, tenant_id)
+    target = (await get_active_target(db, tenant_id)) if auto_enabled else None
     if target is not None:
         if item.is_current(target.signature):
             return True
@@ -670,6 +722,24 @@ async def get_vectorized_target_ids(
         return False, set()
     if not target_ids:
         return True, set()
+    if target_type == "note":
+        note_rows = (
+            await db.execute(
+                select(EmbeddingChunk.target_id, Note.content)
+                .distinct()
+                .join(Note, Note.id == EmbeddingChunk.target_id)
+                .where(
+                    EmbeddingChunk.tenant_id == tenant_id,
+                    EmbeddingChunk.target_type == "note",
+                    EmbeddingChunk.target_id.in_(target_ids),
+                    EmbeddingChunk.model_signature == target.signature,
+                    EmbeddingChunk.source_hash != "",
+                )
+            )
+        ).all()
+        return True, {
+            target_id for target_id, content in note_rows if note_has_embeddable_content(content)
+        }
     rows = await db.scalars(
         select(func.distinct(EmbeddingChunk.target_id)).where(
             EmbeddingChunk.tenant_id == tenant_id,
@@ -932,7 +1002,15 @@ async def reindex_tenant_embeddings(
         stored = await _load_stored(db, tenant_id, [(kind, item_id) for kind, item_id, _ in upcoming])
         pending: list[_Item] = []
         text_count = 0
+        cleaned_empty = False
         for kind, item_id, texts in upcoming:
+            if not texts:
+                seen += 1
+                cursor = f"{kind}:{item_id}"
+                if stored[(kind, item_id)]:
+                    await delete_item_embedding(db, tenant_id, kind, item_id)
+                    cleaned_empty = True
+                continue
             item = _Item(kind, item_id, texts, stored[(kind, item_id)])
             current = item.is_current(signature)
             if pending and not current and text_count + len(texts) > GROUP_TEXTS:
@@ -945,6 +1023,8 @@ async def reindex_tenant_embeddings(
                 pending.append(item)
                 text_count += len(texts)
         if not pending:
+            if cleaned_empty:
+                await db.commit()
             continue
         try:
             vectors, refusal = await _embed_items(target, pending)

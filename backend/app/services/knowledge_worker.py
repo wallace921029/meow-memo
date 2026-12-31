@@ -39,6 +39,7 @@ from app.services.embedding import (
     describe_provider_error,
     embed_document_passages,
     get_active_target,
+    is_auto_embedding_enabled,
 )
 from app.services.file_storage import StorageObjectNotFoundError, get_storage_backend
 from app.services.knowledge import page_placeholder, store_passages
@@ -281,7 +282,8 @@ async def _index(db: AsyncSession, document_id: str, tenant_id: str) -> None:
     """Failing here is not fatal: the document is still found by keywords."""
     problem: str | None = None
     refused = 0
-    target = await get_active_target(db, tenant_id)
+    auto_embed = await is_auto_embedding_enabled(db, tenant_id)
+    target = (await get_active_target(db, tenant_id)) if auto_embed else None
     while target is not None and await count_missing_vectors(db, document_id, target.signature):
         try:
             step = await embed_document_passages(db, target, document_id)
@@ -300,3 +302,6 @@ async def _index(db: AsyncSession, document_id: str, tenant_id: str) -> None:
         )
         await db.commit()
     await _finish(db, document_id, status="ready", index_error=problem and problem[:500])
+    from app.services.wiki_worker import schedule_auto_wiki_document
+
+    schedule_auto_wiki_document(tenant_id, document_id)

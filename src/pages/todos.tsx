@@ -70,14 +70,14 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Dialog, DialogContent } from "@/components/ui/dialog";
 import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  ResponsiveModal,
+  ResponsiveModalBody,
+  ResponsiveModalFooter,
+  ResponsiveModalHeader,
+  ResponsiveModalTitle,
+} from "@/components/ui/responsive-modal";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -1780,13 +1780,19 @@ export default function TodosPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Create / Edit Custom List Dialog */}
-      <Dialog open={listDialogOpen} onOpenChange={setListDialogOpen}>
-        <DialogContent className="rounded-2xl sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{editingList ? t("todos.editList") : t("todos.newList")}</DialogTitle>
-          </DialogHeader>
-          <DialogBody className="space-y-4">
+      {/* Create / Edit Custom List Modal (Bottom Sheet on mobile) */}
+      <ResponsiveModal
+        open={listDialogOpen}
+        onOpenChange={setListDialogOpen}
+        mobileVariant="sheet"
+        desktopClassName="sm:max-w-sm"
+      >
+        <ResponsiveModalHeader>
+          <ResponsiveModalTitle>
+            {editingList ? t("todos.editList") : t("todos.newList")}
+          </ResponsiveModalTitle>
+        </ResponsiveModalHeader>
+        <ResponsiveModalBody className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="todo-list-name" className="text-xs">
                 {t("todos.listNameLabel")}
@@ -1896,25 +1902,24 @@ export default function TodosPage() {
                 </div>
               </div>
             )}
-          </DialogBody>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              className="rounded-xl"
-              onClick={() => setListDialogOpen(false)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button
-              className="rounded-xl"
-              disabled={!listNameInput.trim()}
-              onClick={() => void handleSaveList()}
-            >
-              {t("common.save")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        </ResponsiveModalBody>
+        <ResponsiveModalFooter>
+          <Button
+            variant="outline"
+            className="rounded-xl"
+            onClick={() => setListDialogOpen(false)}
+          >
+            {t("common.cancel")}
+          </Button>
+          <Button
+            className="rounded-xl"
+            disabled={!listNameInput.trim()}
+            onClick={() => void handleSaveList()}
+          >
+            {t("common.save")}
+          </Button>
+        </ResponsiveModalFooter>
+      </ResponsiveModal>
 
       <ConfirmDialog
         open={Boolean(deleteListTarget)}

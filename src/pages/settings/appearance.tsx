@@ -1,15 +1,24 @@
 import { useTranslation } from "react-i18next";
 import { motion } from "motion/react";
-import { Globe, Monitor, Moon, Sun } from "lucide-react";
+import { ArrowDown, ArrowUp, CircleUserRound, Globe, Monitor, Moon, RotateCcw, Smartphone, Sun } from "lucide-react";
 import { useLanguage } from "@/context/language-context";
 import { useTheme } from "@/context/theme-context";
+import {
+  ALL_DOCK_MODULES,
+  MAX_DOCK_MODULES,
+  MIN_DOCK_MODULES,
+  useMobileDockModules,
+} from "@/lib/mobile-dock";
 import { SPRING_SNAPPY } from "@/lib/motion";
+import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import type { LanguagePreference } from "@/i18n";
 
 export default function AppearancePage() {
   const { t } = useTranslation();
   const { theme, setTheme } = useTheme();
   const { language, setLanguage } = useLanguage();
+  const { moduleIds, items: dockItems, toggleModule, moveModule, reset } = useMobileDockModules();
 
   const languageCards: Array<{
     value: LanguagePreference;
@@ -210,6 +219,126 @@ export default function AppearancePage() {
               </motion.button>
             );
           })}
+        </div>
+      </div>
+
+      {/* Mobile Bottom Dock Customizer */}
+      <div className="space-y-4 border-t border-border/60 pt-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="flex items-center gap-2 text-base font-semibold">
+              <Smartphone className="size-4 text-primary" />
+              {t("wiki.dockSectionTitle")}
+            </h2>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">
+              {t("wiki.dockSectionDesc")}
+            </p>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 shrink-0 rounded-xl text-xs"
+            onClick={reset}
+          >
+            <RotateCcw className="size-3.5" />
+            {t("wiki.dockReset")}
+          </Button>
+        </div>
+
+        {/* Live Dock Preview */}
+        <div className="rounded-2xl border border-border/70 bg-secondary/45 p-3">
+          <div className="mb-2 flex items-center justify-between px-1 text-[11px] text-muted-foreground">
+            <span>
+              {t("wiki.dockLimitHint", { count: moduleIds.length, max: MAX_DOCK_MODULES })}
+            </span>
+          </div>
+          <div className="mx-auto flex max-w-sm items-center justify-around rounded-2xl border border-border/80 bg-card/95 px-2 py-2 shadow-xs">
+            {dockItems.map(({ id, labelKey, icon: Icon }) => (
+              <div
+                key={id}
+                className="flex flex-1 flex-col items-center gap-0.5 text-[10px] font-medium text-foreground/85"
+              >
+                <Icon className="size-4 text-primary" />
+                <span className="truncate">{t(labelKey)}</span>
+              </div>
+            ))}
+            <div className="flex flex-1 flex-col items-center gap-0.5 text-[10px] font-medium text-muted-foreground">
+              <CircleUserRound className="size-4" />
+              <span className="truncate">{t("nav.me")}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Module Toggles & Order */}
+        <div className="divide-y divide-border/60 overflow-hidden rounded-2xl border border-border/70 bg-card/70">
+          {[
+            ...moduleIds
+              .map((id) => ALL_DOCK_MODULES.find((m) => m.id === id))
+              .filter((m): m is (typeof ALL_DOCK_MODULES)[number] => Boolean(m)),
+            ...ALL_DOCK_MODULES.filter((m) => !moduleIds.includes(m.id)),
+          ].map((mod) => {
+            const Icon = mod.icon;
+            const enabledIdx = moduleIds.indexOf(mod.id);
+            const enabled = enabledIdx !== -1;
+            const disableToggle =
+              (enabled && moduleIds.length <= MIN_DOCK_MODULES) ||
+              (!enabled && moduleIds.length >= MAX_DOCK_MODULES);
+            return (
+              <div key={mod.id} className="flex items-center gap-3 px-4 py-2.5">
+                <span
+                  className={`grid size-8 shrink-0 place-items-center rounded-[10px] ${
+                    enabled
+                      ? "bg-primary/12 text-primary"
+                      : "bg-muted text-muted-foreground"
+                  }`}
+                >
+                  <Icon className="size-4" />
+                </span>
+                <span className="min-w-0 flex-1 text-sm font-medium">{t(mod.labelKey)}</span>
+                {enabled && (
+                  <div className="flex items-center gap-0.5">
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      className="size-7 rounded-lg text-muted-foreground"
+                      disabled={enabledIdx === 0}
+                      onClick={() => moveModule(mod.id, -1)}
+                      aria-label="Move up"
+                    >
+                      <ArrowUp className="size-3.5" />
+                    </Button>
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      className="size-7 rounded-lg text-muted-foreground"
+                      disabled={enabledIdx === moduleIds.length - 1}
+                      onClick={() => moveModule(mod.id, 1)}
+                      aria-label="Move down"
+                    >
+                      <ArrowDown className="size-3.5" />
+                    </Button>
+                  </div>
+                )}
+                <Switch
+                  checked={enabled}
+                  disabled={disableToggle}
+                  onCheckedChange={() => toggleModule(mod.id)}
+                  aria-label={t(mod.labelKey)}
+                />
+              </div>
+            );
+          })}
+
+          <div className="flex items-center gap-3 bg-muted/25 px-4 py-2.5">
+            <span className="grid size-8 shrink-0 place-items-center rounded-[10px] bg-muted text-muted-foreground">
+              <CircleUserRound className="size-4" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-medium">{t("nav.me")}</div>
+              <div className="text-[11px] text-muted-foreground">{t("wiki.dockFixedMe")}</div>
+            </div>
+            <Switch checked disabled aria-label={t("nav.me")} />
+          </div>
         </div>
       </div>
     </div>

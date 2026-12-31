@@ -421,3 +421,60 @@ def test_former_vectors_are_kept_and_long_notes_marked():
         assert "embeddings" not in inspect(conn).get_table_names()
         rows = conn.execute(text("SELECT target_id, source_hash, content_hash FROM embedding_chunks"))
         assert {tuple(r) for r in rows} == {("short", "h", "h"), ("long", "", "h"), ("m", "h", "h")}
+
+
+async def test_empty_and_frontmatter_only_notes_are_not_embedded(client, provider):
+    headers, _ = await register_and_headers(client, "empty_vec", "empty_vec@example.com")
+    await _add(client, headers, OPENROUTER)
+
+    empty_cases = [
+        {"title": "空白笔记", "content": ""},
+        {"title": "仅空白字符", "content": "   \n\t\n  "},
+        {"title": "空 Wiki 词条", "content": "---\nstatus: wiki\ntags:\n  - draft\n---\n\n   "},
+    ]
+    created_empty = []
+    for body in empty_cases:
+        res = await client.post("/api/v1/notes", json=body, headers=headers)
+        assert res.status_code == 201
+        created_empty.append(res.json())
+
+    # None of the empty notes should have triggered an embedding call or count as indexable.
+    assert provider.calls == []
+    overview = await _overview(client, headers)
+    assert (overview["indexed_count"], overview["indexable_count"]) == (0, 0)
+
+    listed = (await client.get("/api/v1/notes", headers=headers)).json()
+    assert all(item["embedding_status"] == "disabled" for item in listed)
+
+    # Reindexing must also skip empty notes without calling the provider.
+    reindex = (await client.post(f"{URL}/reindex", headers=headers)).json()
+    assert (reindex["ok"], reindex["indexed_notes"], reindex["errors"]) == (True, 0, 0)
+    assert provider.calls == []
+
+    # A note with real body IS embedded; clearing its body removes its stale vectors.
+    filled = (
+        await client.post(
+            "/api/v1/notes",
+            json={"title": "有效词条", "content": "---\nstatus: wiki\n---\n\n这里是正文内容"},
+            headers=headers,
+        )
+    ).json()
+    assert filled["embedding_status"] == "indexed"
+    assert len(provider.calls) == 1
+    overview = await _overview(client, headers)
+    assert (overview["indexed_count"], overview["indexable_count"]) == (1, 1)
+
+    provider.calls.clear()
+    cleared = (
+        await client.patch(
+            f"/api/v1/notes/{filled['id']}",
+            json={"content": "---\nstatus: wiki\n---\n\n"},
+            headers=headers,
+        )
+    ).json()
+    assert cleared["embedding_status"] == "disabled"
+    assert provider.calls == []
+    overview = await _overview(client, headers)
+    assert (overview["indexed_count"], overview["indexable_count"]) == (0, 0)
+    async with database.AsyncSessionLocal() as db:
+        assert await db.scalar(select(func.count()).select_from(EmbeddingChunk)) == 0

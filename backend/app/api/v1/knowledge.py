@@ -21,8 +21,10 @@ from app.schemas.knowledge import (
     KnowledgeTextCreate,
     KnowledgeUrlCreate,
 )
+from app.schemas.wiki import KnowledgeCitationOut
 from app.services import knowledge as knowledge_service
 from app.services import mcp_keys as mcp_keys_service
+from app.services import wiki_links as wiki_links_service
 from app.services.audit import ActorContext
 
 router = APIRouter(prefix="/knowledge", tags=["knowledge"])
@@ -155,6 +157,13 @@ async def get_document_text(
     document_id: str, actor: CurrentActor, db: Database
 ) -> KnowledgeDocumentContentOut:
     return await knowledge_service.get_text_content(db, actor.tenant_id, document_id)
+
+
+@router.get("/documents/{document_id}/citations", response_model=list[KnowledgeCitationOut])
+async def get_document_citations(
+    document_id: str, actor: CurrentActor, db: Database
+) -> list[KnowledgeCitationOut]:
+    return await wiki_links_service.get_knowledge_doc_citations(db, actor, document_id)
 
 
 @router.get("/documents/{document_id}/passages", response_model=KnowledgePassagePage)

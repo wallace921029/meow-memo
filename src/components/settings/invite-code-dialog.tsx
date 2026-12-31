@@ -6,14 +6,14 @@ import { api, getApiError } from "@/lib/api";
 import { useCopyText } from "@/hooks/use-copy-text";
 import { Button } from "@/components/ui/button";
 import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  ResponsiveModal,
+  ResponsiveModalBody,
+  ResponsiveModalDescription,
+  ResponsiveModalFooter,
+  ResponsiveModalForm,
+  ResponsiveModalHeader,
+  ResponsiveModalTitle,
+} from "@/components/ui/responsive-modal";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { toast } from "@/components/ui/toast";
@@ -32,13 +32,15 @@ interface InviteCodeDialogProps {
 }
 
 export function InviteCodeDialog({ open, code, onOpenChange, onSaved }: InviteCodeDialogProps) {
-  // The form lives inside the popup, so it starts fresh every time the dialog opens.
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="rounded-2xl sm:max-w-md">
-        <InviteCodeForm code={code} onClose={() => onOpenChange(false)} onSaved={onSaved} />
-      </DialogContent>
-    </Dialog>
+    <ResponsiveModal
+      open={open}
+      onOpenChange={onOpenChange}
+      mobileVariant="sheet"
+      desktopClassName="sm:max-w-md"
+    >
+      <InviteCodeForm code={code} onClose={() => onOpenChange(false)} onSaved={onSaved} />
+    </ResponsiveModal>
   );
 }
 
@@ -104,14 +106,16 @@ function InviteCodeForm({
   if (created) return <CreatedCodes codes={created} onClose={onClose} />;
 
   return (
-    <form onSubmit={(e) => void handleSubmit(e)} className="flex min-h-0 flex-col gap-4">
-      <DialogHeader>
-        <DialogTitle>{code ? t("invites.editTitle") : t("invites.createTitle")}</DialogTitle>
-        <DialogDescription>
+    <ResponsiveModalForm onSubmit={(e) => void handleSubmit(e)}>
+      <ResponsiveModalHeader>
+        <ResponsiveModalTitle>
+          {code ? t("invites.editTitle") : t("invites.createTitle")}
+        </ResponsiveModalTitle>
+        <ResponsiveModalDescription>
           {code ? <span className="font-mono">{code.code}</span> : t("invites.createDesc")}
-        </DialogDescription>
-      </DialogHeader>
-      <DialogBody className="space-y-4">
+        </ResponsiveModalDescription>
+      </ResponsiveModalHeader>
+      <ResponsiveModalBody className="space-y-4">
         <div className={code ? undefined : "grid grid-cols-2 gap-3"}>
           {!code && (
             <div className="space-y-1.5">
@@ -207,16 +211,16 @@ function InviteCodeForm({
             className="h-9.5 rounded-xl bg-secondary"
           />
         </div>
-      </DialogBody>
-      <DialogFooter>
+      </ResponsiveModalBody>
+      <ResponsiveModalFooter>
         <Button type="button" variant="outline" className="rounded-xl" onClick={onClose}>
           {t("common.cancel")}
         </Button>
         <Button type="submit" className="rounded-xl" disabled={submitting}>
           {code ? t("common.save") : t("invites.createSubmit")}
         </Button>
-      </DialogFooter>
-    </form>
+      </ResponsiveModalFooter>
+    </ResponsiveModalForm>
   );
 }
 
@@ -225,11 +229,13 @@ function CreatedCodes({ codes, onClose }: { codes: InviteCode[]; onClose: () => 
   const { copiedId, copyText } = useCopyText();
   return (
     <>
-      <DialogHeader>
-        <DialogTitle>{t("invites.createdTitle", { count: codes.length })}</DialogTitle>
-        <DialogDescription>{t("invites.createdDesc")}</DialogDescription>
-      </DialogHeader>
-      <DialogBody>
+      <ResponsiveModalHeader>
+        <ResponsiveModalTitle>
+          {t("invites.createdTitle", { count: codes.length })}
+        </ResponsiveModalTitle>
+        <ResponsiveModalDescription>{t("invites.createdDesc")}</ResponsiveModalDescription>
+      </ResponsiveModalHeader>
+      <ResponsiveModalBody>
         <ul className="divide-y divide-border/50 rounded-xl border border-border/70 bg-secondary/50">
           {codes.map((item) => (
             <li key={item.id} className="flex items-center justify-between gap-2 py-1.5 pr-1.5 pl-3">
@@ -252,8 +258,8 @@ function CreatedCodes({ codes, onClose }: { codes: InviteCode[]; onClose: () => 
             </li>
           ))}
         </ul>
-      </DialogBody>
-      <DialogFooter>
+      </ResponsiveModalBody>
+      <ResponsiveModalFooter>
         <Button type="button" variant="outline" className="rounded-xl" onClick={onClose}>
           {t("invites.done")}
         </Button>
@@ -265,7 +271,7 @@ function CreatedCodes({ codes, onClose }: { codes: InviteCode[]; onClose: () => 
           {copiedId === "all" ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
           {t("invites.copyAll")}
         </Button>
-      </DialogFooter>
+      </ResponsiveModalFooter>
     </>
   );
 }

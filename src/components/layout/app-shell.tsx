@@ -12,15 +12,10 @@ import { useTranslation } from "react-i18next";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArchiveRestore,
-  Brain,
   Check,
-  CheckSquare,
   ChevronsUpDown,
   CircleUserRound,
-  FileText,
   Globe,
-  Kanban,
-  Library,
   LogOut,
   Monitor,
   Moon,
@@ -37,6 +32,7 @@ import { useLanguage } from "@/context/language-context";
 import { useTheme, type ThemePreference } from "@/context/theme-context";
 import type { LanguagePreference } from "@/i18n";
 import { api, getApiError } from "@/lib/api";
+import { ALL_DOCK_MODULES, useMobileDockModules } from "@/lib/mobile-dock";
 import type { FriendSummary, SearchHit, SearchResponse } from "@/types/api";
 import { LiquidAurora, type AuroraTheme } from "@/components/ui/liquid-aurora";
 import {
@@ -53,12 +49,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  ResponsiveModal,
+  ResponsiveModalDescription,
+  ResponsiveModalHeader,
+  ResponsiveModalTitle,
+} from "@/components/ui/responsive-modal";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -67,14 +62,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
-const MOBILE_NAV_ITEMS = [
-  { to: "/notes", labelKey: "nav.notes", icon: FileText },
-  { to: "/todos", labelKey: "nav.todos", icon: CheckSquare },
-  { to: "/tasks", labelKey: "nav.tasks", icon: Kanban },
-  { to: "/knowledge", labelKey: "nav.knowledge", icon: Library },
-  { to: "/memories", labelKey: "nav.memories", icon: Brain },
-  { to: "/me", labelKey: "nav.me", icon: CircleUserRound },
-] as const;
+const MOBILE_ROOT_PATHS = [...ALL_DOCK_MODULES.map((m) => m.to), "/me"] as const;
 
 export function SidebarPortal({ children }: { children: ReactNode }) {
   const { sidebarSlotEl } = useShellSidebar();
@@ -140,7 +128,7 @@ function readInitialSidebarWidth(): number {
 
 type SearchScope = "all" | "notes" | "todos" | "tasks" | "knowledge" | "memories";
 
-const AURORA_THEMES: AuroraTheme[] = ["todos", "tasks", "knowledge", "memories"];
+const AURORA_THEMES: AuroraTheme[] = ["wiki", "todos", "tasks", "knowledge", "memories"];
 
 export function AppShell() {
   const { t } = useTranslation();
@@ -150,6 +138,7 @@ export function AppShell() {
   const { language, setLanguage } = useLanguage();
   const navigate = useNavigate();
   const location = useLocation();
+  const { items: customDockModules } = useMobileDockModules();
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState<number>(readInitialSidebarWidth);
@@ -312,7 +301,11 @@ export function AppShell() {
   };
 
   const auroraTheme = AURORA_THEMES.find((theme) => matchPath(`/${theme}/*`, location.pathname));
-  const isMobileRoot = MOBILE_NAV_ITEMS.some(({ to }) => matchPath(to, location.pathname));
+  const isMobileRoot = MOBILE_ROOT_PATHS.some((to) => matchPath(to, location.pathname));
+  const mobileDockItems = [
+    ...customDockModules,
+    { to: "/me", labelKey: "nav.me" as const, icon: CircleUserRound },
+  ];
   const isFriendsActive = location.pathname.startsWith("/friends");
   const isTrashActive = location.pathname.startsWith("/trash");
   const ThemeTriggerIcon = theme === "system" ? Monitor : theme === "dark" ? Moon : Sun;
@@ -598,21 +591,13 @@ export function AppShell() {
 
         {/* Right Workspace Column: Desktop Floating Module Switcher + Main Liquid Glass Sheet */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col md:gap-2">
-          {/* Desktop Top Primary Module Switcher (Notes / Todos / Tasks / Memories) */}
+          {/* Desktop Top Primary Module Switcher (Wiki / Notes / Todos / Tasks / Knowledge / Memories) */}
           <div className="hidden h-9 shrink-0 items-center justify-center md:flex">
             <nav
               aria-label={t("nav.bottomNavLabel")}
               className="glass-pill inline-flex items-center gap-1 rounded-[14px] p-1"
             >
-              {(
-                [
-                  { to: "/notes", label: t("nav.notes"), icon: FileText },
-                  { to: "/todos", label: t("nav.todos"), icon: CheckSquare },
-                  { to: "/tasks", label: t("nav.tasks"), icon: Kanban },
-                  { to: "/knowledge", label: t("nav.knowledge"), icon: Library },
-                  { to: "/memories", label: t("nav.memories"), icon: Brain },
-                ] as const
-              ).map(({ to, label, icon: Icon }) => (
+              {ALL_DOCK_MODULES.map(({ to, labelKey, icon: Icon }) => (
                 <NavLink
                   key={to}
                   to={to}
@@ -634,7 +619,7 @@ export function AppShell() {
                         />
                       )}
                       <Icon className="relative z-10 size-3.5 shrink-0" />
-                      <span className="relative z-10">{label}</span>
+                      <span className="relative z-10">{t(labelKey)}</span>
                     </>
                   )}
                 </NavLink>
@@ -680,14 +665,17 @@ export function AppShell() {
             >
               <nav
                 aria-label={t("nav.bottomNavLabel")}
-                className="glass-dock pointer-events-auto relative grid w-full max-w-[404px] grid-cols-6 items-center gap-0.5 rounded-[28px] p-1.5"
+                style={{
+                  gridTemplateColumns: `repeat(${mobileDockItems.length}, minmax(0, 1fr))`,
+                }}
+                className="glass-dock pointer-events-auto relative grid w-full max-w-[404px] items-center gap-0.5 rounded-[28px] p-1.5"
               >
                 {/* Subtle top liquid specular sheen */}
                 <span
                   aria-hidden="true"
                   className="pointer-events-none absolute inset-x-5 top-0 h-px bg-gradient-to-r from-transparent via-white/80 to-transparent dark:via-white/30"
                 />
-                {MOBILE_NAV_ITEMS.map(({ to, labelKey, icon: Icon }) => (
+                {mobileDockItems.map(({ to, labelKey, icon: Icon }) => (
                   <NavLink
                     key={to}
                     to={to}
@@ -735,69 +723,73 @@ export function AppShell() {
           )}
         </AnimatePresence>
 
-        {/* Global Spotlight Search Modal (⌘K) */}
-        <Dialog open={searchOpen} onOpenChange={setSearchOpen}>
-          <DialogContent className="gap-0 rounded-2xl p-0 sm:max-w-2xl">
-            <div className="shrink-0 border-b border-border/70 p-4 pb-3">
-              <DialogHeader>
-                <DialogTitle className="flex items-center gap-2 text-base">
-                  <Search className="size-4 text-primary" />
-                  {t("shell.globalSearch")}
-                  {searchResult && (
-                    <Badge
-                      variant={searchResult.search_mode === "hybrid" ? "default" : "secondary"}
-                      className="mr-6 ml-auto rounded-full font-normal"
-                    >
-                      {searchResult.search_mode === "hybrid" ? (
-                        <span className="flex items-center gap-1">
-                          <Sparkles className="size-3" /> {t("shell.searchHybrid")}
-                        </span>
-                      ) : (
-                        t("shell.searchKeyword")
-                      )}
-                    </Badge>
+        {/* Global Spotlight Search Modal (⌘K; Full-screen on mobile) */}
+        <ResponsiveModal
+          open={searchOpen}
+          onOpenChange={setSearchOpen}
+          mobileVariant="fullscreen"
+          desktopClassName="sm:max-w-2xl"
+        >
+          <ResponsiveModalHeader className="border-b-0 pb-1">
+            <ResponsiveModalTitle className="flex items-center gap-2 text-base">
+              <Search className="size-4 text-primary" />
+              {t("shell.globalSearch")}
+              {searchResult && (
+                <Badge
+                  variant={searchResult.search_mode === "hybrid" ? "default" : "secondary"}
+                  className="ml-auto rounded-full font-normal"
+                >
+                  {searchResult.search_mode === "hybrid" ? (
+                    <span className="flex items-center gap-1">
+                      <Sparkles className="size-3" /> {t("shell.searchHybrid")}
+                    </span>
+                  ) : (
+                    t("shell.searchKeyword")
                   )}
-                </DialogTitle>
-                <DialogDescription className="text-xs">{t("shell.searchDesc")}</DialogDescription>
-              </DialogHeader>
+                </Badge>
+              )}
+            </ResponsiveModalTitle>
+            <ResponsiveModalDescription>{t("shell.searchDesc")}</ResponsiveModalDescription>
+          </ResponsiveModalHeader>
 
-              <div className="mt-3 flex flex-col gap-2 sm:flex-row">
-                <Input
-                  autoFocus
-                  placeholder={t("shell.searchPlaceholder")}
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  className="h-9 rounded-xl bg-secondary"
-                />
-                <div className="flex shrink-0 rounded-xl bg-muted/70 p-0.5">
-                  {(
-                    [
-                      { id: "all", label: t("common.all") },
-                      { id: "notes", label: t("nav.notes") },
-                      { id: "todos", label: t("nav.todos") },
-                      { id: "tasks", label: t("nav.tasks") },
-                      { id: "knowledge", label: t("nav.knowledge") },
-                      { id: "memories", label: t("nav.memories") },
-                    ] as const
-                  ).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setScope(item.id)}
-                      className={`flex-auto rounded-lg px-0.5 py-1 text-xs font-medium transition-all sm:flex-none sm:px-2.5 ${
-                        scope === item.id
-                          ? "bg-card text-foreground shadow-2xs"
-                          : "text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </div>
+          <div className="shrink-0 border-b border-border/70 px-4 pb-3 sm:px-5">
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <Input
+                autoFocus
+                placeholder={t("shell.searchPlaceholder")}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                className="h-9.5 rounded-xl bg-secondary"
+              />
+              <div className="flex shrink-0 overflow-x-auto rounded-xl bg-muted/70 p-0.5">
+                {(
+                  [
+                    { id: "all", label: t("common.all") },
+                    { id: "notes", label: t("nav.notes") },
+                    { id: "knowledge", label: t("nav.knowledge") },
+                    { id: "todos", label: t("nav.todos") },
+                    { id: "tasks", label: t("nav.tasks") },
+                    { id: "memories", label: t("nav.memories") },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setScope(item.id)}
+                    className={`flex-auto rounded-lg px-2 py-1 text-xs font-medium whitespace-nowrap transition-all sm:flex-none sm:px-2.5 ${
+                      scope === item.id
+                        ? "bg-card text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
               </div>
             </div>
+          </div>
 
-            <div className="max-h-[60dvh] min-h-0 flex-auto overflow-y-auto overscroll-contain p-2">
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:max-h-[60dvh] sm:pb-2">
               {searching && (
                 <div className="p-10 text-center text-xs text-muted-foreground">
                   {t("shell.searching")}
@@ -898,9 +890,8 @@ export function AppShell() {
                   ))}
                 </div>
               )}
-            </div>
-          </DialogContent>
-        </Dialog>
+          </div>
+        </ResponsiveModal>
       </div>
     </ShellSidebarContext.Provider>
   );

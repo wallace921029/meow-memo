@@ -5,6 +5,7 @@ import { AppShell } from "@/components/layout/app-shell";
 import { MeowLogo } from "@/components/ui/meow-logo";
 import AuthPage from "@/pages/auth";
 import PublicSharePage from "@/pages/public-share";
+import WikiPage from "@/pages/wiki";
 import NotesPage from "@/pages/notes";
 import TodosPage from "@/pages/todos";
 import TodoEditorPage from "@/pages/todo-editor";
@@ -24,6 +25,8 @@ import EditProfilePage from "@/pages/settings/edit-profile";
 import AppearancePage from "@/pages/settings/appearance";
 import SharesSettingsPage from "@/pages/settings/shares";
 import EmbeddingPage from "@/pages/settings/embedding";
+import LlmSettingsPage from "@/pages/settings/llm";
+import AutomationSettingsPage from "@/pages/settings/automation";
 import McpPage from "@/pages/settings/mcp";
 import AccountPage from "@/pages/settings/account";
 import FilesPage from "@/pages/settings/files";
@@ -62,6 +65,7 @@ export const router = createBrowserRouter([
     element: <ProtectedLayout />,
     children: [
       { index: true, element: <Navigate to="/notes" replace /> },
+      { path: "wiki", element: <WikiPage /> },
       { path: "notes", element: <NotesPage /> },
       {
         path: "todos",
@@ -109,6 +113,8 @@ export const router = createBrowserRouter([
           { path: "files", element: <FilesPage /> },
           { path: "shares", element: <SharesSettingsPage /> },
           { path: "embedding", element: <EmbeddingPage /> },
+          { path: "llm", element: <LlmSettingsPage /> },
+          { path: "automation", element: <AutomationSettingsPage /> },
           { path: "mcp", element: <McpPage /> },
           { path: "account", element: <AccountPage /> },
           { path: "audit", element: <AuditPage /> },

@@ -6,13 +6,14 @@ import zipfile
 from collections import defaultdict
 
 from fastapi import HTTPException, status
-from sqlalchemy import asc, desc, func, or_, select
+from sqlalchemy import asc, delete, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import ensure_utc, utcnow
 from app.core.note_images import inline_image_ids
-from app.models.models import FileAsset, Note, NoteGroup, NoteShare
+from app.models.models import FileAsset, Note, NoteGroup, NoteRevision, NoteShare, WikiConfig
 from app.schemas.friends import AccessRole, UserBriefOut
+from app.schemas.wiki import NotePatchRequest, NoteRevisionOut
 from app.schemas.notes import (
     NoteCreate,
     NoteGroupCreate,
@@ -31,6 +32,7 @@ from typing import Literal
 from app.services.embedding import (
     build_note_texts,
     get_vectorized_target_ids,
+    note_has_embeddable_content,
     sync_item_embedding,
 )
 from app.services.friends import (
@@ -45,6 +47,54 @@ from app.services.friends import (
 )
 from app.services.frontmatter import extract_frontmatter_tags, parse_frontmatter
 from app.services.storage import check_storage_quota, text_bytes
+from app.services.wiki_links import (
+    clear_inbound_links_for_note,
+    relink_broken_links_for_note,
+    sync_note_links,
+)
+
+MAX_REVISIONS_PER_NOTE = 30
+
+
+async def _record_note_revision(
+    db: AsyncSession,
+    note: Note,
+    *,
+    prev_version: int,
+    prev_title: str,
+    prev_content: str,
+    change_source: str,
+    change_summary: str | None,
+    created_by_user_id: str | None,
+) -> None:
+    """Save a snapshot of the note's previous state and prune older snapshots beyond MAX_REVISIONS_PER_NOTE."""
+    rev = NoteRevision(
+        tenant_id=note.tenant_id,
+        note_id=note.id,
+        version=prev_version,
+        title=prev_title,
+        content=prev_content,
+        change_source=change_source,
+        change_summary=(change_summary[:300] if change_summary else None),
+        created_by_user_id=created_by_user_id,
+    )
+    db.add(rev)
+    await db.flush()
+
+    old_ids = list(
+        (
+            await db.execute(
+                select(NoteRevision.id)
+                .where(NoteRevision.note_id == note.id)
+                .order_by(desc(NoteRevision.created_at), desc(NoteRevision.version))
+                .offset(MAX_REVISIONS_PER_NOTE)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if old_ids:
+        await db.execute(delete(NoteRevision).where(NoteRevision.id.in_(old_ids)))
 
 
 def normalize_tags(tags: list[str] | None) -> list[str]:
@@ -249,7 +299,48 @@ async def _enrich_notes_meta(
     return public_shared_ids, collab_counts, briefs, roles_map, visible_group_map
 
 
-async def list_group_tree(db: AsyncSession, tenant_id: str) -> list[NoteGroupOut]:
+async def _get_wiki_subtree_ids(db: AsyncSession, tenant_id: str) -> set[str]:
+    cfg_gid = await db.scalar(
+        select(WikiConfig.wiki_group_id).where(WikiConfig.tenant_id == tenant_id)
+    )
+    if not cfg_gid:
+        return set()
+    rows = (
+        await db.execute(
+            select(NoteGroup.id, NoteGroup.parent_id).where(
+                NoteGroup.tenant_id == tenant_id, NoteGroup.deleted_at.is_(None)
+            )
+        )
+    ).all()
+    children_map: dict[str | None, list[str]] = defaultdict(list)
+    active_ids: set[str] = set()
+    for gid, pid in rows:
+        active_ids.add(gid)
+        children_map[pid].append(gid)
+    if cfg_gid not in active_ids:
+        return set()
+    result: set[str] = set()
+    stack = [cfg_gid]
+    while stack:
+        cur = stack.pop()
+        if cur in result:
+            continue
+        result.add(cur)
+        stack.extend(children_map.get(cur, []))
+    return result
+
+
+async def list_group_tree(
+    db: AsyncSession,
+    tenant_id: str,
+    *,
+    exclude_wiki: bool = False,
+    wiki_only: bool = False,
+) -> list[NoteGroupOut]:
+    wiki_ids = await _get_wiki_subtree_ids(db, tenant_id) if (exclude_wiki or wiki_only) else set()
+    if wiki_only and not wiki_ids:
+        return []
+
     own_groups = list(
         (
             await db.execute(
@@ -261,8 +352,13 @@ async def list_group_tree(db: AsyncSession, tenant_id: str) -> list[NoteGroupOut
         .scalars()
         .all()
     )
+    if exclude_wiki and wiki_ids:
+        own_groups = [g for g in own_groups if g.id not in wiki_ids]
+    elif wiki_only:
+        own_groups = [g for g in own_groups if g.id in wiki_ids]
+
     scope = await get_shared_note_group_scope(db, tenant_id)
-    shared_groups = list(scope.groups_by_id.values())
+    shared_groups = [] if wiki_only else list(scope.groups_by_id.values())
     all_group_ids = [g.id for g in own_groups] + [g.id for g in shared_groups]
 
     counts: dict[str, int] = {}
@@ -535,12 +631,22 @@ async def list_notes_page(
     q: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    exclude_wiki: bool = False,
+    wiki_only: bool = False,
 ) -> NotePageOut:
     scope = await get_shared_note_group_scope(db, tenant_id)
     direct_roles = await get_direct_shared_note_roles(db, tenant_id)
+    wiki_ids = await _get_wiki_subtree_ids(db, tenant_id) if (exclude_wiki or wiki_only) else set()
+    if wiki_only and not wiki_ids:
+        return NotePageOut(items=[], total=0, limit=limit, offset=offset, has_more=False)
 
     conditions = [Note.deleted_at.is_(None)]
-    if ungrouped_only:
+    if wiki_only:
+        conditions.append(Note.tenant_id == tenant_id)
+        conditions.append(Note.group_id.in_(wiki_ids))
+        if group_id and group_id in wiki_ids:
+            conditions.append(Note.group_id == group_id)
+    elif ungrouped_only:
         conditions.append(Note.tenant_id == tenant_id)
         conditions.append(Note.group_id.is_(None))
     elif group_id:
@@ -553,6 +659,15 @@ async def list_notes_page(
         if scope.group_roles:
             access_filters.append(Note.group_id.in_(list(scope.group_roles.keys())))
         conditions.append(or_(*access_filters))
+
+    if exclude_wiki and wiki_ids and not wiki_only:
+        conditions.append(
+            or_(
+                Note.tenant_id != tenant_id,
+                Note.group_id.is_(None),
+                Note.group_id.notin_(wiki_ids),
+            )
+        )
 
     if note_type in ("md", "txt"):
         conditions.append(Note.note_type == note_type)
@@ -604,7 +719,11 @@ async def list_notes_page(
             last_edited_by=briefs.get(n.updated_by_user_id or n.tenant_id),
             embedding_status=(
                 "disabled"
-                if (not semantic_enabled or n.tenant_id != tenant_id)
+                if (
+                    not semantic_enabled
+                    or n.tenant_id != tenant_id
+                    or not note_has_embeddable_content(n.content)
+                )
                 else ("indexed" if n.id in vectorized_ids else "pending")
             ),
         )
@@ -629,6 +748,8 @@ async def list_notes(
     q: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    exclude_wiki: bool = False,
+    wiki_only: bool = False,
 ) -> list[NoteSummaryOut]:
     page = await list_notes_page(
         db,
@@ -640,6 +761,8 @@ async def list_notes(
         q=q,
         limit=limit,
         offset=offset,
+        exclude_wiki=exclude_wiki,
+        wiki_only=wiki_only,
     )
     return page.items
 
@@ -658,7 +781,7 @@ async def _build_single_note_out(
         if note.group_id not in scope.group_roles:
             visible_gid = None
     embedding_status: Literal["indexed", "pending", "disabled"] = "disabled"
-    if note.tenant_id == viewer_id:
+    if note.tenant_id == viewer_id and note_has_embeddable_content(note.content):
         semantic_enabled, vectorized_ids = await get_vectorized_target_ids(
             db, viewer_id, "note", [note.id]
         )
@@ -713,6 +836,8 @@ async def create_note(db: AsyncSession, actor: ActorContext, data: NoteCreate) -
     )
     db.add(note)
     await db.flush()
+    await sync_note_links(db, note)
+    await relink_broken_links_for_note(db, note)
     await record_audit(
         db, actor, "create_note", "note", note.id, f"创建笔记「{note.title}」({note.note_type})"
     )
@@ -720,6 +845,10 @@ async def create_note(db: AsyncSession, actor: ActorContext, data: NoteCreate) -
     await db.refresh(note)
 
     await sync_item_embedding(db, owner_tenant_id, "note", note.id, build_note_texts(note))
+    if note_has_embeddable_content(note.content):
+        from app.services.wiki_worker import schedule_auto_wiki_note
+
+        schedule_auto_wiki_note(owner_tenant_id, note.id)
     return await _build_single_note_out(db, actor.tenant_id, note, my_role)
 
 
@@ -729,6 +858,9 @@ async def update_note(
     note_id: str,
     data: NoteUpdate,
     append_content: str | None = None,
+    *,
+    change_source: str | None = None,
+    change_summary: str | None = None,
 ) -> NoteOut:
     note, role, inherited_root_id = await resolve_note_access(db, actor.tenant_id, note_id)
     if not role_at_least(role, "editor"):
@@ -770,6 +902,8 @@ async def update_note(
                 raise HTTPException(status_code=403, detail="只能在当前共享文件夹内移动笔记")
             note.group_id = data.group_id
 
+    prev_title = note.title
+    prev_content = note.content
     old_bytes = text_bytes(note.title, note.content)
     if "note_type" in fields_set and data.note_type is not None:
         note.note_type = data.note_type
@@ -817,9 +951,26 @@ async def update_note(
                 # Removing a reference must not expose the image as a shared attachment.
                 image.placement = "unlinked"
 
+    if note.title != prev_title or note.content != prev_content:
+        resolved_source = change_source or ("mcp" if actor.actor_type == "mcp" else "human")
+        await _record_note_revision(
+            db,
+            note,
+            prev_version=current_ver,
+            prev_title=prev_title,
+            prev_content=prev_content,
+            change_source=resolved_source,
+            change_summary=change_summary,
+            created_by_user_id=actor.tenant_id,
+        )
+
     note.version = current_ver + 1
     note.updated_by_user_id = actor.tenant_id
     note.updated_at = utcnow()
+    if note.content != prev_content:
+        await sync_note_links(db, note)
+    if note.title != prev_title:
+        await relink_broken_links_for_note(db, note)
     await record_audit(
         db, actor, "update_note", "note", note.id, f"更新笔记「{note.title}」"
     )
@@ -827,7 +978,111 @@ async def update_note(
     await db.refresh(note)
 
     await sync_item_embedding(db, note.tenant_id, "note", note.id, build_note_texts(note))
+    if (
+        change_source != "llm_wiki"
+        and note_has_embeddable_content(note.content)
+        and (note.content != prev_content or note.title != prev_title)
+    ):
+        from app.services.wiki_worker import schedule_auto_wiki_note
+
+        schedule_auto_wiki_note(note.tenant_id, note.id)
     return await _build_single_note_out(db, actor.tenant_id, note, role)
+
+
+async def patch_note(
+    db: AsyncSession,
+    actor: ActorContext,
+    note_id: str,
+    payload: NotePatchRequest,
+    *,
+    change_source: str | None = None,
+) -> NoteOut:
+    """Surgically replace `old_text` with `new_text` inside a note without re-sending full content."""
+    note, role, _ = await resolve_note_access(db, actor.tenant_id, note_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法编辑该笔记")
+
+    current_content = note.content or ""
+    count = current_content.count(payload.old_text)
+    if count == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="未在笔记正文找到要替换的 old_text，请先读取最新正文后重试",
+        )
+    if count > 1 and not payload.replace_all:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"old_text 在正文中匹配到 {count} 处，请提供更多上下文以唯一定位，或开启 replace_all",
+        )
+
+    new_content = (
+        current_content.replace(payload.old_text, payload.new_text)
+        if payload.replace_all
+        else current_content.replace(payload.old_text, payload.new_text, 1)
+    )
+    summary = payload.change_summary or "局部精准替换"
+    return await update_note(
+        db,
+        actor,
+        note_id,
+        NoteUpdate(content=new_content, expected_version=payload.expected_version),
+        change_source=change_source,
+        change_summary=summary,
+    )
+
+
+async def list_note_revisions(
+    db: AsyncSession, viewer_id: str, note_id: str, limit: int = 30
+) -> list[NoteRevisionOut]:
+    note, _, _ = await resolve_note_access(db, viewer_id, note_id)
+    rows = (
+        await db.execute(
+            select(NoteRevision)
+            .where(NoteRevision.note_id == note.id)
+            .order_by(desc(NoteRevision.created_at), desc(NoteRevision.version))
+            .limit(max(1, min(limit, MAX_REVISIONS_PER_NOTE)))
+        )
+    ).scalars().all()
+    return [
+        NoteRevisionOut(
+            id=r.id,
+            note_id=r.note_id,
+            version=r.version,
+            title=r.title,
+            content=r.content,
+            change_source=r.change_source,  # type: ignore[arg-type]
+            change_summary=r.change_summary,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+async def restore_note_revision(
+    db: AsyncSession, actor: ActorContext, note_id: str, revision_id: str
+) -> NoteOut:
+    note, role, _ = await resolve_note_access(db, actor.tenant_id, note_id)
+    if not role_at_least(role, "editor"):
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法恢复历史版本")
+
+    rev = (
+        await db.execute(
+            select(NoteRevision).where(
+                NoteRevision.id == revision_id, NoteRevision.note_id == note.id
+            )
+        )
+    ).scalar_one_or_none()
+    if rev is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="历史版本不存在")
+
+    return await update_note(
+        db,
+        actor,
+        note_id,
+        NoteUpdate(title=rev.title, content=rev.content),
+        change_source="restore",
+        change_summary=f"恢复自 v{rev.version}",
+    )
 
 
 async def soft_delete_note(db: AsyncSession, actor: ActorContext, note_id: str) -> None:
@@ -837,6 +1092,8 @@ async def soft_delete_note(db: AsyncSession, actor: ActorContext, note_id: str) 
             raise HTTPException(status_code=403, detail="只有所有者可以删除该共享笔记")
     note.deleted_at = utcnow()
     note.updated_by_user_id = actor.tenant_id
+    await sync_note_links(db, note)
+    await clear_inbound_links_for_note(db, note.id)
     await record_audit(
         db, actor, "delete_note", "note", note.id, f"软删除笔记「{note.title}」"
     )

@@ -71,14 +71,14 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { Dialog, DialogContent } from "@/components/ui/dialog";
 import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  ResponsiveModal,
+  ResponsiveModalBody,
+  ResponsiveModalFooter,
+  ResponsiveModalHeader,
+  ResponsiveModalTitle,
+} from "@/components/ui/responsive-modal";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -1888,15 +1888,19 @@ export default function TasksPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Create / Edit Project Dialog */}
-      <Dialog open={projectDialogOpen} onOpenChange={setProjectDialogOpen}>
-        <DialogContent className="rounded-2xl sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>
-              {editingProject ? t("tasks.editProject") : t("tasks.newProject")}
-            </DialogTitle>
-          </DialogHeader>
-          <DialogBody className="space-y-4">
+      {/* Create / Edit Project Modal (Bottom Sheet on mobile) */}
+      <ResponsiveModal
+        open={projectDialogOpen}
+        onOpenChange={setProjectDialogOpen}
+        mobileVariant="sheet"
+        desktopClassName="sm:max-w-sm"
+      >
+        <ResponsiveModalHeader>
+          <ResponsiveModalTitle>
+            {editingProject ? t("tasks.editProject") : t("tasks.newProject")}
+          </ResponsiveModalTitle>
+        </ResponsiveModalHeader>
+        <ResponsiveModalBody className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="proj-name" className="text-xs">
                 {t("tasks.projectNameLabel")}
@@ -2024,33 +2028,38 @@ export default function TasksPage() {
                 </div>
               </div>
             )}
-          </DialogBody>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              className="rounded-xl"
-              onClick={() => setProjectDialogOpen(false)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button
-              className="rounded-xl"
-              disabled={!projName.trim()}
-              onClick={() => void handleSaveProject()}
-            >
-              {t("common.save")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        </ResponsiveModalBody>
+        <ResponsiveModalFooter>
+          <Button
+            variant="outline"
+            className="rounded-xl"
+            onClick={() => setProjectDialogOpen(false)}
+          >
+            {t("common.cancel")}
+          </Button>
+          <Button
+            className="rounded-xl"
+            disabled={!projName.trim()}
+            onClick={() => void handleSaveProject()}
+          >
+            {t("common.save")}
+          </Button>
+        </ResponsiveModalFooter>
+      </ResponsiveModal>
 
-      {/* Create / Edit Swimlane Dialog */}
-      <Dialog open={laneDialogOpen} onOpenChange={setLaneDialogOpen}>
-        <DialogContent className="rounded-2xl sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{editingLane ? t("tasks.editLane") : t("tasks.newLane")}</DialogTitle>
-          </DialogHeader>
-          <DialogBody className="space-y-4">
+      {/* Create / Edit Swimlane Modal (Bottom Sheet on mobile) */}
+      <ResponsiveModal
+        open={laneDialogOpen}
+        onOpenChange={setLaneDialogOpen}
+        mobileVariant="sheet"
+        desktopClassName="sm:max-w-sm"
+      >
+        <ResponsiveModalHeader>
+          <ResponsiveModalTitle>
+            {editingLane ? t("tasks.editLane") : t("tasks.newLane")}
+          </ResponsiveModalTitle>
+        </ResponsiveModalHeader>
+        <ResponsiveModalBody className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="lane-name" className="text-xs">
                 {t("tasks.laneNameLabel")}
@@ -2134,25 +2143,24 @@ export default function TasksPage() {
                 })}
               </div>
             </div>
-          </DialogBody>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              className="rounded-xl"
-              onClick={() => setLaneDialogOpen(false)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button
-              className="rounded-xl"
-              disabled={!laneName.trim()}
-              onClick={() => void handleSaveLane()}
-            >
-              {t("common.save")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        </ResponsiveModalBody>
+        <ResponsiveModalFooter>
+          <Button
+            variant="outline"
+            className="rounded-xl"
+            onClick={() => setLaneDialogOpen(false)}
+          >
+            {t("common.cancel")}
+          </Button>
+          <Button
+            className="rounded-xl"
+            disabled={!laneName.trim()}
+            onClick={() => void handleSaveLane()}
+          >
+            {t("common.save")}
+          </Button>
+        </ResponsiveModalFooter>
+      </ResponsiveModal>
 
       <ConfirmDialog
         open={Boolean(deleteProjectTarget)}

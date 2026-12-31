@@ -792,3 +792,206 @@ export interface KnowledgeSearchResponse {
   fallback_reason: string | null;
   hits: KnowledgeSearchHit[];
 }
+
+// ---------------------------------------------------------------------------
+// LLM Wiki, Wikilinks, Revisions & Chat LLM Config
+// ---------------------------------------------------------------------------
+
+export interface NoteLinkItem {
+  id: string;
+  target_type: "note" | "knowledge";
+  target_note_id: string | null;
+  target_knowledge_doc_id: string | null;
+  target_ref: string;
+  display_text: string | null;
+  resolved_title: string | null;
+  is_broken: boolean;
+  context_snippet: string;
+}
+
+export interface BacklinkItem {
+  note_id: string;
+  title: string;
+  group_id: string | null;
+  context_snippet: string;
+  updated_at: string;
+}
+
+export interface CitedSourceItem {
+  document_id: string;
+  base_id: string;
+  title: string;
+  kind: "file" | "text" | "web";
+  source_url: string | null;
+  display_text: string | null;
+  context_snippet: string;
+}
+
+export interface NoteLinksResponse {
+  outlinks: NoteLinkItem[];
+  backlinks: BacklinkItem[];
+  cited_sources: CitedSourceItem[];
+}
+
+export interface KnowledgeCitationItem {
+  note_id: string;
+  title: string;
+  group_id: string | null;
+  is_wiki: boolean;
+  display_text: string | null;
+  context_snippet: string;
+  updated_at: string;
+}
+
+export interface NoteRevisionItem {
+  id: string;
+  note_id: string;
+  version: number;
+  title: string;
+  content: string;
+  change_source: "human" | "mcp" | "llm_wiki" | "restore";
+  change_summary: string | null;
+  created_at: string;
+}
+
+export type LlmProvider = "openrouter" | "openai" | "deepseek" | "bailian" | "custom";
+
+export interface LlmModelItem {
+  id: string;
+  provider: LlmProvider;
+  base_url: string;
+  has_api_key: boolean;
+  api_key_hint: string | null;
+  model: string;
+  temperature: number | null;
+  top_p: number | null;
+  max_tokens: number | null;
+  timeout_seconds: number | null;
+  is_active: boolean;
+  last_tested_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LlmOverview {
+  models: LlmModelItem[];
+}
+
+export interface LlmTestResponse {
+  ok: boolean;
+  latency_ms: number;
+  reply_preview: string | null;
+  error: string | null;
+}
+
+export interface LlmRemoteModelItem {
+  id: string;
+  name: string | null;
+  owned_by: string | null;
+}
+
+export interface LlmRemoteModelsResponse {
+  ok: boolean;
+  models: LlmRemoteModelItem[];
+  error: string | null;
+}
+
+export interface WikiConfig {
+  wiki_group_id: string | null;
+  wiki_group_name: string | null;
+  custom_schema: string;
+  effective_schema: string;
+  auto_embedding: boolean;
+  auto_wiki_compile: boolean;
+  has_active_llm: boolean;
+  active_llm_model: string | null;
+}
+
+export interface AutomationStatus {
+  auto_embedding: boolean;
+  auto_wiki_compile: boolean;
+  has_active_embedding: boolean;
+  active_embedding_model: string | null;
+  embedding_indexed_count: number;
+  embedding_total_count: number;
+  embedding_running: boolean;
+  has_active_llm: boolean;
+  active_llm_model: string | null;
+  wiki_compiled_docs: number;
+  wiki_uncompiled_docs: number;
+  wiki_queue_pending: number;
+  wiki_running: boolean;
+  wiki_current_item: string | null;
+  wiki_last_error: string | null;
+}
+
+export interface WikiBrokenLink {
+  source_note_id: string;
+  source_note_title: string;
+  target_type: "note" | "knowledge";
+  target_ref: string;
+  display_text: string | null;
+  context_snippet: string;
+}
+
+export interface WikiOrphanNote {
+  note_id: string;
+  title: string;
+  group_id: string | null;
+  updated_at: string;
+}
+
+export interface WikiUncompiledDoc {
+  document_id: string;
+  base_id: string;
+  title: string;
+  kind: "file" | "text" | "web";
+  char_count: number;
+  updated_at: string;
+}
+
+export interface WikiSemanticIssue {
+  severity: "warning" | "info";
+  kind: "contradiction" | "stale" | "missing_link" | "duplicate" | "suggestion";
+  title: string;
+  detail: string;
+  note_titles: string[];
+}
+
+export interface WikiLintReport {
+  group_id: string | null;
+  stats: {
+    total_notes: number;
+    total_links: number;
+    broken_link_count: number;
+    orphan_note_count: number;
+    cited_document_count: number;
+    uncompiled_document_count: number;
+  };
+  broken_links: WikiBrokenLink[];
+  orphan_notes: WikiOrphanNote[];
+  uncompiled_documents: WikiUncompiledDoc[];
+  semantic_issues: WikiSemanticIssue[];
+}
+
+export interface WikiCompiledNote {
+  note_id: string;
+  title: string;
+  action: "created" | "updated";
+  summary: string;
+}
+
+export interface WikiCompileResult {
+  wiki_group_id: string;
+  summary: string;
+  notes: WikiCompiledNote[];
+  index_note_id: string | null;
+  log_note_id: string | null;
+}
+
+export interface WikiQueryResult {
+  answer: string;
+  suggested_title: string;
+  cited_notes: BacklinkItem[];
+  cited_documents: CitedSourceItem[];
+}

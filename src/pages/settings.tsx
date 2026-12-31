@@ -14,6 +14,7 @@ import {
   Sparkles,
   Ticket,
   Users,
+  Zap,
 } from "lucide-react";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useAuth } from "@/context/auth-context";
@@ -28,6 +29,8 @@ type SettingsSection =
   | "files"
   | "shares"
   | "embedding"
+  | "llm"
+  | "automation"
   | "mcp"
   | "audit"
   | "account"
@@ -59,6 +62,8 @@ export default function SettingsPage() {
         { id: "files", label: t("files.title"), icon: Files },
         { id: "shares", label: t("settings.tabShares"), icon: Share2 },
         { id: "embedding", label: t("settings.tabEmbedding"), icon: Sparkles },
+        { id: "llm", label: t("settings.tabLlm"), icon: Bot },
+        { id: "automation", label: t("settings.tabAutomation"), icon: Zap },
         { id: "mcp", label: t("settings.tabMcp"), icon: KeyRound },
       ],
     },

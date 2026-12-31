@@ -1,0 +1,300 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+LlmProvider = Literal["openrouter", "openai", "deepseek", "bailian", "custom"]
+
+
+# ---------------------------------------------------------------------------
+# Wikilinks, Backlinks & Source Citations
+# ---------------------------------------------------------------------------
+
+
+class NoteLinkOut(BaseModel):
+    id: str
+    target_type: Literal["note", "knowledge"]
+    target_note_id: str | None = None
+    target_knowledge_doc_id: str | None = None
+    target_ref: str
+    display_text: str | None = None
+    resolved_title: str | None = None
+    is_broken: bool = False
+    context_snippet: str = ""
+
+
+class BacklinkOut(BaseModel):
+    note_id: str
+    title: str
+    group_id: str | None = None
+    context_snippet: str = ""
+    updated_at: datetime
+
+
+class CitedSourceOut(BaseModel):
+    document_id: str
+    base_id: str
+    title: str
+    kind: Literal["file", "text", "web"]
+    source_url: str | None = None
+    display_text: str | None = None
+    context_snippet: str = ""
+
+
+class NoteLinksOut(BaseModel):
+    outlinks: list[NoteLinkOut] = Field(default_factory=list)
+    backlinks: list[BacklinkOut] = Field(default_factory=list)
+    cited_sources: list[CitedSourceOut] = Field(default_factory=list)
+
+
+class KnowledgeCitationOut(BaseModel):
+    note_id: str
+    title: str
+    group_id: str | None = None
+    is_wiki: bool = False
+    display_text: str | None = None
+    context_snippet: str = ""
+    updated_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Note Revisions & Surgical Patch
+# ---------------------------------------------------------------------------
+
+
+class NoteRevisionOut(BaseModel):
+    id: str
+    note_id: str
+    version: int
+    title: str
+    content: str
+    change_source: Literal["human", "mcp", "llm_wiki", "restore"]
+    change_summary: str | None = None
+    created_at: datetime
+
+
+class NotePatchRequest(BaseModel):
+    old_text: str = Field(min_length=1)
+    new_text: str = ""
+    replace_all: bool = False
+    expected_version: int | None = None
+    change_summary: str | None = Field(default=None, max_length=300)
+
+
+# ---------------------------------------------------------------------------
+# Chat LLM Model Configuration (Mode B)
+# ---------------------------------------------------------------------------
+
+
+class LlmModelIn(BaseModel):
+    provider: LlmProvider
+    base_url: str | None = Field(default=None, max_length=512)
+    api_key: str | None = Field(default=None, max_length=512)
+    model: str = Field(min_length=1, max_length=255)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_tokens: int | None = Field(default=None, ge=128, le=128000)
+    timeout_seconds: int | None = Field(default=None, ge=10, le=600)
+
+
+class LlmModelTest(BaseModel):
+    model_id: str | None = None
+    provider: LlmProvider
+    base_url: str | None = Field(default=None, max_length=512)
+    api_key: str | None = Field(default=None, max_length=512)
+    model: str = Field(min_length=1, max_length=255)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_tokens: int | None = Field(default=None, ge=128, le=128000)
+    timeout_seconds: int | None = Field(default=None, ge=10, le=600)
+
+
+class LlmModelOut(BaseModel):
+    id: str
+    provider: LlmProvider
+    base_url: str
+    has_api_key: bool
+    api_key_hint: str | None = None
+    model: str
+    temperature: float | None = None
+    top_p: float | None = None
+    max_tokens: int | None = None
+    timeout_seconds: int | None = None
+    is_active: bool
+    last_tested_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class LlmActiveUpdate(BaseModel):
+    model_id: str | None = None
+
+
+class LlmOverviewOut(BaseModel):
+    models: list[LlmModelOut] = Field(default_factory=list)
+
+
+class LlmTestResponse(BaseModel):
+    ok: bool
+    latency_ms: int
+    reply_preview: str | None = None
+    error: str | None = None
+
+
+class LlmRemoteModelsRequest(BaseModel):
+    model_id: str | None = None
+    provider: LlmProvider
+    base_url: str | None = Field(default=None, max_length=512)
+    api_key: str | None = Field(default=None, max_length=512)
+
+
+class LlmRemoteModelItem(BaseModel):
+    id: str
+    name: str | None = None
+    owned_by: str | None = None
+
+
+class LlmRemoteModelsResponse(BaseModel):
+    ok: bool
+    models: list[LlmRemoteModelItem] = Field(default_factory=list)
+    error: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Wiki Config, Lint, Compile & Query
+# ---------------------------------------------------------------------------
+
+
+class WikiConfigOut(BaseModel):
+    wiki_group_id: str | None = None
+    wiki_group_name: str | None = None
+    custom_schema: str = ""
+    effective_schema: str
+    auto_embedding: bool = True
+    auto_wiki_compile: bool = False
+    has_active_llm: bool = False
+    active_llm_model: str | None = None
+
+
+class WikiConfigUpdate(BaseModel):
+    wiki_group_id: str | None = None
+    custom_schema: str | None = Field(default=None, max_length=12000)
+    auto_embedding: bool | None = None
+    auto_wiki_compile: bool | None = None
+
+
+class AutomationStatusOut(BaseModel):
+    auto_embedding: bool = True
+    auto_wiki_compile: bool = False
+    has_active_embedding: bool = False
+    active_embedding_model: str | None = None
+    embedding_indexed_count: int = 0
+    embedding_total_count: int = 0
+    embedding_running: bool = False
+    has_active_llm: bool = False
+    active_llm_model: str | None = None
+    wiki_compiled_docs: int = 0
+    wiki_uncompiled_docs: int = 0
+    wiki_queue_pending: int = 0
+    wiki_running: bool = False
+    wiki_current_item: str | None = None
+    wiki_last_error: str | None = None
+
+
+class WikiBrokenLinkOut(BaseModel):
+    source_note_id: str
+    source_note_title: str
+    target_type: Literal["note", "knowledge"]
+    target_ref: str
+    display_text: str | None = None
+    context_snippet: str = ""
+
+
+class WikiOrphanNoteOut(BaseModel):
+    note_id: str
+    title: str
+    group_id: str | None = None
+    updated_at: datetime
+
+
+class WikiUncompiledDocOut(BaseModel):
+    document_id: str
+    base_id: str
+    title: str
+    kind: Literal["file", "text", "web"]
+    char_count: int = 0
+    updated_at: datetime
+
+
+class WikiSemanticIssueOut(BaseModel):
+    severity: Literal["warning", "info"] = "warning"
+    kind: Literal["contradiction", "stale", "missing_link", "duplicate", "suggestion"] = "suggestion"
+    title: str
+    detail: str
+    note_titles: list[str] = Field(default_factory=list)
+
+
+class WikiLintStatsOut(BaseModel):
+    total_notes: int = 0
+    total_links: int = 0
+    broken_link_count: int = 0
+    orphan_note_count: int = 0
+    cited_document_count: int = 0
+    uncompiled_document_count: int = 0
+
+
+class WikiLintOut(BaseModel):
+    group_id: str | None = None
+    stats: WikiLintStatsOut
+    broken_links: list[WikiBrokenLinkOut] = Field(default_factory=list)
+    orphan_notes: list[WikiOrphanNoteOut] = Field(default_factory=list)
+    uncompiled_documents: list[WikiUncompiledDocOut] = Field(default_factory=list)
+    semantic_issues: list[WikiSemanticIssueOut] = Field(default_factory=list)
+
+
+class WikiLintRequest(BaseModel):
+    group_id: str | None = None
+    use_llm: bool = False
+
+
+class WikiCompileRequest(BaseModel):
+    document_ids: list[str] = Field(default_factory=list, max_length=50)
+    note_ids: list[str] = Field(default_factory=list, max_length=50)
+    wiki_group_id: str | None = None
+    instruction: str | None = Field(default=None, max_length=2000)
+
+
+class WikiCompiledNoteOut(BaseModel):
+    note_id: str
+    title: str
+    action: Literal["created", "updated"]
+    summary: str = ""
+
+
+class WikiCompileResultOut(BaseModel):
+    wiki_group_id: str
+    summary: str
+    notes: list[WikiCompiledNoteOut] = Field(default_factory=list)
+    index_note_id: str | None = None
+    log_note_id: str | None = None
+
+
+class WikiQueryRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    group_id: str | None = None
+
+
+class WikiQueryOut(BaseModel):
+    answer: str
+    suggested_title: str
+    cited_notes: list[BacklinkOut] = Field(default_factory=list)
+    cited_documents: list[CitedSourceOut] = Field(default_factory=list)
+
+
+class WikiSaveAnswerRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    content: str = Field(min_length=1)
+    wiki_group_id: str | None = None
+    tags: list[str] = Field(default_factory=list)

@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
-import { ArchiveRestore, ChevronRight, LogOut, Settings, Users } from "lucide-react";
+import { ArchiveRestore, ChevronRight, LogOut, Settings, SlidersHorizontal, Users } from "lucide-react";
 import { useAuth } from "@/context/auth-context";
 import { api } from "@/lib/api";
+import { ALL_DOCK_MODULES } from "@/lib/mobile-dock";
 import type { FriendSummary } from "@/types/api";
 import { MobileProfileCard } from "@/components/settings/profile-card";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -40,6 +41,36 @@ export default function MePage() {
         <h1 className="px-1 text-2xl font-bold tracking-tight">{t("nav.me")}</h1>
 
         {user && <MobileProfileCard user={user} />}
+
+        <section className="rounded-2xl border border-border/60 bg-card/80 p-3.5">
+          <div className="mb-2.5 flex items-center justify-between px-0.5">
+            <h2 className="text-xs font-semibold text-muted-foreground">
+              {t("wiki.meModulesTitle")}
+            </h2>
+            <Link
+              to="/settings/appearance"
+              state={{ from: "/me" }}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10"
+            >
+              <SlidersHorizontal className="size-3" />
+              {t("wiki.dockSectionTitle")}
+            </Link>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {ALL_DOCK_MODULES.map(({ id, to, labelKey, icon: Icon }) => (
+              <Link
+                key={id}
+                to={to}
+                className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-border/50 bg-background/60 px-2 py-3 text-center transition-colors active:bg-accent"
+              >
+                <span className="grid size-9 place-items-center rounded-xl bg-primary/10 text-primary">
+                  <Icon className="size-4.5" />
+                </span>
+                <span className="text-xs font-medium">{t(labelKey)}</span>
+              </Link>
+            ))}
+          </div>
+        </section>
 
         <nav className="divide-y divide-border/60 overflow-hidden rounded-2xl border border-border/60 bg-card/80">
           {links.map(({ to, label, icon: Icon, badge }) => (

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
-import { useSearchParams } from "react-router";
+import { useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { AnimatePresence, motion } from "motion/react";
@@ -24,6 +24,7 @@ import {
   FolderPlus,
   Globe,
   GripVertical,
+  History,
   ImagePlus,
   LoaderCircle,
   ListTree,
@@ -46,6 +47,7 @@ import { useAuth } from "@/context/auth-context";
 import { SPRING_BOUNCY, SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import { api, getApiError } from "@/lib/api";
 import { formatFileSizeLimit, getUserLevelMeta, MIB } from "@/lib/user-levels";
+import { preprocessWikilinks, WIKI_KB_SCHEME, WIKI_NOTE_SCHEME } from "@/lib/wikilinks";
 import {
   coerceMetaInputValue,
   parseFrontmatter,
@@ -54,7 +56,22 @@ import {
   upsertFrontmatterProperty,
   type FrontmatterEntry,
 } from "@/lib/frontmatter";
-import type { AccessRole, FileAsset, Note, NoteGroup, NoteSummary, UserBrief } from "@/types/api";
+import type {
+  AccessRole,
+  FileAsset,
+  Note,
+  NoteGroup,
+  NoteLinksResponse,
+  NoteSummary,
+  UserBrief,
+} from "@/types/api";
+import { NoteLinksPanel } from "@/components/wiki/note-links-panel";
+import { NoteRevisionsDialog } from "@/components/wiki/note-revisions-dialog";
+import {
+  detectWikilinkQuery,
+  WikilinkAutocomplete,
+  type WikiAutocompleteMatch,
+} from "@/components/wiki/wikilink-autocomplete";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { CollaboratorsDialog } from "@/components/collaboration/collaborators-dialog";
 import { Button } from "@/components/ui/button";
@@ -217,6 +234,7 @@ function countSubtreeNotes(group: NoteGroup, notesByGroup: Map<string | null, No
 
 export default function NotesPage() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const { user, refreshMe } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedNoteId = searchParams.get("id");
@@ -252,6 +270,9 @@ export default function NotesPage() {
   const [newMetaKey, setNewMetaKey] = useState("");
   const [newMetaValue, setNewMetaValue] = useState("");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [noteLinks, setNoteLinks] = useState<NoteLinksResponse | null>(null);
+  const [revisionsOpen, setRevisionsOpen] = useState(false);
+  const [wikiAutoMatch, setWikiAutoMatch] = useState<WikiAutocompleteMatch | null>(null);
 
   const frontmatter = useMemo(() => parseFrontmatter(content), [content]);
   const editorBody = useMemo(
@@ -752,14 +773,18 @@ export default function NotesPage() {
   }, [notes, isFiltering, listQuery]);
 
   const loadGroups = useCallback(async () => {
-    const res = await api.get<NoteGroup[]>("/note-groups");
+    const res = await api.get<NoteGroup[]>("/note-groups", {
+      params: { exclude_wiki: true },
+    });
     setGroups(res.data);
   }, []);
 
   const loadNotes = useCallback(async () => {
     setLoadingList(true);
     try {
-      const res = await api.get<NoteSummary[]>("/notes", { params: { limit: 500 } });
+      const res = await api.get<NoteSummary[]>("/notes", {
+        params: { limit: 500, exclude_wiki: true },
+      });
       setNotes(res.data);
     } catch (err) {
       setStatusMsg(getApiError(err, t("notes.loadListFailed")));
@@ -772,8 +797,12 @@ export default function NotesPage() {
     async (id: string) => {
       setLoadingNote(true);
       try {
-        const res = await api.get<Note>(`/notes/${id}`);
+        const [res, linksRes] = await Promise.all([
+          api.get<Note>(`/notes/${id}`),
+          api.get<NoteLinksResponse>(`/notes/${id}/links`).catch(() => ({ data: null })),
+        ]);
         const n = res.data;
+        setNoteLinks(linksRes.data);
         const parsed = parseFrontmatter(n.content);
         const hydratedContent =
           n.tags.length > 0 && parsed.tags.length === 0
@@ -868,6 +897,10 @@ export default function NotesPage() {
         const res = await api.patch<Note>(`/notes/${activeNote.id}`, payload);
         setActiveNote(res.data);
         reloadFiles();
+        api
+          .get<NoteLinksResponse>(`/notes/${activeNote.id}/links`)
+          .then(({ data }) => setNoteLinks(data))
+          .catch(() => {});
         setTitle(
           isUntitledPlaceholder(res.data.title) && !res.data.content.trim() ? "" : res.data.title,
         );
@@ -915,6 +948,85 @@ export default function NotesPage() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [handleSave]);
+
+  const handleCreateNoteWithTitle = async (
+    newTitle: string,
+    targetGroupId: string | null = null,
+  ) => {
+    try {
+      const res = await api.post<Note>("/notes", {
+        title: newTitle,
+        note_type: "md",
+        content: newTitle ? `# ${newTitle}\n\n` : "",
+        group_id: targetGroupId,
+        tags: [],
+      });
+      if (targetGroupId) {
+        setExpandedIds((prev) => new Set(prev).add(targetGroupId));
+      }
+      setSelectedNoteId(res.data.id);
+      setSearchParams({ id: res.data.id });
+      setStatusMsg(t("notes.created"));
+      await Promise.all([loadNotes(), loadGroups()]);
+    } catch (err) {
+      setStatusMsg(getApiError(err, t("notes.createFailed")));
+    }
+  };
+
+  const openWikilinkNote = (ref: string) => {
+    const matchedOutlink = noteLinks?.outlinks.find(
+      (l) =>
+        l.target_type === "note" &&
+        (l.target_ref.toLowerCase() === ref.toLowerCase() || l.target_note_id === ref),
+    );
+    if (matchedOutlink?.target_note_id) {
+      if (notes.length > 0 && !notes.some((n) => n.id === matchedOutlink.target_note_id)) {
+        navigate(`/wiki?id=${matchedOutlink.target_note_id}`);
+      } else {
+        selectNote(matchedOutlink.target_note_id);
+      }
+      return;
+    }
+    const localMatch = notes.find(
+      (n) => n.id === ref || n.title.trim().toLowerCase() === ref.trim().toLowerCase(),
+    );
+    if (localMatch) {
+      selectNote(localMatch.id);
+      return;
+    }
+    if (!isReadOnlyNote) {
+      void handleCreateNoteWithTitle(ref, groupId || null);
+    }
+  };
+
+  const openWikilinkKb = (ref: string) => {
+    const matchedOutlink = noteLinks?.outlinks.find(
+      (l) =>
+        l.target_type === "knowledge" &&
+        (l.target_ref.toLowerCase() === ref.toLowerCase() || l.target_knowledge_doc_id === ref),
+    );
+    const targetId = matchedOutlink?.target_knowledge_doc_id ?? ref;
+    navigate(`/knowledge/${targetId}`);
+  };
+
+  const handleInsertWikilink = (insertion: string) => {
+    if (!wikiAutoMatch) return;
+    const nextBody =
+      editorBody.slice(0, wikiAutoMatch.startIndex) +
+      insertion +
+      editorBody.slice(wikiAutoMatch.endIndex);
+    setContent(replaceFrontmatterBody(content, nextBody));
+    setDirty(true);
+    setWikiAutoMatch(null);
+    const nextCaret = wikiAutoMatch.startIndex + insertion.length;
+    requestAnimationFrame(() => {
+      const el = bodyInput.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
 
   const handleCreateNote = async (targetGroupId: string | null = null) => {
     try {
@@ -1580,7 +1692,7 @@ export default function NotesPage() {
               <MoreHorizontal className="size-4" />
             </DropdownMenuTrigger>
           </SimpleTooltip>
-          <DropdownMenuContent align="end" className="w-44">
+          <DropdownMenuContent align="end" className="w-48">
             <DropdownMenuItem onClick={() => openCreateGroup(null)}>
               <FolderPlus className="size-3.5" />
               {t("notes.newGroup")}
@@ -2013,6 +2125,17 @@ export default function NotesPage() {
                     className="min-w-0 flex-1 rounded-lg bg-transparent py-0.5 text-[15px] leading-snug font-semibold text-foreground transition-colors outline-none placeholder:font-normal placeholder:text-muted-foreground/55 focus:bg-secondary/80 focus:px-2"
                   />
                   <EmbeddingBadge status={activeNote?.embedding_status} side="bottom" />
+                  {isMobile && (
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={t("wiki.revisionsTitle")}
+                      className="rounded-xl text-muted-foreground"
+                      onClick={() => setRevisionsOpen(true)}
+                    >
+                      <History className="size-4" />
+                    </Button>
+                  )}
                   {isMobile && attachmentButton}
                 </div>
               </div>
@@ -2156,6 +2279,18 @@ export default function NotesPage() {
                 )}
 
                 <EmbeddingBadge status={activeNote?.embedding_status} side="bottom" />
+
+                <SimpleTooltip content={t("wiki.revisionsTitle")} side="bottom">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-label={t("wiki.revisionsTitle")}
+                    className="h-7.5 rounded-[9px] px-2 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                    onClick={() => setRevisionsOpen(true)}
+                  >
+                    <History className="size-3.5" />
+                  </Button>
+                </SimpleTooltip>
 
                 <SimpleTooltip
                   content={metaExpanded ? t("notes.metaHide") : t("notes.metaShow")}
@@ -2560,22 +2695,37 @@ export default function NotesPage() {
               className="flex min-h-0 flex-1 overflow-hidden"
             >
               {(viewMode === "edit" || viewMode === "split") && (
-                <MarkdownSlashEditor
-                  inputRef={bodyInput}
-                  onFiles={isReadOnlyNote ? undefined : uploadToEditor}
-                  value={editorBody}
-                  onChange={(nextBody) => {
-                    setContent(replaceFrontmatterBody(content, nextBody));
-                    setDirty(true);
-                  }}
-                  onScrollSync={handleEditorScrollSync}
-                  scrollToLineRef={editorScrollToLineRef}
-                  className={
+                <div
+                  className={`relative flex min-h-0 flex-col ${
                     viewMode === "split"
                       ? "w-full md:w-1/2 md:border-r md:border-border/60"
                       : "w-full"
-                  }
-                />
+                  }`}
+                >
+                  <MarkdownSlashEditor
+                    inputRef={bodyInput}
+                    onFiles={isReadOnlyNote ? undefined : uploadToEditor}
+                    value={editorBody}
+                    onChange={(nextBody) => {
+                      setContent(replaceFrontmatterBody(content, nextBody));
+                      setDirty(true);
+                      const caret = bodyInput.current?.selectionStart ?? nextBody.length;
+                      setWikiAutoMatch(detectWikilinkQuery(nextBody, caret));
+                    }}
+                    onScrollSync={handleEditorScrollSync}
+                    scrollToLineRef={editorScrollToLineRef}
+                    className="h-full w-full"
+                  />
+                  {!isReadOnlyNote && (
+                    <WikilinkAutocomplete
+                      match={wikiAutoMatch}
+                      notes={notes}
+                      currentNoteId={activeNote?.id}
+                      onSelect={handleInsertWikilink}
+                      onClose={() => setWikiAutoMatch(null)}
+                    />
+                  )}
+                </div>
               )}
               {(viewMode === "preview" || viewMode === "split") && (
                 <div
@@ -2599,6 +2749,62 @@ export default function NotesPage() {
                       remarkPlugins={[remarkGfm, remarkFrontmatter]}
                       components={{
                         ...fileRenderers,
+                        a: ({ href, children, ...props }) => {
+                          if (href?.startsWith(WIKI_NOTE_SCHEME)) {
+                            const ref = decodeURIComponent(href.slice(WIKI_NOTE_SCHEME.length));
+                            const outlink = noteLinks?.outlinks.find(
+                              (l) =>
+                                l.target_type === "note" &&
+                                (l.target_ref.toLowerCase() === ref.toLowerCase() ||
+                                  l.target_note_id === ref),
+                            );
+                            const existsLocally =
+                              Boolean(outlink && !outlink.is_broken) ||
+                              notes.some(
+                                (n) =>
+                                  n.id === ref ||
+                                  n.title.trim().toLowerCase() === ref.trim().toLowerCase(),
+                              );
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => openWikilinkNote(ref)}
+                                className={`mx-0.5 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[12.5px] font-medium align-baseline transition-colors ${
+                                  existsLocally
+                                    ? "border-violet-500/35 bg-violet-500/10 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
+                                    : "border-dashed border-rose-500/45 bg-rose-500/8 text-rose-700 hover:bg-rose-500/15 dark:text-rose-300"
+                                }`}
+                              >
+                                {children}
+                              </button>
+                            );
+                          }
+                          if (href?.startsWith(WIKI_KB_SCHEME)) {
+                            const ref = decodeURIComponent(href.slice(WIKI_KB_SCHEME.length));
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => openWikilinkKb(ref)}
+                                className="mx-0.5 inline-flex items-center rounded-md border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-[12.5px] font-medium text-cyan-700 align-baseline transition-colors hover:bg-cyan-500/20 dark:text-cyan-300"
+                              >
+                                {children}
+                              </button>
+                            );
+                          }
+                          const FallbackA = fileRenderers.a;
+                          if (typeof FallbackA === "function") {
+                            return (
+                              <FallbackA href={href} {...props}>
+                                {children}
+                              </FallbackA>
+                            );
+                          }
+                          return (
+                            <a href={href} target="_blank" rel="noreferrer" {...props}>
+                              {children}
+                            </a>
+                          );
+                        },
                         h1: ({ node, ...props }) => (
                           <h1 data-source-line={node?.position?.start?.line} {...props} />
                         ),
@@ -2664,11 +2870,27 @@ export default function NotesPage() {
                         },
                       }}
                     >
-                      {editorBody}
+                      {preprocessWikilinks(editorBody)}
                     </ReactMarkdown>
                   ) : (
                     <p className="text-xs text-muted-foreground">{t("notes.noPreviewContent")}</p>
                   )}
+                  <NoteLinksPanel
+                    links={noteLinks}
+                    onOpenNote={(targetId) => {
+                      if (notes.length > 0 && !notes.some((n) => n.id === targetId)) {
+                        navigate(`/wiki?id=${targetId}`);
+                      } else {
+                        selectNote(targetId);
+                      }
+                    }}
+                    onOpenKnowledgeDoc={(docId) => navigate(`/knowledge/${docId}`)}
+                    onCreateMissingNote={
+                      isReadOnlyNote
+                        ? undefined
+                        : (missingTitle) => void handleCreateNoteWithTitle(missingTitle, groupId || null)
+                    }
+                  />
                   </div>
                 </div>
               )}
@@ -2975,6 +3197,24 @@ export default function NotesPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <NoteRevisionsDialog
+        open={revisionsOpen}
+        onOpenChange={setRevisionsOpen}
+        note={activeNote}
+        readOnly={isReadOnlyNote}
+        onRestored={(updated) => {
+          setActiveNote(updated);
+          setTitle(updated.title);
+          setContent(updated.content);
+          setDirty(false);
+          void Promise.all([loadNotes(), loadGroups()]);
+          api
+            .get<NoteLinksResponse>(`/notes/${updated.id}/links`)
+            .then(({ data }) => setNoteLinks(data))
+            .catch(() => {});
+        }}
+      />
     </div>
   );
 }

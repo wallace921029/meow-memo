@@ -10,8 +10,10 @@ import {
   FilePenLine,
   FileText,
   Globe,
+  Link2,
   Quote,
   RotateCw,
+  Sparkles,
 } from "lucide-react";
 import { motion } from "motion/react";
 import ReactMarkdown from "react-markdown";
@@ -22,6 +24,7 @@ import { findPassage } from "@/lib/excerpt";
 import { SPRING_SNAPPY } from "@/lib/motion";
 import type {
   KnowledgeBase,
+  KnowledgeCitationItem,
   KnowledgeDocument,
   KnowledgeDocumentPage,
   KnowledgePassage,
@@ -35,6 +38,7 @@ import { DocumentStatus, isProcessing } from "@/components/knowledge/document-st
 import { FailedReasonModal } from "@/components/knowledge/failed-reason-modal";
 import { SourceFileViewer } from "@/components/knowledge/source-file-viewer";
 import { SourceWebViewer } from "@/components/knowledge/source-web-viewer";
+import { WikiWorkbenchDialog } from "@/components/wiki/wiki-workbench-dialog";
 import { SidebarExpandLogoButton } from "@/components/layout/app-shell";
 import { Button } from "@/components/ui/button";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
@@ -184,6 +188,8 @@ function Reader({
   const [viewChosen, setViewChosen] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [failedSheetOpen, setFailedSheetOpen] = useState(false);
+  const [citations, setCitations] = useState<KnowledgeCitationItem[]>([]);
+  const [wikiOpen, setWikiOpen] = useState(false);
   const [selection, setSelection] = useState<Excerpt | null>(null);
   const [excerpt, setExcerpt] = useState<Excerpt | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
@@ -196,14 +202,16 @@ function Reader({
 
   const loadDocument = useCallback(async () => {
     try {
-      const [own, baseList, anyDocument] = await Promise.all([
+      const [own, baseList, anyDocument, citeRes] = await Promise.all([
         api.get<KnowledgeDocument>(url),
         api.get<KnowledgeBase[]>("/knowledge/bases"),
         api.get<KnowledgeDocumentPage>("/knowledge/documents", { params: { limit: 1 } }),
+        api.get<KnowledgeCitationItem[]>(`${url}/citations`).catch(() => ({ data: [] })),
       ]);
       setDocument(own.data);
       setBases(baseList.data);
       setSemantic(anyDocument.data.semantic);
+      setCitations(citeRes.data);
       if (
         !viewChosen &&
         own.data.passage_count === 0 &&
@@ -468,6 +476,20 @@ function Reader({
             </SimpleTooltip>
           </>
         )}
+        {document?.status === "ready" && (
+          <SimpleTooltip content={t("wiki.compileToWiki")} side="bottom">
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label={t("wiki.compileToWiki")}
+              className="size-8 shrink-0 rounded-[10px] p-0 text-xs text-primary hover:bg-primary/10 sm:w-auto sm:px-2.5"
+              onClick={() => setWikiOpen(true)}
+            >
+              <Sparkles className="size-4 sm:size-3.5" />
+              <span className="hidden lg:inline">{t("wiki.compileToWiki")}</span>
+            </Button>
+          </SimpleTooltip>
+        )}
         {document?.kind === "text" && (
           <Button
             variant="ghost"
@@ -545,6 +567,26 @@ function Reader({
               ref={articleRef}
               className="markdown-body mx-auto max-w-3xl pb-24 wrap-anywhere"
             >
+              {citations.length > 0 && (
+                <div className="not-prose mb-5 flex flex-wrap items-center gap-1.5 rounded-2xl border border-violet-500/20 bg-violet-500/[0.04] px-3.5 py-2.5 text-xs">
+                  <span className="inline-flex items-center gap-1 font-semibold text-violet-700 dark:text-violet-300">
+                    <Link2 className="size-3.5" />
+                    {t("wiki.citedByNotes")} ({citations.length})：
+                  </span>
+                  {citations.map((c) => (
+                    <button
+                      key={c.note_id}
+                      type="button"
+                      onClick={() =>
+                        void navigate(c.is_wiki ? `/wiki?id=${c.note_id}` : `/notes?id=${c.note_id}`)
+                      }
+                      className="rounded-full border border-violet-500/30 bg-background/85 px-2.5 py-0.5 text-[11.5px] font-medium text-violet-700 transition-colors hover:bg-violet-500/15 dark:text-violet-300"
+                    >
+                      [[{c.title}]]
+                    </button>
+                  ))}
+                </div>
+              )}
               {first > 0 && (
                 <div className="mb-4 flex justify-center gap-2">
                   <Button
@@ -674,6 +716,15 @@ function Reader({
           void handleRetry();
         }}
       />
+      {document && (
+        <WikiWorkbenchDialog
+          open={wikiOpen}
+          onOpenChange={setWikiOpen}
+          initialTab="compile"
+          initialDocIds={[document.id]}
+          onWikiMutated={() => void loadDocument()}
+        />
+      )}
     </div>
   );
 }

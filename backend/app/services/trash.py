@@ -330,6 +330,10 @@ async def restore_trash_item(
         if not item:
             raise HTTPException(status_code=404, detail="回收站中未找到该笔记")
         item.deleted_at = None
+        from app.services.wiki_links import relink_broken_links_for_note, sync_note_links
+
+        await sync_note_links(db, item)
+        await relink_broken_links_for_note(db, item)
         await record_audit(db, actor, "restore_note", "note", item.id, f"从回收站恢复笔记「{item.title}」")
         await db.commit()
         await sync_item_embedding(db, actor.tenant_id, "note", item.id, build_note_texts(item))

@@ -77,6 +77,18 @@ from app.schemas.todos import (
     TodoUpdate,
 )
 from app.schemas.trash import TrashItemOut, TrashResourceType
+from app.schemas.wiki import (
+    LlmModelIn,
+    LlmModelTest,
+    LlmProvider,
+    LlmRemoteModelsRequest,
+    NotePatchRequest,
+    WikiCompileRequest,
+    WikiConfigUpdate,
+    WikiLintRequest,
+    WikiQueryRequest,
+    WikiSaveAnswerRequest,
+)
 from app.services import account as account_service
 from app.services import admin as admin_service
 from app.services import audit as audit_service
@@ -85,6 +97,7 @@ from app.services import files as files_service
 from app.services import friends as friends_service
 from app.services import invite_codes as invite_codes_service
 from app.services import knowledge as knowledge_service
+from app.services import llm as llm_service
 from app.services import mcp_keys as mcp_keys_service
 from app.services import memories as memories_service
 from app.services import note_shares as note_shares_service
@@ -93,6 +106,8 @@ from app.services import search as search_service
 from app.services import tasks as tasks_service
 from app.services import todos as todos_service
 from app.services import trash as trash_service
+from app.services import wiki_engine as wiki_engine_service
+from app.services import wiki_links as wiki_links_service
 from app.services.audit import ActorContext
 
 current_mcp_actor: ContextVar[ActorContext | None] = ContextVar("current_mcp_actor", default=None)
@@ -130,6 +145,8 @@ TOOL_REQUIRED_SCOPES: dict[str, str | tuple[str, ...]] = {
     "manage_subtask": ("todos:write", "tasks:write"),
     "query_knowledge": "knowledge:read",
     "manage_knowledge": "knowledge:write",
+    "query_wiki": "notes:read",
+    "manage_wiki": "notes:write",
     "get_memory_context": "memories:read",
     "list_memories": "memories:read",
     "manage_memory": "memories:write",
@@ -145,6 +162,7 @@ TOOL_REQUIRED_SCOPES: dict[str, str | tuple[str, ...]] = {
 
 RESOURCE_REQUIRED_SCOPES: dict[str, str] = {
     "meow://notes/tree": "notes:read",
+    "meow://wiki/schema": "notes:read",
     "meow://todos/today": "todos:read",
     "meow://tasks/board": "tasks:read",
     "meow://memories/long": "memories:read",
@@ -480,8 +498,11 @@ async def list_notes(
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_note(
     note_id: Annotated[str, Field(description="笔记 id")],
+    include_revisions: Annotated[
+        bool, Field(description="为 true 时一并返回最近的历史版本快照列表")
+    ] = False,
 ) -> dict[str, Any]:
-    """读取一篇笔记的完整 Markdown 正文、标签、version 及公开分享状态 share。附件用 list_files 查看。"""
+    """读取一篇笔记的完整 Markdown 正文、标签、version、双链与反向链接（links）、公开分享状态（share）及可选历史版本（revisions）。附件用 list_files 查看。"""
     actor = _require_actor("notes:read")
     async with _mcp_session() as db:
         note = await notes_service.get_note(db, actor.tenant_id, note_id)
@@ -490,29 +511,53 @@ async def get_note(
             if note.my_role == "owner"
             else None
         )
-        return {**_dump(note), "share": _dump(share) if share else None}
+        links = await wiki_links_service.get_note_links(db, actor.tenant_id, note_id)
+        result: dict[str, Any] = {
+            **_dump(note),
+            "share": _dump(share) if share else None,
+            "links": _dump(links),
+        }
+        if include_revisions:
+            revs = await notes_service.list_note_revisions(db, actor.tenant_id, note_id)
+            result["revisions"] = [_dump(r) for r in revs]
+        return result
 
 
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
 async def manage_note(
     action: Annotated[
-        Literal["create", "update", "delete", "restore", "share", "unshare"],
-        Field(description="create 需 title；其余需 note_id"),
+        Literal["create", "update", "patch", "restore_revision", "delete", "restore", "share", "unshare"],
+        Field(description="create 需 title；patch 需 old_text 做局部精准替换；restore_revision 需 revision_id；其余需 note_id"),
     ],
     note_id: Annotated[str | None, Field(description="笔记 id")] = None,
     title: Annotated[str | None, Field(description="标题")] = None,
     content: Annotated[
-        str | None, Field(description="完整 Markdown 正文；update 时会覆盖全文")
+        str | None, Field(description="完整 Markdown 正文；update 时会覆盖全文；支持 [[笔记标题]] 双链与 [[kb:文档id|标题]] 原文引用")
     ] = None,
     append_content: Annotated[
         str | None, Field(description="仅 update：追加到正文末尾，无需重传全文")
+    ] = None,
+    old_text: Annotated[
+        str | None, Field(description="仅 patch：原正文中需要被替换的精确片段（避免全文重写）")
+    ] = None,
+    new_text: Annotated[
+        str | None, Field(description="仅 patch：替换后的新内容，空字符串表示删除该片段")
+    ] = None,
+    replace_all: Annotated[
+        bool, Field(description="仅 patch：为 true 时替换所有匹配处，默认仅替换唯一匹配")
+    ] = False,
+    change_summary: Annotated[
+        str | None, Field(description="update / patch 可选：记录在版本历史中的修改说明")
+    ] = None,
+    revision_id: Annotated[
+        str | None, Field(description="仅 restore_revision：要恢复的历史版本 id，见 get_note(include_revisions=true)")
     ] = None,
     group_id: Annotated[str | None, Field(description="所属分组 id；\"\" 移回根目录")] = None,
     tags: Tags = None,
     is_pinned: Annotated[bool | None, Field(description="是否置顶")] = None,
     expected_version: Annotated[
         int | None,
-        Field(description="仅 update：get_note 返回的 version；他人已改动时报冲突而不覆盖"),
+        Field(description="仅 update / patch：get_note 返回的 version；他人已改动时报冲突而不覆盖"),
     ] = None,
     expires_in_days: Annotated[
         int | None, Field(description="仅 share：链接有效天数；0 为永久")
@@ -523,7 +568,7 @@ async def manage_note(
         bool, Field(description="仅 share：更换链接，旧链接失效")
     ] = False,
 ) -> dict[str, Any]:
-    """新建、编辑、追加、移动、删除、恢复笔记 note，或开启 / 关闭公开分享链接（share 对任何持链接者公开，返回 share_path）。只与指定好友共享请用 manage_collaborator。"""
+    """新建、编辑、局部精准替换（patch）、追加、恢复历史版本、移动、删除、恢复笔记 note，或开启 / 关闭公开分享链接。每次正文改写会自动保存版本快照并同步 [[双链]] 与 [[kb:id|标题]] 溯源索引。"""
     actor = _require_actor("notes:write")
     async with _mcp_session() as db:
         if action == "create":
@@ -541,6 +586,20 @@ async def manage_note(
             return _dump(note)
 
         note_id = _need(note_id, f"action='{action}' 必须提供 note_id")
+
+        if action == "patch":
+            req = NotePatchRequest(
+                old_text=_need(old_text, "action='patch' 必须提供 old_text"),
+                new_text=new_text or "",
+                replace_all=replace_all,
+                expected_version=expected_version,
+                change_summary=_clean(change_summary),
+            )
+            return _dump(await notes_service.patch_note(db, actor, note_id, req))
+
+        if action == "restore_revision":
+            rev_id = _need(revision_id, "action='restore_revision' 必须提供 revision_id")
+            return _dump(await notes_service.restore_note_revision(db, actor, note_id, rev_id))
 
         if action in ("share", "unshare"):
             data = (
@@ -569,7 +628,12 @@ async def manage_note(
             if group_id is not None:
                 fields["group_id"] = _clean(group_id)
             note = await notes_service.update_note(
-                db, actor, note_id, NoteUpdate(**fields), append_content=append_content
+                db,
+                actor,
+                note_id,
+                NoteUpdate(**fields),
+                append_content=append_content,
+                change_summary=_clean(change_summary),
             )
             return _dump(note)
 
@@ -1204,9 +1268,9 @@ def _dump_document(document: KnowledgeDocumentOut) -> dict[str, Any]:
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def query_knowledge(
     view: Annotated[
-        Literal["search", "bases", "documents", "read", "text"],
+        Literal["search", "bases", "documents", "read", "text", "citations"],
         Field(
-            description="search 按问题查找原文片段（需 query）；bases 列出知识库；documents 列出文档及处理状态；read 按顺序读取一篇文档（需 document_id）；text 读取文本文档的可编辑完整正文（需 document_id）"
+            description="search 按问题查找原文片段（需 query）；bases 列出知识库；documents 列出文档及处理状态；read 按顺序读取一篇文档（需 document_id）；text 读取文本文档的可编辑完整正文（需 document_id）；citations 查看引用了该文档的所有笔记/Wiki 词条（需 document_id）"
         ),
     ] = "search",
     query: Annotated[str | None, Field(description="仅 search：关键词或自然语言问题")] = None,
@@ -1264,6 +1328,13 @@ async def query_knowledge(
                     _need(doc_ref, "view='text' 必须提供 document_id"),
                 )
             )
+        if view == "citations":
+            items = await wiki_links_service.get_knowledge_doc_citations(
+                db,
+                actor,
+                _need(doc_ref, "view='citations' 必须提供 document_id"),
+            )
+            return {"items": [_dump(i) for i in items]}
         if view == "read":
             passages = await knowledge_service.read_passages(
                 db,
@@ -1421,6 +1492,107 @@ async def manage_knowledge(
 # ---------------------------------------------------------------------------
 # Memories
 # ---------------------------------------------------------------------------
+
+
+@mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def query_wiki(
+    view: Annotated[
+        Literal["config", "automation", "lint", "query"],
+        Field(
+            description="config 查看 Wiki 根目录与编纂规范 schema；automation 查看自动向量化与自动 LLM Wiki 开关和队列状态；lint 巡检断链/孤立页/未编译知识库文档（可选 use_llm=true 做语义矛盾检查）；query 基于内置大模型检索 Wiki 与知识库回答问题（需 question）"
+        ),
+    ] = "lint",
+    group_id: Annotated[str | None, Field(description="限定检查或检索的笔记分组 id；默认使用已配置的 Wiki 目录")] = None,
+    question: Annotated[str | None, Field(description="仅 query：要提问的自然语言问题")] = None,
+    use_llm: Annotated[bool, Field(description="仅 lint：为 true 时调用内置大模型扫描词条矛盾与缺失关联")] = False,
+) -> dict[str, Any]:
+    """查询 LLM Wiki 状态：读取编纂规范 schema、查看自动向量化与自动 Wiki 状态、执行图谱健康巡检 lint，或调用内置大模型进行带溯源引用的 Wiki 问答。"""
+    actor = _require_actor("notes:read")
+    async with _mcp_session() as db:
+        if view == "config":
+            return _dump(await wiki_engine_service.get_wiki_config(db, actor.tenant_id))
+        if view == "automation":
+            return _dump(await wiki_engine_service.get_automation_status(db, actor.tenant_id))
+        if view == "query":
+            return _dump(
+                await wiki_engine_service.query_wiki(
+                    db,
+                    actor,
+                    WikiQueryRequest(
+                        question=_need(question, "view='query' 必须提供 question"),
+                        group_id=_clean(group_id),
+                    ),
+                )
+            )
+        return _dump(
+            await wiki_engine_service.run_wiki_lint(
+                db,
+                actor,
+                WikiLintRequest(group_id=_clean(group_id), use_llm=use_llm),
+            )
+        )
+
+
+@mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
+async def manage_wiki(
+    action: Annotated[
+        Literal["update_config", "compile", "save_answer"],
+        Field(
+            description="update_config 修改 Wiki 目录或自定义规范；compile 调用内置大模型将指定知识库文档/原始笔记编译进 Wiki；save_answer 将问答总结沉淀为新 Wiki 词条"
+        ),
+    ],
+    wiki_group_id: Annotated[str | None, Field(description="目标 Wiki 笔记分组 id；update_config 时传 \"\" 取消指定")] = None,
+    custom_schema: Annotated[str | None, Field(description="仅 update_config：追加的自定义 Wiki 编纂规范")] = None,
+    auto_embedding: Annotated[bool | None, Field(description="仅 update_config：是否开启自动向量化")] = None,
+    auto_wiki_compile: Annotated[bool | None, Field(description="仅 update_config：是否开启自动逐步编译 LLM Wiki")] = None,
+    document_ids: Annotated[list[str] | None, Field(description="仅 compile：待编译的知识库文档 id 列表")] = None,
+    note_ids: Annotated[list[str] | None, Field(description="仅 compile：待编译的原始笔记 id 列表")] = None,
+    instruction: Annotated[str | None, Field(description="仅 compile：给大模型的额外整理要求")] = None,
+    title: Annotated[str | None, Field(description="仅 save_answer：新词条标题")] = None,
+    content: Annotated[str | None, Field(description="仅 save_answer：词条 Markdown 正文")] = None,
+    tags: Tags = None,
+) -> dict[str, Any]:
+    """维护 LLM Wiki：配置 Wiki 目录与规范、调用内置大模型一键编译资料进 Wiki，或把问答结果沉淀为常驻 Wiki 词条。若由外部 Agent 直接编纂，推荐配合 manage_note(create/patch) 与 meow://wiki/schema 资源。"""
+    actor = _require_actor("notes:write")
+    async with _mcp_session() as db:
+        if action == "update_config":
+            fields: dict[str, Any] = {}
+            if wiki_group_id is not None:
+                fields["wiki_group_id"] = _clean(wiki_group_id)
+            if custom_schema is not None:
+                fields["custom_schema"] = custom_schema
+            if auto_embedding is not None:
+                fields["auto_embedding"] = auto_embedding
+            if auto_wiki_compile is not None:
+                fields["auto_wiki_compile"] = auto_wiki_compile
+            return _dump(
+                await wiki_engine_service.update_wiki_config(db, actor, WikiConfigUpdate(**fields))
+            )
+        if action == "save_answer":
+            return _dump(
+                await wiki_engine_service.save_answer_to_wiki(
+                    db,
+                    actor,
+                    WikiSaveAnswerRequest(
+                        title=_need(title, "action='save_answer' 必须提供 title"),
+                        content=_need(content, "action='save_answer' 必须提供 content"),
+                        wiki_group_id=_clean(wiki_group_id),
+                        tags=tags or [],
+                    ),
+                )
+            )
+        return _dump(
+            await wiki_engine_service.compile_sources_to_wiki(
+                db,
+                actor,
+                WikiCompileRequest(
+                    document_ids=document_ids or [],
+                    note_ids=note_ids or [],
+                    wiki_group_id=_clean(wiki_group_id),
+                    instruction=_clean(instruction),
+                ),
+            )
+        )
 
 
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -2013,9 +2185,9 @@ async def _require_superadmin(db: AsyncSession, actor: ActorContext) -> None:
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def query_account(
     section: Annotated[
-        Literal["profile", "audit_logs", "embedding", "mcp_keys", "users", "invite_codes"],
+        Literal["profile", "audit_logs", "embedding", "llm", "mcp_keys", "users", "invite_codes"],
         Field(
-            description="profile 用户信息与存储用量；audit_logs 操作日志；embedding 语义检索的模型与索引进度；mcp_keys 已签发的 API Key；users 平台用户、invite_codes 注册邀请码及是否开放注册（仅超级管理员）"
+            description="profile 用户信息与存储用量；audit_logs 操作日志；embedding 语义检索模型；llm 内置对话大模型配置；mcp_keys 已签发的 API Key；users 平台用户、invite_codes 注册邀请码及是否开放注册（仅超级管理员）"
         ),
     ] = "profile",
     actor_type: Annotated[
@@ -2052,6 +2224,8 @@ async def query_account(
             )
         if section == "embedding":
             return _dump(await embedding_service.get_embedding_overview(db, actor.tenant_id))
+        if section == "llm":
+            return _dump(await llm_service.get_llm_overview(db, actor.tenant_id))
         if section == "mcp_keys":
             keys = await mcp_keys_service.list_mcp_keys(db, actor.tenant_id)
             # Raw keys stay out: reading one would hand over scopes this key does not have.
@@ -2078,6 +2252,12 @@ async def manage_account(
             "use_embedding_model",
             "test_embedding_model",
             "reindex_embedding",
+            "add_llm_model",
+            "update_llm_model",
+            "delete_llm_model",
+            "use_llm_model",
+            "test_llm_model",
+            "fetch_llm_models",
             "create_mcp_key",
             "delete_mcp_key",
             "create_invite_codes",
@@ -2102,12 +2282,12 @@ async def manage_account(
     embedding_model_id: Annotated[
         str | None,
         Field(
-            description="update / delete / restore / use_embedding_model 必填，见 query_account；use 时 \"\" 为关闭语义检索；test 时可省略以测试未保存的模型"
+            description="update / delete / restore / use_embedding_model（及 *_llm_model）必填；use 时 \"\" 为关闭；test 时可省略"
         ),
     ] = None,
     provider: Annotated[
-        EmbeddingProvider | None,
-        Field(description="*_embedding_model：openrouter；bailian 阿里云百炼；custom 其他 OpenAI 兼容接口"),
+        LlmProvider | None,
+        Field(description="*_embedding_model / *_llm_model：openrouter / openai / deepseek / bailian / custom"),
     ] = None,
     base_url: Annotated[
         str | None,
@@ -2226,6 +2406,68 @@ async def manage_account(
         if action == "reindex_embedding":
             return _dump(await embedding_service.reindex_tenant_embeddings(db, actor.tenant_id))
 
+        if action == "fetch_llm_models":
+            ref = _clean(embedding_model_id)
+            overview = await llm_service.get_llm_overview(db, actor.tenant_id)
+            saved = next((m for m in overview.models if m.id == ref), None)
+            same_provider = saved is not None and provider in (None, saved.provider)
+            resolved_provider = provider or (saved.provider if saved else None)
+            if not resolved_provider:
+                raise ToolError("action='fetch_llm_models' 必须提供 provider")
+            return _dump(
+                await llm_service.fetch_remote_llm_models(
+                    db,
+                    actor.tenant_id,
+                    LlmRemoteModelsRequest(
+                        model_id=ref,
+                        provider=resolved_provider,
+                        base_url=_clean(base_url) or (saved.base_url if same_provider else None),
+                        api_key=embedding_api_key,
+                    ),
+                )
+            )
+
+        if action.endswith("_llm_model"):
+            ref = _clean(embedding_model_id)
+            if action == "use_llm_model":
+                if embedding_model_id is None:
+                    raise ToolError("action='use_llm_model' 必须提供 embedding_model_id")
+                await llm_service.use_llm_model(db, actor, ref)
+                return _dump(await llm_service.get_llm_overview(db, actor.tenant_id))
+            if action not in ("add_llm_model", "test_llm_model"):
+                ref = _need(embedding_model_id, f"action='{action}' 必须提供 embedding_model_id")
+            if action == "delete_llm_model":
+                await llm_service.delete_llm_model(db, actor, ref)
+                return {"status": "deleted", "llm_model_id": ref}
+
+            overview = await llm_service.get_llm_overview(db, actor.tenant_id)
+            saved = next((m for m in overview.models if m.id == ref), None)
+            if action != "add_llm_model" and ref and saved is None:
+                raise ToolError("AI 大模型配置不存在")
+            same_provider = saved is not None and provider in (None, saved.provider)
+            fields = {
+                "provider": provider or (saved.provider if saved else None),
+                "base_url": _clean(base_url) or (saved.base_url if same_provider else None),
+                "api_key": embedding_api_key,
+                "model": _clean(model) or (saved.model if saved else None),
+                "temperature": saved.temperature if saved else None,
+                "top_p": saved.top_p if saved else None,
+                "max_tokens": saved.max_tokens if saved else None,
+                "timeout_seconds": saved.timeout_seconds if saved else None,
+            }
+            if not fields["provider"] or not fields["model"]:
+                raise ToolError(f"action='{action}' 必须提供 provider 和 model")
+            if action == "test_llm_model":
+                return _dump(
+                    await llm_service.test_llm_model(
+                        db, actor.tenant_id, LlmModelTest(**fields, model_id=ref)
+                    )
+                )
+            data = LlmModelIn(**fields)
+            if action == "add_llm_model":
+                return _dump(await llm_service.create_llm_model(db, actor, data))
+            return _dump(await llm_service.update_llm_model(db, actor, ref, data))
+
         if action == "create_mcp_key":
             requested = scopes or [s for s in VALID_MCP_SCOPES if actor.has_scope(s)]
             key = McpApiKeyCreate(
@@ -2300,6 +2542,15 @@ async def resource_notes_tree() -> str:
     async with _mcp_session() as db:
         tree = await notes_service.get_note_tree(db, actor.tenant_id)
         return json.dumps(tree.model_dump(mode="json"), ensure_ascii=False, indent=2)
+
+
+@mcp_server.resource("meow://wiki/schema")
+async def resource_wiki_schema() -> str:
+    """当前账户的 LLM Wiki 根目录、双链/溯源语法约定与自定义编纂规范。"""
+    actor = _require_actor("notes:read")
+    async with _mcp_session() as db:
+        cfg = await wiki_engine_service.get_wiki_config(db, actor.tenant_id)
+        return json.dumps(cfg.model_dump(mode="json"), ensure_ascii=False, indent=2)
 
 
 @mcp_server.resource("meow://todos/today")

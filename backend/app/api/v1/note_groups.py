@@ -14,10 +14,14 @@ router = APIRouter(prefix="/note-groups", tags=["note-groups"])
 
 @router.get("", response_model=list[NoteGroupOut])
 async def list_groups(
+    exclude_wiki: bool = Query(default=False),
+    wiki_only: bool = Query(default=False),
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> list[NoteGroupOut]:
-    return await notes_service.list_group_tree(db, actor.tenant_id)
+    return await notes_service.list_group_tree(
+        db, actor.tenant_id, exclude_wiki=exclude_wiki, wiki_only=wiki_only
+    )
 
 
 @router.post("", response_model=NoteGroupOut, status_code=status.HTTP_201_CREATED)

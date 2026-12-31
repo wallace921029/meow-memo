@@ -8,6 +8,7 @@ from sqlalchemy import (
     Boolean,
     Date,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -18,6 +19,7 @@ from sqlalchemy import (
     UniqueConstraint,
     false,
     text,
+    true,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -757,3 +759,126 @@ class FileAsset(Base):
     storage_key: Mapped[str] = mapped_column(String(512), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class NoteLink(Base):
+    """Directional wikilink from a Note to another Note or a KnowledgeDocument."""
+
+    __tablename__ = "note_links"
+    __table_args__ = (
+        Index("ix_note_links_tenant_source", "tenant_id", "source_note_id"),
+        Index("ix_note_links_tenant_target_note", "tenant_id", "target_note_id"),
+        Index("ix_note_links_tenant_target_kb", "tenant_id", "target_knowledge_doc_id"),
+        Index("ix_note_links_tenant_ref", "tenant_id", "target_type", "target_ref"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    source_note_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("notes.id", ondelete="CASCADE"), nullable=False
+    )
+    target_type: Mapped[str] = mapped_column(String(16), nullable=False)  # "note" | "knowledge"
+    target_note_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("notes.id", ondelete="SET NULL"), nullable=True
+    )
+    target_knowledge_doc_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("knowledge_documents.id", ondelete="SET NULL"), nullable=True
+    )
+    target_ref: Mapped[str] = mapped_column(String(255), nullable=False)
+    display_text: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    context_snippet: Mapped[str] = mapped_column(String(300), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class NoteRevision(Base):
+    """Automatic snapshot of a Note before updates so AI/human edits can be diffed and restored."""
+
+    __tablename__ = "note_revisions"
+    __table_args__ = (
+        Index("ix_note_revisions_note_created", "note_id", "created_at"),
+        Index("ix_note_revisions_tenant_note", "tenant_id", "note_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    note_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("notes.id", ondelete="CASCADE"), nullable=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    change_source: Mapped[str] = mapped_column(
+        String(16), default="human", nullable=False
+    )  # human | mcp | llm_wiki | restore
+    change_summary: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class LlmModel(Base):
+    """An OpenAI-compatible chat LLM model configured by an account. At most one is active."""
+
+    __tablename__ = "llm_models"
+    __table_args__ = (
+        Index(
+            "uq_llm_models_active",
+            "tenant_id",
+            unique=True,
+            sqlite_where=text("is_active"),
+            postgresql_where=text("is_active"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(24), nullable=False)  # openrouter | openai | deepseek | bailian | custom
+    base_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    api_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    model: Mapped[str] = mapped_column(String(255), nullable=False)
+    temperature: Mapped[float | None] = mapped_column(Float, nullable=True)
+    top_p: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WikiConfig(Base):
+    """Per-tenant LLM Wiki settings (root note folder and custom editorial schema)."""
+
+    __tablename__ = "wiki_configs"
+    __table_args__ = (UniqueConstraint("tenant_id", name="uq_wiki_configs_tenant"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    wiki_group_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("note_groups.id", ondelete="SET NULL"), nullable=True
+    )
+    custom_schema: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    auto_embedding: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=true(), nullable=False
+    )
+    auto_wiki_compile: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )

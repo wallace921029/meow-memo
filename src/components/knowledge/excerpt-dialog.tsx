@@ -6,14 +6,14 @@ import type { MemoryTier, Note } from "@/types/api";
 import { LinkedNotePicker } from "@/components/memories/linked-note-picker";
 import { Button } from "@/components/ui/button";
 import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  ResponsiveModal,
+  ResponsiveModalBody,
+  ResponsiveModalDescription,
+  ResponsiveModalFooter,
+  ResponsiveModalForm,
+  ResponsiveModalHeader,
+  ResponsiveModalTitle,
+} from "@/components/ui/responsive-modal";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -129,17 +129,21 @@ export function ExcerptDialog({
     (destination === "newNote" ? Boolean(title.trim()) : destination !== "note" || Boolean(noteId));
 
   return (
-    <Dialog open onOpenChange={(next) => !next && !saving && onClose()}>
-      <DialogContent className="rounded-2xl sm:max-w-lg">
-        <form onSubmit={(e) => void submit(e)} className="flex min-h-0 flex-col gap-4">
-          <DialogHeader>
-            <DialogTitle>{t("knowledge.excerpt")}</DialogTitle>
-            <DialogDescription className="truncate text-xs">
-              {t("knowledge.source")}
-              {label}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogBody className="space-y-4">
+    <ResponsiveModal
+      open
+      onOpenChange={(next) => !next && !saving && onClose()}
+      mobileVariant="sheet"
+      desktopClassName="sm:max-w-lg"
+    >
+      <ResponsiveModalForm onSubmit={(e) => void submit(e)}>
+        <ResponsiveModalHeader>
+          <ResponsiveModalTitle>{t("knowledge.excerpt")}</ResponsiveModalTitle>
+          <ResponsiveModalDescription className="truncate text-xs">
+            {t("knowledge.source")}
+            {label}
+          </ResponsiveModalDescription>
+        </ResponsiveModalHeader>
+        <ResponsiveModalBody className="space-y-4">
             <Choice
               values={DESTINATIONS}
               selected={destination}
@@ -208,23 +212,22 @@ export function ExcerptDialog({
                 className="max-h-40 rounded-xl bg-secondary text-sm"
               />
             </div>
-          </DialogBody>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              className="rounded-xl"
-              disabled={saving}
-              onClick={onClose}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button type="submit" className="rounded-xl" disabled={saving || !complete}>
-              {t(saving ? "common.saving" : "common.save")}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+        </ResponsiveModalBody>
+        <ResponsiveModalFooter>
+          <Button
+            type="button"
+            variant="outline"
+            className="rounded-xl"
+            disabled={saving}
+            onClick={onClose}
+          >
+            {t("common.cancel")}
+          </Button>
+          <Button type="submit" className="rounded-xl" disabled={saving || !complete}>
+            {t(saving ? "common.saving" : "common.save")}
+          </Button>
+        </ResponsiveModalFooter>
+      </ResponsiveModalForm>
+    </ResponsiveModal>
   );
 }

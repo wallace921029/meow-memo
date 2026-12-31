@@ -1,0 +1,251 @@
+import { useCallback, useEffect, useState } from "react";
+import { useNavigate } from "react-router";
+import { useTranslation } from "react-i18next";
+import { AlertCircle, Bot, LoaderCircle, RefreshCw, Sparkles, Zap } from "lucide-react";
+import { api, getApiError } from "@/lib/api";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Progress } from "@/components/ui/progress";
+import { Switch } from "@/components/ui/switch";
+import { toast } from "@/components/ui/toast";
+import { WikiWorkbenchDialog } from "@/components/wiki/wiki-workbench-dialog";
+import type { AutomationStatus } from "@/types/api";
+import { useSettingsData } from "./use-settings-data";
+
+export default function AutomationSettingsPage() {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const [statusData, setStatusData] = useState<AutomationStatus | null>(null);
+  const [savingKey, setSavingKey] = useState<"embedding" | "wiki" | null>(null);
+  const [wikiOpen, setWikiOpen] = useState(false);
+
+  const reload = useSettingsData("/wiki/automation", setStatusData);
+
+  const refresh = useCallback(async () => {
+    try {
+      await reload();
+    } catch {
+      // silent background poll
+    }
+  }, [reload]);
+
+  // Live poll while background gradual workers are actively processing items
+  const activeRunning = Boolean(statusData?.embedding_running || statusData?.wiki_running);
+  useEffect(() => {
+    if (!activeRunning) return;
+    const timer = window.setInterval(() => {
+      void refresh();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [activeRunning, refresh]);
+
+  const toggleSwitch = async (field: "auto_embedding" | "auto_wiki_compile", checked: boolean) => {
+    setSavingKey(field === "auto_embedding" ? "embedding" : "wiki");
+    try {
+      await api.put("/wiki/config", { [field]: checked });
+      toast.add({
+        title: checked ? t("automation.enabledToast") : t("automation.disabledToast"),
+        type: "success",
+      });
+      await reload();
+    } catch (err) {
+      toast.add({ title: getApiError(err), type: "error" });
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const embPct =
+    statusData && statusData.embedding_total_count > 0
+      ? Math.round((statusData.embedding_indexed_count / statusData.embedding_total_count) * 100)
+      : 0;
+
+  const wikiTotalDocs =
+    (statusData?.wiki_compiled_docs ?? 0) + (statusData?.wiki_uncompiled_docs ?? 0);
+  const wikiPct =
+    wikiTotalDocs > 0 ? Math.round(((statusData?.wiki_compiled_docs ?? 0) / wikiTotalDocs) * 100) : 0;
+
+  return (
+    <div className="space-y-5">
+      <div className="flex items-start justify-between gap-4 border-b border-border/60 pb-4">
+        <div>
+          <h2 className="flex items-center gap-2 text-base font-semibold">
+            <Zap className="size-4 text-primary" />
+            {t("automation.title")}
+          </h2>
+          <p className="mt-1 text-xs leading-5 text-muted-foreground">{t("automation.desc")}</p>
+        </div>
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          className="shrink-0 rounded-xl text-muted-foreground"
+          onClick={() => void refresh()}
+          aria-label={t("common.refresh")}
+        >
+          <RefreshCw className={`size-4 ${activeRunning ? "animate-spin text-primary" : ""}`} />
+        </Button>
+      </div>
+
+      {statusData && (
+        <div className="space-y-4">
+          {/* Card 1: Auto Embedding */}
+          <section className="space-y-3.5 rounded-2xl border border-border/70 bg-card/70 p-4 sm:p-5">
+            <div className="flex items-start justify-between gap-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Sparkles className="size-4 text-cyan-600 dark:text-cyan-400" />
+                  <h3 className="text-sm font-semibold">{t("automation.autoEmbeddingTitle")}</h3>
+                  {statusData.has_active_embedding && statusData.active_embedding_model ? (
+                    <Badge variant="secondary" className="rounded-md font-mono text-[10.5px]">
+                      {t("automation.modelActive", { model: statusData.active_embedding_model })}
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" className="rounded-md text-[10.5px] text-amber-600">
+                      {t("automation.modelMissing")}
+                    </Badge>
+                  )}
+                </div>
+                <p className="text-xs leading-5 text-muted-foreground">
+                  {t("automation.autoEmbeddingDesc")}
+                </p>
+              </div>
+              <Switch
+                checked={statusData.auto_embedding}
+                disabled={savingKey === "embedding"}
+                onCheckedChange={(checked) => void toggleSwitch("auto_embedding", checked)}
+                aria-label={t("automation.autoEmbeddingTitle")}
+              />
+            </div>
+
+            <div className="space-y-1.5 rounded-xl bg-secondary/50 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-foreground/85">
+                  {t("automation.embeddingProgress", {
+                    done: statusData.embedding_indexed_count,
+                    total: statusData.embedding_total_count,
+                  })}
+                </span>
+                {statusData.embedding_running && (
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-primary">
+                    <LoaderCircle className="size-3.5 animate-spin" />
+                    {t("automation.embeddingRunning")}
+                  </span>
+                )}
+              </div>
+              <Progress value={embPct} className="h-1.5" />
+            </div>
+
+            {(!statusData.has_active_embedding || !statusData.auto_embedding) && (
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 rounded-xl text-xs"
+                  onClick={() => navigate("/settings/embedding")}
+                >
+                  {statusData.has_active_embedding
+                    ? t("automation.manualEmbedding")
+                    : t("automation.goConfigureEmbedding")}
+                </Button>
+              </div>
+            )}
+          </section>
+
+          {/* Card 2: Auto LLM Wiki */}
+          <section className="space-y-3.5 rounded-2xl border border-border/70 bg-card/70 p-4 sm:p-5">
+            <div className="flex items-start justify-between gap-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Bot className="size-4 text-violet-600 dark:text-violet-400" />
+                  <h3 className="text-sm font-semibold">{t("automation.autoWikiTitle")}</h3>
+                  {statusData.has_active_llm && statusData.active_llm_model ? (
+                    <Badge variant="secondary" className="rounded-md font-mono text-[10.5px]">
+                      {t("automation.modelActive", { model: statusData.active_llm_model })}
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" className="rounded-md text-[10.5px] text-amber-600">
+                      {t("automation.modelMissing")}
+                    </Badge>
+                  )}
+                </div>
+                <p className="text-xs leading-5 text-muted-foreground">
+                  {t("automation.autoWikiDesc")}
+                </p>
+              </div>
+              <Switch
+                checked={statusData.auto_wiki_compile}
+                disabled={savingKey === "wiki"}
+                onCheckedChange={(checked) => void toggleSwitch("auto_wiki_compile", checked)}
+                aria-label={t("automation.autoWikiTitle")}
+              />
+            </div>
+
+            <div className="space-y-1.5 rounded-xl bg-secondary/50 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-foreground/85">
+                  {t("automation.wikiProgress", {
+                    done: statusData.wiki_compiled_docs,
+                    pending: statusData.wiki_uncompiled_docs,
+                  })}
+                </span>
+                {statusData.wiki_running && (
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-primary">
+                    <LoaderCircle className="size-3.5 animate-spin" />
+                    {statusData.wiki_current_item
+                      ? t("automation.wikiRunningItem", {
+                          title: statusData.wiki_current_item,
+                          remaining: statusData.wiki_queue_pending,
+                        })
+                      : t("automation.wikiRunningGeneric", {
+                          remaining: statusData.wiki_queue_pending,
+                        })}
+                  </span>
+                )}
+              </div>
+              <Progress value={wikiPct} className="h-1.5" />
+            </div>
+
+            {statusData.wiki_last_error && (
+              <div className="flex items-start gap-2 rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                <span className="break-all">{statusData.wiki_last_error}</span>
+              </div>
+            )}
+
+            {(!statusData.has_active_llm || !statusData.auto_wiki_compile) && (
+              <div className="flex flex-wrap gap-2">
+                {!statusData.has_active_llm ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-8 rounded-xl text-xs"
+                    onClick={() => navigate("/settings/llm")}
+                  >
+                    {t("automation.goConfigureLlm")}
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-8 rounded-xl text-xs"
+                    onClick={() => setWikiOpen(true)}
+                  >
+                    <Sparkles className="size-3.5" />
+                    {t("automation.manualWiki")}
+                  </Button>
+                )}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      <WikiWorkbenchDialog
+        open={wikiOpen}
+        onOpenChange={setWikiOpen}
+        initialTab="compile"
+        onWikiMutated={() => void refresh()}
+      />
+    </div>
+  );
+}

@@ -233,6 +233,18 @@
   --aurora-3-via: #38bdf8;
   --aurora-3-to: #93c5fd;
 }
+.aurora[data-theme="wiki"] {
+  --aurora-base: #eef4fa;
+  --aurora-1-from: #38bdf8;
+  --aurora-1-via: #0284c7;
+  --aurora-1-to: #6366f1;
+  --aurora-2-from: #818cf8;
+  --aurora-2-via: #67e8f9;
+  --aurora-2-to: #3b82f6;
+  --aurora-3-from: #0369a1;
+  --aurora-3-via: #2563eb;
+  --aurora-3-to: #a5b4fc;
+}
 .aurora[data-theme="knowledge"] {
   --aurora-base: #edf5f7;
   --aurora-1-from: #22d3ee;

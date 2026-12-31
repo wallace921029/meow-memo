@@ -12,7 +12,9 @@ from app.api.deps import get_current_actor
 from app.core.database import get_db
 from app.models.models import User
 from app.schemas.notes import NoteCreate, NoteOut, NoteSummaryOut, NoteTreeOut, NoteUpdate
+from app.schemas.wiki import NoteLinksOut, NotePatchRequest, NoteRevisionOut
 from app.services import notes as notes_service
+from app.services import wiki_links as wiki_links_service
 from app.services.audit import ActorContext
 from app.services.friends import resolve_note_group_access
 from app.services.storage import get_level_spec
@@ -32,6 +34,8 @@ async def list_notes(
     q: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    exclude_wiki: bool = Query(default=False),
+    wiki_only: bool = Query(default=False),
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> list[NoteSummaryOut]:
@@ -45,6 +49,8 @@ async def list_notes(
         q=q,
         limit=limit,
         offset=offset,
+        exclude_wiki=exclude_wiki,
+        wiki_only=wiki_only,
     )
 
 
@@ -164,6 +170,45 @@ async def update_note(
     db: AsyncSession = Depends(get_db),
 ) -> NoteOut:
     return await notes_service.update_note(db, actor, note_id, payload)
+
+
+@router.post("/{note_id}/patch", response_model=NoteOut)
+async def patch_note(
+    note_id: str,
+    payload: NotePatchRequest,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> NoteOut:
+    return await notes_service.patch_note(db, actor, note_id, payload)
+
+
+@router.get("/{note_id}/links", response_model=NoteLinksOut)
+async def get_note_links(
+    note_id: str,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> NoteLinksOut:
+    return await wiki_links_service.get_note_links(db, actor.tenant_id, note_id)
+
+
+@router.get("/{note_id}/revisions", response_model=list[NoteRevisionOut])
+async def list_note_revisions(
+    note_id: str,
+    limit: int = Query(default=30, ge=1, le=30),
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> list[NoteRevisionOut]:
+    return await notes_service.list_note_revisions(db, actor.tenant_id, note_id, limit=limit)
+
+
+@router.post("/{note_id}/revisions/{revision_id}/restore", response_model=NoteOut)
+async def restore_note_revision(
+    note_id: str,
+    revision_id: str,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> NoteOut:
+    return await notes_service.restore_note_revision(db, actor, note_id, revision_id)
 
 
 @router.delete("/{note_id}", status_code=status.HTTP_204_NO_CONTENT)

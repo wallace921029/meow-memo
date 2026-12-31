@@ -29,14 +29,13 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  ResponsiveModal,
+  ResponsiveModalBody,
+  ResponsiveModalDescription,
+  ResponsiveModalFooter,
+  ResponsiveModalHeader,
+  ResponsiveModalTitle,
+} from "@/components/ui/responsive-modal";
 import { useCopyText } from "@/hooks/use-copy-text";
 import type { McpApiKey, McpApiKeyCreated, McpScope } from "@/types/api";
 import { useSettingsData } from "./use-settings-data";
@@ -58,12 +57,12 @@ interface ScopeModuleGroup {
 const DEFAULT_SCOPES: McpScope[] = [
   "notes:read",
   "notes:write",
+  "knowledge:read",
+  "knowledge:write",
   "todos:read",
   "todos:write",
   "tasks:read",
   "tasks:write",
-  "knowledge:read",
-  "knowledge:write",
   "memories:read",
   "memories:write",
 ];
@@ -86,6 +85,15 @@ export default function McpPage() {
           ],
         },
         {
+          id: "knowledge",
+          label: t("settings.scopeModuleKnowledge"),
+          icon: Library,
+          scopes: [
+            { value: "knowledge:read", kind: "read", desc: t("settings.scopeKnowledgeRead") },
+            { value: "knowledge:write", kind: "write", desc: t("settings.scopeKnowledgeWrite") },
+          ],
+        },
+        {
           id: "todos",
           label: t("settings.scopeModuleTodos"),
           icon: CheckSquare,
@@ -101,15 +109,6 @@ export default function McpPage() {
           scopes: [
             { value: "tasks:read", kind: "read", desc: t("settings.scopeTasksRead") },
             { value: "tasks:write", kind: "write", desc: t("settings.scopeTasksWrite") },
-          ],
-        },
-        {
-          id: "knowledge",
-          label: t("settings.scopeModuleKnowledge"),
-          icon: Library,
-          scopes: [
-            { value: "knowledge:read", kind: "read", desc: t("settings.scopeKnowledgeRead") },
-            { value: "knowledge:write", kind: "write", desc: t("settings.scopeKnowledgeWrite") },
           ],
         },
         {
@@ -449,14 +448,19 @@ export default function McpPage() {
         )}
       </div>
 
-      {/* Create Key Dialog */}
-      <Dialog open={keyDialogOpen} onOpenChange={setKeyDialogOpen}>
-        <DialogContent className="rounded-2xl sm:max-w-xl">
-          <DialogHeader>
-            <DialogTitle>{t("settings.mcpDialogTitle")}</DialogTitle>
-            <DialogDescription>{t("settings.mcpDialogDesc")}</DialogDescription>
-          </DialogHeader>
-          <DialogBody className="space-y-4">
+      {/* Create Key Modal (Bottom Sheet on mobile, Dialog on desktop) */}
+      <ResponsiveModal
+        open={keyDialogOpen}
+        onOpenChange={setKeyDialogOpen}
+        mobileVariant="sheet"
+        desktopClassName="sm:max-w-xl"
+        mobileClassName="max-h-[92dvh]"
+      >
+        <ResponsiveModalHeader>
+          <ResponsiveModalTitle>{t("settings.mcpDialogTitle")}</ResponsiveModalTitle>
+          <ResponsiveModalDescription>{t("settings.mcpDialogDesc")}</ResponsiveModalDescription>
+        </ResponsiveModalHeader>
+        <ResponsiveModalBody className="space-y-4">
             <div className="space-y-1.5">
               <Label className="text-xs">{t("settings.mcpNameLabel")}</Label>
               <Input
@@ -610,21 +614,20 @@ export default function McpPage() {
                 className="h-9.5 rounded-xl bg-secondary"
               />
             </div>
-          </DialogBody>
-          <DialogFooter>
-            <Button variant="outline" className="rounded-xl" onClick={() => setKeyDialogOpen(false)}>
-              {t("common.cancel")}
-            </Button>
-            <Button
-              className="rounded-xl"
-              disabled={!newKeyName.trim() || newKeyScopes.length === 0}
-              onClick={() => void handleCreateKey()}
-            >
-              {t("settings.mcpCreateSubmit")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        </ResponsiveModalBody>
+        <ResponsiveModalFooter>
+          <Button variant="outline" className="rounded-xl" onClick={() => setKeyDialogOpen(false)}>
+            {t("common.cancel")}
+          </Button>
+          <Button
+            className="rounded-xl"
+            disabled={!newKeyName.trim() || newKeyScopes.length === 0}
+            onClick={() => void handleCreateKey()}
+          >
+            {t("settings.mcpCreateSubmit")}
+          </Button>
+        </ResponsiveModalFooter>
+      </ResponsiveModal>
 
       <ConfirmDialog
         open={Boolean(deleteKeyTarget)}
