@@ -1,4 +1,4 @@
-"""OpenAI-compatible Chat LLM model configuration and completion client."""
+"""Chat LLM model configuration and completion client."""
 
 from __future__ import annotations
 
@@ -30,20 +30,37 @@ from app.schemas.wiki import (
     LlmRemoteModelsResponse,
     LlmTestResponse,
 )
+from app.services import llm_protocols
 from app.services.audit import ActorContext, record_audit
 
 logger = logging.getLogger(__name__)
 
 MAX_LLM_MODELS = 20
 
-OPENAI_BASE_URL = "https://api.openai.com/v1"
-DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
-
 PROVIDER_BASE_URLS: dict[str, str] = {
     "openrouter": OPENROUTER_BASE_URL,
-    "openai": OPENAI_BASE_URL,
-    "deepseek": DEEPSEEK_BASE_URL,
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "zhipu": "https://open.bigmodel.cn/api/paas/v4",
+    "kimi": "https://api.moonshot.cn/v1",
+    "volcengine": "https://ark.cn-beijing.volces.com/api/v3",
 }
+
+# These search the web with the key of the model, whichever of their models it is.
+WEB_SEARCH_PROVIDERS: list[LlmProvider] = [
+    "openrouter",
+    "openai",
+    "anthropic",
+    "deepseek",
+    "zhipu",
+    "kimi",
+    "volcengine",
+]
+
+# Their models think before they answer, which counts as output, and many refuse a temperature.
+# So their own defaults apply, unless the user has set something.
+_OWN_DEFAULTS = frozenset({"openai", "anthropic", "zhipu", "kimi", "volcengine"})
 
 
 @dataclass(frozen=True)
@@ -52,6 +69,7 @@ class LlmTarget:
     api_key: str | None
     model: str
     public_only: bool
+    provider: str = "custom"
 
 
 @dataclass(frozen=True)
@@ -84,7 +102,7 @@ class LlmRequestError(HTTPException):
         self.provider_status = provider_status
 
 
-def _mask_key(raw: str | None) -> str | None:
+def mask_key(raw: str | None) -> str | None:
     if not raw:
         return None
     s = raw.strip()
@@ -117,7 +135,7 @@ def _to_out(row: LlmModel) -> LlmModelOut:
         provider=row.provider,  # type: ignore[arg-type]
         base_url=row.base_url,
         has_api_key=bool(row.api_key_encrypted),
-        api_key_hint=_mask_key(raw_key),
+        api_key_hint=mask_key(raw_key),
         model=row.model,
         temperature=row.temperature,
         top_p=row.top_p,
@@ -148,7 +166,9 @@ async def get_llm_overview(db: AsyncSession, tenant_id: str) -> LlmOverviewOut:
         .scalars()
         .all()
     )
-    return LlmOverviewOut(models=[_to_out(r) for r in rows])
+    return LlmOverviewOut(
+        models=[_to_out(r) for r in rows], web_search_providers=WEB_SEARCH_PROVIDERS
+    )
 
 
 async def get_active_llm_model(db: AsyncSession, tenant_id: str) -> LlmModel | None:
@@ -310,33 +330,32 @@ async def _request_completion(
     messages: list[dict[str, Any]],
     *,
     json_mode: bool = False,
-    temperature: float = 0.2,
+    temperature: float | None = 0.2,
     top_p: float | None = None,
-    max_tokens: int = 4096,
+    max_tokens: int | None = 4096,
     timeout_seconds: float = 120.0,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The message the model answered with, and the whole response."""
-    endpoint = f"{target.base_url.rstrip('/')}/chat/completions"
-    headers: dict[str, str] = {"Content-Type": "application/json"}
-    if target.api_key:
-        headers["Authorization"] = f"Bearer {target.api_key}"
-
-    body: dict[str, Any] = {
-        "model": target.model,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
+    path = llm_protocols.PATHS.get(target.provider, "/chat/completions")
+    endpoint = f"{target.base_url.rstrip('/')}{path}"
+    headers = {
+        "Content-Type": "application/json",
+        **llm_protocols.auth_headers(target.provider, target.api_key),
     }
-    if top_p is not None:
-        body["top_p"] = top_p
-    if json_mode:
-        body["response_format"] = {"type": "json_object"}
-    if tools:
-        body["tools"] = tools
-        if tool_choice:
-            body["tool_choice"] = tool_choice
+    body = llm_protocols.request_body(
+        target.provider,
+        target.model,
+        messages,
+        json_mode=json_mode,
+        temperature=temperature,
+        top_p=top_p,
+        max_tokens=max_tokens,
+        tools=tools,
+        tool_choice=tool_choice,
+    ) | (extra or {})
 
     req_url = endpoint
     extra_kwargs: dict[str, Any] = {}
@@ -353,9 +372,9 @@ async def _request_completion(
     try:
         async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
             resp = await client.post(req_url, headers=headers, json=body, **extra_kwargs)
-            # Some OpenAI-compatible servers reject response_format=json_object; retry without it
+            # Some models reject the JSON mode; retry without it
             if resp.status_code == 400 and json_mode:
-                body.pop("response_format", None)
+                body = llm_protocols.without_json_mode(body)
                 resp = await client.post(req_url, headers=headers, json=body, **extra_kwargs)
     except httpx.TimeoutException as exc:
         raise HTTPException(
@@ -384,10 +403,11 @@ async def _request_completion(
 
     try:
         data = resp.json()
-        message = data["choices"][0]["message"]
-        if not isinstance(message, dict):
-            raise TypeError("message is not an object")
-        return message, data
+        return llm_protocols.read_message(target.provider, data), data
+    except llm_protocols.ProtocolError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=f"大模型没有完成回答：{exc}"
+        ) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -441,13 +461,14 @@ async def test_llm_model(
         api_key=api_key,
         model=payload.model.strip(),
         public_only=public_only,
+        provider=payload.provider,
     )
     t0 = time.perf_counter()
     try:
         reply = await _call_chat_completions(
             target,
             [{"role": "user", "content": "请回复 OK 表示连通正常。"}],
-            temperature=0.0,
+            temperature=None if payload.provider in _OWN_DEFAULTS else 0.0,
             max_tokens=32,
             timeout_seconds=30.0,
         )
@@ -475,13 +496,24 @@ _NON_CHAT_MODEL_HINTS = (
     "cosyvoice",
     "sambert",
     "bge-",
+    "gpt-image",
+    "gpt-audio",
+    "-realtime",
+    "-transcribe",
+    "babbage-",
+    "davinci-",
+    "cogview",
+    "cogvideo",
+    "seedream",
+    "seedance",
+    "seededit",
 )
 
 
 async def fetch_remote_llm_models(
     db: AsyncSession, tenant_id: str, payload: LlmRemoteModelsRequest
 ) -> LlmRemoteModelsResponse:
-    """Fetch available chat models dynamically from the provider's OpenAI-compatible GET /models."""
+    """Fetch available chat models dynamically from the provider's GET /models."""
     base_url = _resolve_base_url(payload.provider, payload.base_url)
     api_key = (payload.api_key or "").strip() or None
 
@@ -505,9 +537,12 @@ async def fetch_remote_llm_models(
 
     public_only = payload.provider == "custom" and not await _is_superadmin(db, tenant_id)
     endpoint = f"{base_url.rstrip('/')}/models"
-    headers: dict[str, str] = {"Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    if payload.provider == "anthropic":
+        endpoint += "?limit=1000"
+    headers = {
+        "Accept": "application/json",
+        **llm_protocols.auth_headers(payload.provider, api_key),
+    }
 
     req_url = endpoint
     extra_kwargs: dict[str, Any] = {}
@@ -570,7 +605,8 @@ async def fetch_remote_llm_models(
             created = 0
         elif isinstance(entry, dict):
             mid = str(entry.get("id") or entry.get("name") or "").strip()
-            name = str(entry.get("name")).strip() if entry.get("name") and entry.get("name") != mid else None
+            label = str(entry.get("name") or entry.get("display_name") or "").strip()
+            name = label if label and label != mid else None
             owned_by = str(entry.get("owned_by")).strip() if entry.get("owned_by") else None
             raw_created = entry.get("created")
             created = int(raw_created) if isinstance(raw_created, (int, float)) else 0
@@ -596,7 +632,7 @@ async def fetch_remote_llm_models(
 
 async def _active_target(
     db: AsyncSession, tenant_id: str, *, temperature: float, max_tokens: int
-) -> tuple[LlmModel, LlmTarget, dict[str, Any]]:
+) -> tuple[LlmTarget, dict[str, Any]]:
     """The model in use, where to reach it, and its settings for a request."""
     row = await get_active_llm_model(db, tenant_id)
     if row is None:
@@ -609,14 +645,18 @@ async def _active_target(
         api_key=decrypt_secret(row.api_key_encrypted) if row.api_key_encrypted else None,
         model=row.model,
         public_only=row.provider == "custom" and not await _is_superadmin(db, tenant_id),
+        provider=row.provider,
     )
+    own_defaults = row.provider in _OWN_DEFAULTS
     options = {
-        "temperature": row.temperature if row.temperature is not None else temperature,
+        "temperature": row.temperature
+        if row.temperature is not None or own_defaults
+        else temperature,
         "top_p": row.top_p,
-        "max_tokens": row.max_tokens if row.max_tokens is not None else max_tokens,
+        "max_tokens": row.max_tokens if row.max_tokens is not None or own_defaults else max_tokens,
         "timeout_seconds": float(row.timeout_seconds) if row.timeout_seconds is not None else 120.0,
     }
-    return row, target, options
+    return target, options
 
 
 async def chat_completion(
@@ -628,14 +668,14 @@ async def chat_completion(
     temperature: float = 0.2,
     max_tokens: int = 4096,
 ) -> str:
-    _, target, options = await _active_target(
+    target, options = await _active_target(
         db, tenant_id, temperature=temperature, max_tokens=max_tokens
     )
     return await _call_chat_completions(target, messages, json_mode=json_mode, **options)
 
 
 # Models that reason expect to get their thoughts back together with their calls.
-_REPLY_FIELDS = ("content", "reasoning", "reasoning_content", "reasoning_details")
+_REPLY_FIELDS = ("content", "reasoning", "reasoning_content", "reasoning_details", "native")
 
 
 def _read_tool_calls(message: dict[str, Any]) -> list[ToolCall]:
@@ -672,7 +712,7 @@ async def chat_with_tools(
     max_tokens: int = 4096,
 ) -> ChatReply:
     """One turn of the model, which either answers or asks for tools."""
-    _, target, options = await _active_target(
+    target, options = await _active_target(
         db, tenant_id, temperature=temperature, max_tokens=max_tokens
     )
     # Nothing was written. Ends the transaction, so that none stays open during the request.
@@ -704,11 +744,6 @@ WEB_SEARCH_RESULTS = 5
 _LINK = re.compile(r"\[([^\[\]\n]{1,200})\]\((https?://[^\s()]+)\)")
 
 
-def supports_web_search(row: LlmModel | None) -> bool:
-    """Only OpenRouter searches the web for any of its models, with the key that is there."""
-    return row is not None and row.provider == "openrouter"
-
-
 def _read_web_sources(message: dict[str, Any], response: dict[str, Any]) -> list[WebSource]:
     sources: dict[str, WebSource] = {}
     for note in message.get("annotations") or []:
@@ -727,28 +762,10 @@ def _read_web_sources(message: dict[str, Any], response: dict[str, Any]) -> list
     return list(sources.values())
 
 
-async def search_web(db: AsyncSession, tenant_id: str, query: str) -> tuple[str, list[WebSource]]:
-    """What the web says about `query`, and the pages this comes from.
-
-    A request of its own, which holds nothing but the query: no notes leave with it.
-    """
-    row, target, options = await _active_target(db, tenant_id, temperature=0.2, max_tokens=2048)
-    if not supports_web_search(row):
-        raise HTTPException(status_code=400, detail="联网搜索目前只支持 OpenRouter 的模型")
-    await db.commit()
-    message, response = await _request_completion(
-        target,
-        [
-            {
-                "role": "system",
-                "content": (
-                    "你是联网搜索助手。先调用一次搜索工具，再用要点列出与查询直接相关的事实，"
-                    "每一点后面用 `[网页标题](网址)` 注明来源。没有搜到就说明没有搜到，不要凭记忆回答。"
-                ),
-            },
-            {"role": "user", "content": query},
-        ],
-        tools=[
+# What makes a model search, for the providers that search only within a chat request.
+_MODEL_SEARCH: dict[str, dict[str, Any]] = {
+    "openrouter": {
+        "tools": [
             {
                 "type": "openrouter:web_search",
                 "parameters": {
@@ -757,7 +774,42 @@ async def search_web(db: AsyncSession, tenant_id: str, query: str) -> tuple[str,
                     "max_total_results": WEB_SEARCH_RESULTS * 2,
                 },
             }
-        ],
-        **options,
-    )
+        ]
+    },
+    "openai": {"tools": [{"type": "web_search"}], "tool_choice": "required"},
+    # The version that every model supports.
+    "anthropic": {"tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 2}]},
+    "volcengine": {"extra": {"web_search_options": {}}},
+}
+MODEL_SEARCH_PROVIDERS = frozenset(_MODEL_SEARCH)
+_MAX_PAUSES = 3
+
+
+async def search_with_model(
+    db: AsyncSession, tenant_id: str, query: str
+) -> tuple[str, list[WebSource]]:
+    """What the web says about `query`, and the pages this comes from.
+
+    A request of its own, which holds nothing but the query: no notes leave with it.
+    """
+    target, options = await _active_target(db, tenant_id, temperature=0.2, max_tokens=2048)
+    await db.commit()
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": (
+                "你是联网搜索助手。先调用一次搜索工具，再用要点列出与查询直接相关的事实，"
+                "每一点后面用 `[网页标题](网址)` 注明来源。没有搜到就说明没有搜到，不要凭记忆回答。"
+            ),
+        },
+        {"role": "user", "content": query},
+    ]
+    for _ in range(_MAX_PAUSES):
+        message, response = await _request_completion(
+            target, messages, **_MODEL_SEARCH[target.provider], **options
+        )
+        # Anthropic may pause a long search. It goes on when it gets its message back.
+        if response.get("stop_reason") != "pause_turn":
+            break
+        messages.append(message)
     return _message_text(message), _read_web_sources(message, response)

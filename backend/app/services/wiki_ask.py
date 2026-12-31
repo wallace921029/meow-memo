@@ -32,7 +32,7 @@ from app.schemas.wiki import (
     WikiWebSourceOut,
 )
 from app.services import knowledge as knowledge_service
-from app.services import knowledge_worker, wiki_engine
+from app.services import knowledge_worker, web_search, wiki_engine
 from app.services import llm as llm_service
 from app.services import search as search_service
 from app.services import wiki_links as wiki_links_service
@@ -442,7 +442,7 @@ class _Library:
         if self._web_searches >= _MAX_WEB_SEARCHES:
             raise _ToolProblem("联网搜索次数已用完，请根据已有资料回答")
         self._web_searches += 1
-        summary, sources = await llm_service.search_web(self.db, self.tenant_id, query)
+        summary, sources = await web_search.search_web(self.db, self.tenant_id, query)
         if not sources:
             return _Found("没有搜到带来源的结果。", count=0)
         lines = []
@@ -450,10 +450,8 @@ class _Library:
             self._allow_page(source.url, source.title)
             excerpt = " ".join(source.excerpt.split())[:_WEB_EXCERPT_CHARS]
             lines.append(f"- [{source.title}]({source.url})\n  {excerpt}".rstrip())
-        return _Found(
-            f"以下内容来自公开网页。\n\n{summary[:_READ_CHARS]}\n\n网页：\n" + "\n".join(lines),
-            count=len(sources),
-        )
+        parts = ["以下内容来自公开网页。", summary[:_READ_CHARS], "网页：\n" + "\n".join(lines)]
+        return _Found("\n\n".join(part for part in parts if part), count=len(sources))
 
     async def read_web_page(self, url: str, start: int) -> _Found:
         try:
@@ -665,7 +663,7 @@ async def query_wiki(
     if payload.use_web and config.has_active_llm and not config.supports_web_search:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="联网搜索目前只支持 OpenRouter 的模型，请切换模型或关闭联网",
+            detail="当前大模型不带联网搜索，请先在「设置 → AI 大模型」中配置搜索服务，或关闭联网",
         )
     history = payload.history[-_MAX_HISTORY_TURNS:]
     asked = [turn.question for turn in history] + [question]

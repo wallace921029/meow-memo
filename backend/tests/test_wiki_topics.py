@@ -77,7 +77,7 @@ def model(monkeypatch):
 
 async def _account(client, username: str) -> dict[str, str]:
     headers, _ = await register_and_headers(client, username, f"{username}@example.com")
-    llm = {"provider": "openai", "api_key": "sk-test-key-12345678", "model": "m"}
+    llm = {"provider": "bailian", "api_key": "sk-test-key-12345678", "model": "m"}
     resp = await client.post("/api/v1/settings/llm/models", json=llm, headers=headers)
     assert resp.status_code == 201, resp.text
     return headers

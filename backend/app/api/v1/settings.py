@@ -20,6 +20,9 @@ from app.schemas.settings import (
     McpApiKeyCreatedOut,
     McpApiKeyOut,
     ReindexResponse,
+    WebSearchIn,
+    WebSearchOut,
+    WebSearchTestOut,
 )
 from app.schemas.wiki import (
     LlmActiveUpdate,
@@ -36,6 +39,7 @@ from app.services import embedding as embedding_service
 from app.services import embedding_queue
 from app.services import llm as llm_service
 from app.services import mcp_keys as mcp_keys_service
+from app.services import web_search as web_search_service
 from app.services.audit import ActorContext
 
 router = APIRouter(tags=["settings"])
@@ -195,6 +199,40 @@ async def fetch_remote_llm_models(
     db: AsyncSession = Depends(get_db),
 ) -> LlmRemoteModelsResponse:
     return await llm_service.fetch_remote_llm_models(db, actor.tenant_id, payload)
+
+
+@router.get("/settings/web-search", response_model=WebSearchOut)
+async def get_web_search(
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> WebSearchOut:
+    return await web_search_service.get_overview(db, actor.tenant_id)
+
+
+@router.put("/settings/web-search", response_model=WebSearchOut)
+async def save_web_search(
+    payload: WebSearchIn,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> WebSearchOut:
+    return await web_search_service.save_config(db, actor, payload)
+
+
+@router.delete("/settings/web-search", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_web_search(
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    await web_search_service.delete_config(db, actor)
+
+
+@router.post("/settings/web-search/test", response_model=WebSearchTestOut)
+async def test_web_search(
+    payload: WebSearchIn,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> WebSearchTestOut:
+    return await web_search_service.test_config(db, actor.tenant_id, payload)
 
 
 @router.get("/mcp-keys", response_model=list[McpApiKeyOut])

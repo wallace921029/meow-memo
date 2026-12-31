@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import {
   AlertCircle,
@@ -12,6 +12,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
+import { AutoHeight } from "@/components/ui/auto-height";
 import { Button } from "@/components/ui/button";
 import {
   ResponsiveModal,
@@ -31,6 +32,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/components/ui/toast";
 import type {
   LlmModelItem,
@@ -40,17 +42,25 @@ import type {
   LlmTestResponse,
 } from "@/types/api";
 import { BAILIAN_REGIONS, LLM_PROVIDER_IDS, LLM_PROVIDERS } from "./llm-providers";
+import { WebSearchBadge } from "./web-search-badge";
 
 const FIELD = "h-9.5 w-full rounded-xl bg-secondary";
 
 interface LlmModelDialogProps {
   open: boolean;
   model: LlmModelItem | null;
+  webSearchProviders: LlmProvider[];
   onOpenChange: (open: boolean) => void;
   onSaved: () => void;
 }
 
-export function LlmModelDialog({ open, model, onOpenChange, onSaved }: LlmModelDialogProps) {
+export function LlmModelDialog({
+  open,
+  model,
+  webSearchProviders,
+  onOpenChange,
+  onSaved,
+}: LlmModelDialogProps) {
   return (
     <ResponsiveModal
       open={open}
@@ -61,6 +71,7 @@ export function LlmModelDialog({ open, model, onOpenChange, onSaved }: LlmModelD
       <LlmModelForm
         key={model?.id ?? "new"}
         saved={model}
+        webSearchProviders={webSearchProviders}
         onClose={() => onOpenChange(false)}
         onSaved={onSaved}
       />
@@ -68,12 +79,36 @@ export function LlmModelDialog({ open, model, onOpenChange, onSaved }: LlmModelD
   );
 }
 
+/** Has the size of the list, so that nothing jumps when the models arrive. */
+function ModelListSkeleton() {
+  return (
+    <div
+      aria-hidden
+      className="mt-2 overflow-hidden rounded-xl border border-border/70 bg-secondary/45 animate-in fade-in-0 duration-300"
+    >
+      <div className="flex h-7.5 items-center border-b border-border/60 bg-background/60 px-2.5">
+        <Skeleton className="h-3 w-24 bg-foreground/12" />
+      </div>
+      <div className="h-44 space-y-3.5 overflow-hidden px-3.5 pt-3.5">
+        {["w-3/5", "w-2/5", "w-1/2", "w-3/4", "w-2/5"].map((width, index) => (
+          <div key={index} className="space-y-1.5">
+            <Skeleton className={`h-3 bg-foreground/12 ${width}`} />
+            <Skeleton className="h-2.5 w-1/3 bg-foreground/8" />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function LlmModelForm({
   saved,
+  webSearchProviders,
   onClose,
   onSaved,
 }: {
   saved: LlmModelItem | null;
+  webSearchProviders: LlmProvider[];
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -88,9 +123,14 @@ function LlmModelForm({
 
   // Dynamic /models discovery state
   const [remoteModels, setRemoteModels] = useState<LlmRemoteModelItem[]>([]);
-  const [fetchingModels, setFetchingModels] = useState(false);
+  // Starts with the placeholder if the list is fetched right away, see the effect below.
+  const [fetchingModels, setFetchingModels] = useState(
+    !saved || saved.provider === "openrouter" || saved.has_api_key,
+  );
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [modelSearch, setModelSearch] = useState("");
+  // A list that arrives after the provider was changed belongs to the former one.
+  const latestFetch = useRef(0);
 
   // Optional advanced parameters
   const [temperature, setTemperature] = useState(
@@ -123,20 +163,10 @@ function LlmModelForm({
     saved.provider === provider &&
     (baseUrl === undefined || baseUrl.replace(/\/+$/, "") === saved.base_url);
 
-  const providerLabel = (p: LlmProvider) => {
-    const map: Record<LlmProvider, string> = {
-      openrouter: t("llm.providerOpenrouter"),
-      openai: t("llm.providerOpenai"),
-      deepseek: t("llm.providerDeepseek"),
-      bailian: t("llm.providerBailian"),
-      custom: t("llm.providerCustom"),
-    };
-    return map[p];
-  };
-
   const fetchModels = useCallback(
     async (opts?: { silent?: boolean }) => {
       if (provider === "custom" && !customUrl.trim()) return;
+      const id = ++latestFetch.current;
       setFetchingModels(true);
       setFetchError(null);
       try {
@@ -146,6 +176,7 @@ function LlmModelForm({
           base_url: baseUrl || null,
           api_key: apiKey.trim() || null,
         });
+        if (id !== latestFetch.current) return;
         if (data.ok) {
           setRemoteModels(data.models);
           if (!data.models.length && !opts?.silent) {
@@ -155,9 +186,9 @@ function LlmModelForm({
           setFetchError(data.error || "Failed to fetch /models");
         }
       } catch (err) {
-        if (!opts?.silent) setFetchError(getApiError(err));
+        if (!opts?.silent && id === latestFetch.current) setFetchError(getApiError(err));
       } finally {
-        setFetchingModels(false);
+        if (id === latestFetch.current) setFetchingModels(false);
       }
     },
     [provider, baseUrl, customUrl, apiKey, saved?.id, t],
@@ -174,6 +205,8 @@ function LlmModelForm({
 
   const handleProviderChange = (next: LlmProvider) => {
     if (next === provider) return;
+    latestFetch.current += 1;
+    setFetchingModels(false);
     setProvider(next);
     setRemoteModels([]);
     setFetchError(null);
@@ -209,8 +242,8 @@ function LlmModelForm({
       base_url: baseUrl || null,
       api_key: apiKey.trim() || null,
       model: model.trim(),
-      temperature: parseNum(temperature),
-      top_p: parseNum(topP),
+      temperature: preset?.fixedSampling ? null : parseNum(temperature),
+      top_p: preset?.fixedSampling ? null : parseNum(topP),
       max_tokens: parseIntVal(maxTokens),
       timeout_seconds: parseIntVal(timeoutSeconds),
     };
@@ -280,16 +313,33 @@ function LlmModelForm({
           <Label className="text-xs">{t("llm.provider")}</Label>
           <Select value={provider} onValueChange={(v) => v && handleProviderChange(v as LlmProvider)}>
             <SelectTrigger className={FIELD}>
-              <SelectValue>{providerLabel(provider)}</SelectValue>
+              <SelectValue>
+                <span className="truncate">{t(`llm.providers.${provider}`)}</span>
+                <WebSearchBadge
+                  className="ml-auto"
+                  provider={provider}
+                  supported={webSearchProviders}
+                />
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               {LLM_PROVIDER_IDS.map((pid) => (
                 <SelectItem key={pid} value={pid}>
-                  {providerLabel(pid)}
+                  <span className="truncate">{t(`llm.providers.${pid}`)}</span>
+                  <WebSearchBadge
+                    className="ml-auto"
+                    provider={pid}
+                    supported={webSearchProviders}
+                  />
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
+          {preset?.searchNeedsActivation && (
+            <p className="text-[11px] leading-4 text-muted-foreground">
+              {t("llm.searchActivationHint")}
+            </p>
+          )}
         </div>
 
         {provider === "bailian" && (
@@ -355,88 +405,97 @@ function LlmModelForm({
           />
         </div>
 
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <Label className="text-xs">{t("llm.model")}</Label>
-            <button
-              type="button"
-              disabled={!canFetch}
-              onClick={() => void fetchModels()}
-              className="inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11.5px] font-medium text-primary transition-colors hover:bg-primary/10 disabled:opacity-45"
-            >
-              {fetchingModels ? (
-                <LoaderCircle className="size-3 animate-spin" />
-              ) : (
-                <RefreshCw className="size-3" />
-              )}
-              {fetchingModels ? t("llm.fetchingModels") : t("llm.fetchModels")}
-            </button>
-          </div>
-
-          <Input
-            className={FIELD}
-            placeholder={t("llm.modelPlaceholder")}
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            required
-          />
-
-          {fetchError && (
-            <p className="text-[11px] leading-4 text-destructive">{fetchError}</p>
-          )}
-
-          {remoteModels.length > 0 && (
-            <div className="overflow-hidden rounded-xl border border-border/70 bg-secondary/45">
-              <div className="flex items-center gap-2 border-b border-border/60 bg-background/60 px-2.5 py-1.5">
-                <Search className="size-3.5 shrink-0 text-muted-foreground" />
-                <input
-                  type="text"
-                  value={modelSearch}
-                  onChange={(e) => setModelSearch(e.target.value)}
-                  placeholder={t("llm.searchModelsPlaceholder")}
-                  className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground/70"
-                />
-                <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">
-                  {remoteModels.length}
-                </span>
-              </div>
-              <div className="max-h-44 overflow-y-auto overscroll-contain p-1">
-                {filteredModels.length === 0 ? (
-                  <p className="py-3 text-center text-[11.5px] text-muted-foreground">
-                    {t("llm.noMatchingModels")}
-                  </p>
+        <div>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <Label className="text-xs">{t("llm.model")}</Label>
+              <button
+                type="button"
+                disabled={!canFetch}
+                onClick={() => void fetchModels()}
+                className="inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11.5px] font-medium text-primary transition-colors hover:bg-primary/10 disabled:opacity-45"
+              >
+                {fetchingModels ? (
+                  <LoaderCircle className="size-3 animate-spin" />
                 ) : (
-                  filteredModels.map((item) => {
-                    const selected = model.trim() === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => setModel(item.id)}
-                        className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                          selected
-                            ? "bg-primary/12 text-primary"
-                            : "text-foreground/85 hover:bg-background/80"
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate font-mono text-[12px] font-medium">
-                            {item.id}
-                          </div>
-                          {item.name && (
-                            <div className="truncate text-[10.5px] text-muted-foreground">
-                              {item.name}
-                            </div>
-                          )}
-                        </div>
-                        {selected && <Check className="size-3.5 shrink-0 text-primary" />}
-                      </button>
-                    );
-                  })
+                  <RefreshCw className="size-3" />
                 )}
-              </div>
+                {fetchingModels ? t("llm.fetchingModels") : t("llm.fetchModels")}
+              </button>
             </div>
-          )}
+
+            <Input
+              className={FIELD}
+              placeholder={t("llm.modelPlaceholder")}
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              required
+            />
+
+            {fetchError && (
+              <p className="text-[11px] leading-4 text-destructive">{fetchError}</p>
+            )}
+          </div>
+          <AutoHeight>
+            {remoteModels.length > 0 ? (
+              <div
+                className={`mt-2 overflow-hidden rounded-xl border border-border/70 bg-secondary/45 transition-opacity duration-300 animate-in fade-in-0 ${
+                  fetchingModels ? "opacity-60" : ""
+                }`}
+              >
+                <div className="flex items-center gap-2 border-b border-border/60 bg-background/60 px-2.5 py-1.5">
+                  <Search className="size-3.5 shrink-0 text-muted-foreground" />
+                  <input
+                    type="text"
+                    value={modelSearch}
+                    onChange={(e) => setModelSearch(e.target.value)}
+                    placeholder={t("llm.searchModelsPlaceholder")}
+                    className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground/70"
+                  />
+                  <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">
+                    {remoteModels.length}
+                  </span>
+                </div>
+                <div className="max-h-44 overflow-y-auto overscroll-contain p-1">
+                  {filteredModels.length === 0 ? (
+                    <p className="py-3 text-center text-[11.5px] text-muted-foreground">
+                      {t("llm.noMatchingModels")}
+                    </p>
+                  ) : (
+                    filteredModels.map((item) => {
+                      const selected = model.trim() === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => setModel(item.id)}
+                          className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                            selected
+                              ? "bg-primary/12 text-primary"
+                              : "text-foreground/85 hover:bg-background/80"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-mono text-[12px] font-medium">
+                              {item.id}
+                            </div>
+                            {item.name && (
+                              <div className="truncate text-[10.5px] text-muted-foreground">
+                                {item.name}
+                              </div>
+                            )}
+                          </div>
+                          {selected && <Check className="size-3.5 shrink-0 text-primary" />}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            ) : (
+              fetchingModels && <ModelListSkeleton />
+            )}
+          </AutoHeight>
         </div>
 
         <div className="rounded-xl border border-border/60 bg-muted/25">
@@ -457,32 +516,36 @@ function LlmModelForm({
             <div className="space-y-3 border-t border-border/50 px-3 pt-3 pb-3.5">
               <p className="text-[11px] text-muted-foreground">{t("llm.advancedHint")}</p>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <Label className="text-[11.5px]">{t("llm.temperature")}</Label>
-                  <Input
-                    type="number"
-                    step="0.1"
-                    min="0"
-                    max="2"
-                    className={FIELD}
-                    placeholder={t("llm.temperaturePlaceholder")}
-                    value={temperature}
-                    onChange={(e) => setTemperature(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label className="text-[11.5px]">{t("llm.topP")}</Label>
-                  <Input
-                    type="number"
-                    step="0.05"
-                    min="0"
-                    max="1"
-                    className={FIELD}
-                    placeholder={t("llm.topPPlaceholder")}
-                    value={topP}
-                    onChange={(e) => setTopP(e.target.value)}
-                  />
-                </div>
+                {!preset?.fixedSampling && (
+                  <>
+                    <div className="space-y-1">
+                      <Label className="text-[11.5px]">{t("llm.temperature")}</Label>
+                      <Input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        max="2"
+                        className={FIELD}
+                        placeholder={preset?.ownDefaults ? "0–2" : t("llm.temperaturePlaceholder")}
+                        value={temperature}
+                        onChange={(e) => setTemperature(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11.5px]">{t("llm.topP")}</Label>
+                      <Input
+                        type="number"
+                        step="0.05"
+                        min="0"
+                        max="1"
+                        className={FIELD}
+                        placeholder={t("llm.topPPlaceholder")}
+                        value={topP}
+                        onChange={(e) => setTopP(e.target.value)}
+                      />
+                    </div>
+                  </>
+                )}
                 <div className="space-y-1">
                   <Label className="text-[11.5px]">{t("llm.maxTokens")}</Label>
                   <Input
@@ -491,7 +554,9 @@ function LlmModelForm({
                     min="128"
                     max="128000"
                     className={FIELD}
-                    placeholder={t("llm.maxTokensPlaceholder")}
+                    placeholder={
+                      preset?.ownDefaults ? t("llm.providerDefault") : t("llm.maxTokensPlaceholder")
+                    }
                     value={maxTokens}
                     onChange={(e) => setMaxTokens(e.target.value)}
                   />

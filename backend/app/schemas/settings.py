@@ -25,6 +25,7 @@ McpScope = Literal[
 
 
 EmbeddingProvider = Literal["openrouter", "bailian", "custom"]
+WebSearchProvider = Literal["tavily", "exa", "querit", "firecrawl"]
 
 
 class EmbeddingModelIn(BaseModel):
@@ -145,3 +146,23 @@ class AuditLogPageOut(BaseModel):
     limit: int
     offset: int
     has_more: bool
+
+
+class WebSearchIn(BaseModel):
+    provider: WebSearchProvider
+    api_key: str | None = Field(
+        default=None, max_length=512, description="Keeps the saved key of the same provider if empty."
+    )
+
+
+class WebSearchOut(BaseModel):
+    built_in: bool = Field(description="The provider of the model in use searches by itself.")
+    provider: WebSearchProvider | None = None
+    api_key_hint: str | None = None
+
+
+class WebSearchTestOut(BaseModel):
+    ok: bool
+    latency_ms: int
+    results: int = 0
+    error: str | None = None

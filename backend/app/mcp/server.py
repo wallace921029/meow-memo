@@ -58,6 +58,8 @@ from app.schemas.settings import (
     EmbeddingProvider,
     McpApiKeyCreate,
     McpScope,
+    WebSearchIn,
+    WebSearchProvider,
 )
 from app.schemas.tasks import (
     TaskColumnInput,
@@ -106,6 +108,7 @@ from app.services import search as search_service
 from app.services import tasks as tasks_service
 from app.services import todos as todos_service
 from app.services import trash as trash_service
+from app.services import web_search as web_search_service
 from app.services import wiki_ask as wiki_ask_service
 from app.services import wiki_engine as wiki_engine_service
 from app.services import wiki_links as wiki_links_service
@@ -2189,9 +2192,11 @@ async def _require_superadmin(db: AsyncSession, actor: ActorContext) -> None:
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def query_account(
     section: Annotated[
-        Literal["profile", "audit_logs", "embedding", "llm", "mcp_keys", "users", "invite_codes"],
+        Literal[
+            "profile", "audit_logs", "embedding", "llm", "web_search", "mcp_keys", "users", "invite_codes"
+        ],
         Field(
-            description="profile 用户信息与存储用量；audit_logs 操作日志；embedding 语义检索模型；llm 内置对话大模型配置；mcp_keys 已签发的 API Key；users 平台用户、invite_codes 注册邀请码及是否开放注册（仅超级管理员）"
+            description="profile 用户信息与存储用量；audit_logs 操作日志；embedding 语义检索模型；llm 内置对话大模型配置；web_search 联网搜索服务，built_in 表示当前大模型自带联网；mcp_keys 已签发的 API Key；users 平台用户、invite_codes 注册邀请码及是否开放注册（仅超级管理员）"
         ),
     ] = "profile",
     actor_type: Annotated[
@@ -2230,6 +2235,8 @@ async def query_account(
             return _dump(await embedding_service.get_embedding_overview(db, actor.tenant_id))
         if section == "llm":
             return _dump(await llm_service.get_llm_overview(db, actor.tenant_id))
+        if section == "web_search":
+            return _dump(await web_search_service.get_overview(db, actor.tenant_id))
         if section == "mcp_keys":
             keys = await mcp_keys_service.list_mcp_keys(db, actor.tenant_id)
             # Raw keys stay out: reading one would hand over scopes this key does not have.
@@ -2262,6 +2269,9 @@ async def manage_account(
             "use_llm_model",
             "test_llm_model",
             "fetch_llm_models",
+            "set_web_search",
+            "test_web_search",
+            "delete_web_search",
             "create_mcp_key",
             "delete_mcp_key",
             "create_invite_codes",
@@ -2290,8 +2300,10 @@ async def manage_account(
         ),
     ] = None,
     provider: Annotated[
-        LlmProvider | None,
-        Field(description="*_embedding_model / *_llm_model：openrouter / openai / deepseek / bailian / custom"),
+        Literal[LlmProvider, WebSearchProvider] | None,
+        Field(
+            description="*_embedding_model / *_llm_model：openrouter / openai / anthropic / deepseek / zhipu / kimi / volcengine / bailian / custom（*_embedding_model 仅 openrouter / bailian / custom）；set / test_web_search：tavily / exa / querit / firecrawl"
+        ),
     ] = None,
     base_url: Annotated[
         str | None,
@@ -2301,7 +2313,9 @@ async def manage_account(
     ] = None,
     embedding_api_key: Annotated[
         str | None,
-        Field(description="*_embedding_model：服务商密钥；更新时省略则沿用，更换服务商或地址时必填"),
+        Field(
+            description="*_embedding_model / *_llm_model / set 与 test_web_search：服务商密钥；更新时省略则沿用，更换服务商或地址时必填"
+        ),
     ] = None,
     model: Annotated[
         str | None,
@@ -2430,6 +2444,17 @@ async def manage_account(
                     ),
                 )
             )
+
+        if action == "delete_web_search":
+            await web_search_service.delete_config(db, actor)
+            return {"status": "deleted"}
+        if action in ("set_web_search", "test_web_search"):
+            if provider not in get_args(WebSearchProvider):
+                raise ToolError(f"action='{action}' 必须提供 provider：tavily / exa / querit / firecrawl")
+            data = WebSearchIn(provider=provider, api_key=embedding_api_key)
+            if action == "test_web_search":
+                return _dump(await web_search_service.test_config(db, actor.tenant_id, data))
+            return _dump(await web_search_service.save_config(db, actor, data))
 
         if action.endswith("_llm_model"):
             ref = _clean(embedding_model_id)

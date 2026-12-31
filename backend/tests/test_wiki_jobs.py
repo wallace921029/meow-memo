@@ -51,7 +51,7 @@ async def model(monkeypatch):
 @pytest_asyncio.fixture
 async def account(client, model):
     headers, _ = await register_and_headers(client, "auto", "auto@example.com")
-    llm = {"provider": "openai", "api_key": "sk-test-key-12345678", "model": "m"}
+    llm = {"provider": "bailian", "api_key": "sk-test-key-12345678", "model": "m"}
     resp = await client.post("/api/v1/settings/llm/models", json=llm, headers=headers)
     assert resp.status_code == 201, resp.text
     async with database.AsyncSessionLocal() as db:

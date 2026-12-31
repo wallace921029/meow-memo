@@ -345,16 +345,6 @@ async def test_links_are_only_trusted_after_a_search():
     assert llm_service._read_web_sources(message, usage) == [llm_service.WebSource(SITE, "甲")]
 
 
-async def test_the_web_needs_openrouter(client, monkeypatch):
-    headers = await _account(client, "deepseek", provider="deepseek")
-    provider = Provider(monkeypatch)
-    config = (await client.get("/api/v1/wiki/config", headers=headers)).json()
-    assert config["supports_web_search"] is False
-    resp = await client.post(QUERY, json={"question": "水温", "use_web": True}, headers=headers)
-    assert resp.status_code == 400 and "OpenRouter" in resp.json()["detail"]
-    assert not provider.requests
-
-
 async def _events(client, headers, **body) -> list[dict]:
     resp = await client.post(f"{QUERY}/stream", json=body, headers=headers)
     assert resp.status_code == 200

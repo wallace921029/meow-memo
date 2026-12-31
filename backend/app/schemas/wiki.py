@@ -5,7 +5,17 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-LlmProvider = Literal["openrouter", "openai", "deepseek", "bailian", "custom"]
+LlmProvider = Literal[
+    "openrouter",
+    "openai",
+    "anthropic",
+    "deepseek",
+    "zhipu",
+    "kimi",
+    "volcengine",
+    "bailian",
+    "custom",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +144,9 @@ class LlmActiveUpdate(BaseModel):
 
 class LlmOverviewOut(BaseModel):
     models: list[LlmModelOut] = Field(default_factory=list)
+    web_search_providers: list[LlmProvider] = Field(
+        default_factory=list, description="Search the web with the key of the model."
+    )
 
 
 class LlmTestResponse(BaseModel):

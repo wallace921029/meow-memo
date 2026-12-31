@@ -839,7 +839,7 @@ class LlmModel(Base):
     tenant_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
-    provider: Mapped[str] = mapped_column(String(24), nullable=False)  # openrouter | openai | deepseek | bailian | custom
+    provider: Mapped[str] = mapped_column(String(24), nullable=False)  # openrouter | deepseek | bailian | custom
     base_url: Mapped[str] = mapped_column(String(512), nullable=False)
     api_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     model: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -856,6 +856,24 @@ class LlmModel(Base):
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WebSearchConfig(Base):
+    """The service that searches the web if the provider of the model does not."""
+
+    __tablename__ = "web_search_configs"
+    __table_args__ = (UniqueConstraint("tenant_id", name="uq_web_search_configs_tenant"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(24), nullable=False)  # tavily | exa | querit | firecrawl
+    api_key_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
 
 
 class WikiConfig(Base):

@@ -32,7 +32,7 @@ export function useWikiAsk() {
   useEffect(() => () => running.current?.abort(), []);
 
   /** False if there is no answer, so that the question can be changed or sent again. */
-  const ask = async (question: string): Promise<boolean> => {
+  const ask = async (question: string, web: boolean): Promise<boolean> => {
     if (running.current) return false;
     const controller = new AbortController();
     running.current = controller;
@@ -48,7 +48,7 @@ export function useWikiAsk() {
     draft.current = "";
     try {
       const result = await askWiki(
-        { question, history, use_web: useWeb },
+        { question, history, use_web: web },
         {
           signal: controller.signal,
           onStep: (step) =>

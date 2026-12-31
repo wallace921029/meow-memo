@@ -859,7 +859,16 @@ export interface NoteRevisionItem {
   created_at: string;
 }
 
-export type LlmProvider = "openrouter" | "openai" | "deepseek" | "bailian" | "custom";
+export type LlmProvider =
+  | "openrouter"
+  | "openai"
+  | "anthropic"
+  | "deepseek"
+  | "zhipu"
+  | "kimi"
+  | "volcengine"
+  | "bailian"
+  | "custom";
 
 export interface LlmModelItem {
   id: string;
@@ -880,6 +889,8 @@ export interface LlmModelItem {
 
 export interface LlmOverview {
   models: LlmModelItem[];
+  /** These search the web with the key of the model. */
+  web_search_providers: LlmProvider[];
 }
 
 export interface LlmTestResponse {
@@ -898,6 +909,22 @@ export interface LlmRemoteModelItem {
 export interface LlmRemoteModelsResponse {
   ok: boolean;
   models: LlmRemoteModelItem[];
+  error: string | null;
+}
+
+export type WebSearchProvider = "tavily" | "exa" | "querit" | "firecrawl";
+
+export interface WebSearchSettings {
+  /** The provider of the model in use searches by itself. */
+  built_in: boolean;
+  provider: WebSearchProvider | null;
+  api_key_hint: string | null;
+}
+
+export interface WebSearchTestResult {
+  ok: boolean;
+  latency_ms: number;
+  results: number;
   error: string | null;
 }
 

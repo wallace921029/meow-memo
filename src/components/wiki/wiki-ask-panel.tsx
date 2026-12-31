@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
+import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { useStableHandlers } from "@/hooks/use-stable-handlers";
 import type { WikiAsk, WikiAskTurn } from "@/hooks/use-wiki-ask";
@@ -76,8 +77,6 @@ export function WikiAskPanel({ ask, config, autoFocus, ...actions }: WikiAskPane
     shownId.current = lastId;
   }, [lastId, ask.turns.length]);
 
-  const canSearchWeb = Boolean(config?.supports_web_search);
-
   return (
     <div className="space-y-4">
       {ask.turns.map((turn, index) => {
@@ -89,42 +88,23 @@ export function WikiAskPanel({ ask, config, autoFocus, ...actions }: WikiAskPane
         );
       })}
 
-      <div className="space-y-2">
-        <AskInput ask={ask} enabled={Boolean(config?.has_active_llm)} autoFocus={autoFocus} />
-
-        <div className="flex items-center gap-2">
-          <SimpleTooltip content={t(canSearchWeb ? "wiki.webHint" : "wiki.webUnsupported")}>
-            <button
-              type="button"
-              aria-pressed={ask.useWeb && canSearchWeb}
-              // Not `disabled`, or the reason in the tooltip could not be read.
-              aria-disabled={!canSearchWeb || ask.asking}
-              onClick={() => canSearchWeb && !ask.asking && ask.setUseWeb(!ask.useWeb)}
-              className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
-                ask.useWeb && canSearchWeb
-                  ? "border-primary/40 bg-primary/10 text-primary"
-                  : "border-border/70 text-muted-foreground hover:bg-muted/60",
-                !canSearchWeb && "cursor-not-allowed opacity-50 hover:bg-transparent",
-              )}
-            >
-              <Globe className="size-3.5" />
-              {t("wiki.useWeb")}
-            </button>
-          </SimpleTooltip>
-          {ask.turns.length > 0 && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="ml-auto h-8 rounded-xl text-xs text-muted-foreground"
-              onClick={ask.reset}
-            >
-              <MessageSquarePlus className="size-3.5" />
-              {t("wiki.newConversation")}
-            </Button>
-          )}
-        </div>
-      </div>
+      <AskInput
+        ask={ask}
+        enabled={Boolean(config?.has_active_llm)}
+        canSearchWeb={Boolean(config?.supports_web_search)}
+        autoFocus={autoFocus}
+      />
+      {ask.turns.length > 0 && (
+        <Button
+          size="sm"
+          variant="ghost"
+          className="-mt-2 ml-auto flex h-8 rounded-xl text-xs text-muted-foreground"
+          onClick={ask.reset}
+        >
+          <MessageSquarePlus className="size-3.5" />
+          {t("wiki.newConversation")}
+        </Button>
+      )}
     </div>
   );
 }
@@ -132,14 +112,17 @@ export function WikiAskPanel({ ask, config, autoFocus, ...actions }: WikiAskPane
 function AskInput({
   ask,
   enabled,
+  canSearchWeb,
   autoFocus,
 }: {
   ask: WikiAsk;
   enabled: boolean;
+  canSearchWeb: boolean;
   autoFocus?: boolean;
 }) {
   const { t } = useTranslation();
   const [text, setText] = useState(ask.readDraft);
+  const webOn = ask.useWeb && canSearchWeb;
   const canAsk = enabled && !ask.asking && Boolean(text.trim());
 
   const change = (value: string) => {
@@ -150,27 +133,54 @@ function AskInput({
     if (!canAsk) return;
     const question = text.trim();
     setText("");
-    if (!(await ask.ask(question))) setText((prev) => prev || question);
+    if (!(await ask.ask(question, webOn))) setText((prev) => prev || question);
   };
 
   return (
     <div className="flex gap-2">
-      <Input
-        autoFocus={autoFocus}
-        className="h-10.5 min-w-0 flex-1 rounded-2xl bg-background/85 text-sm"
-        placeholder={t(ask.turns.length ? "wiki.followUpPlaceholder" : "wiki.queryPlaceholder")}
-        aria-label={t("wiki.queryAction")}
-        maxLength={2000}
-        value={text}
-        onChange={(e) => change(e.target.value)}
-        onKeyDown={(e) => {
-          // Enter also picks a word of a Chinese input method.
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-            e.preventDefault();
-            void submit();
-          }
-        }}
-      />
+      <div className="relative min-w-0 flex-1">
+        <Input
+          autoFocus={autoFocus}
+          className={cn(
+            "h-10.5 rounded-2xl bg-background/85 text-sm",
+            canSearchWeb && "pr-11 sm:pr-19",
+          )}
+          placeholder={t(ask.turns.length ? "wiki.followUpPlaceholder" : "wiki.queryPlaceholder")}
+          aria-label={t("wiki.queryAction")}
+          maxLength={2000}
+          value={text}
+          onChange={(e) => change(e.target.value)}
+          onKeyDown={(e) => {
+            // Enter also picks a word of a Chinese input method.
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              void submit();
+            }
+          }}
+        />
+        {canSearchWeb && (
+          <SimpleTooltip content={t("wiki.webHint")}>
+            <label
+              className={cn(
+                // On a phone the icon alone is the switch, with a background while it is on.
+                "absolute inset-y-1 right-1 flex w-9 cursor-pointer items-center justify-center gap-1.5 rounded-xl text-muted-foreground transition-colors sm:inset-y-0 sm:right-3 sm:w-auto sm:bg-transparent",
+                "max-sm:has-focus-visible:ring-3 max-sm:has-focus-visible:ring-ring/50",
+                webOn && "bg-primary/15 text-primary",
+              )}
+            >
+              <Globe className="size-4" />
+              <Switch
+                size="sm"
+                className="max-sm:pointer-events-none max-sm:absolute max-sm:opacity-0"
+                aria-label={t("wiki.useWeb")}
+                checked={webOn}
+                disabled={ask.asking}
+                onCheckedChange={ask.setUseWeb}
+              />
+            </label>
+          </SimpleTooltip>
+        )}
+      </div>
       {ask.asking ? (
         <Button
           variant="outline"

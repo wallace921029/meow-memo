@@ -4,6 +4,8 @@ import dayjs from "dayjs";
 import { Bot, Check, Pencil, Plus, Power, Trash2 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
 import { LlmModelDialog } from "@/components/settings/llm-model-dialog";
+import { WebSearchBadge } from "@/components/settings/web-search-badge";
+import { WebSearchSection } from "@/components/settings/web-search-section";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -110,8 +112,12 @@ export default function LlmSettingsPage() {
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="truncate font-mono text-sm font-semibold">{item.model}</span>
                   <Badge variant="secondary" className="rounded-md text-[10.5px]">
-                    {item.provider}
+                    {t(`llm.providers.${item.provider}`)}
                   </Badge>
+                  <WebSearchBadge
+                    provider={item.provider}
+                    supported={overview?.web_search_providers ?? []}
+                  />
                   {item.is_active && (
                     <Badge className="rounded-md bg-primary/15 text-[10.5px] text-primary hover:bg-primary/15">
                       <Check className="mr-1 size-3" />
@@ -209,9 +215,14 @@ export default function LlmSettingsPage() {
         </div>
       )}
 
+      {overview && (
+        <WebSearchSection activeModel={models.find((item) => item.is_active) ?? null} />
+      )}
+
       <LlmModelDialog
         open={dialogOpen}
         model={editing}
+        webSearchProviders={overview?.web_search_providers ?? []}
         onOpenChange={setDialogOpen}
         onSaved={() => void refresh()}
       />

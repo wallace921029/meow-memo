@@ -146,7 +146,7 @@ async def test_llm_config_and_wiki_compile_query_lint_and_mcp(client, monkeypatc
     llm_res = await client.post(
         "/api/v1/settings/llm/models",
         json={
-            "provider": "openai",
+            "provider": "bailian",
             "api_key": "sk-test-key-12345678",
             "model": "gpt-4.1-mini",
         },
@@ -380,7 +380,7 @@ async def _setup_wiki(client, monkeypatch, username: str, *, embedding: bool = T
 
     monkeypatch.setattr(llm_service, "chat_completion", complete)
     monkeypatch.setattr(llm_service, "chat_with_tools", answer)
-    llm = {"provider": "openai", "api_key": "sk-test-key-12345678", "model": "m"}
+    llm = {"provider": "bailian", "api_key": "sk-test-key-12345678", "model": "m"}
     resp = await client.post("/api/v1/settings/llm/models", json=llm, headers=headers)
     assert resp.status_code == 201, resp.text
     if embedding:

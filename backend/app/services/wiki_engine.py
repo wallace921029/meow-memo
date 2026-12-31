@@ -36,7 +36,7 @@ from app.services import embedding as embedding_service
 from app.services import embedding_queue
 from app.services import llm as llm_service
 from app.services import notes as notes_service
-from app.services import wiki_jobs
+from app.services import web_search, wiki_jobs
 from app.services import wiki_links as wiki_links_service
 from app.services import wiki_topics
 from app.services.audit import ActorContext, record_audit
@@ -130,7 +130,7 @@ async def get_wiki_config(db: AsyncSession, tenant_id: str) -> WikiConfigOut:
         auto_wiki_organize=bool(cfg.auto_wiki_organize) if cfg is not None else False,
         has_active_llm=(active_llm is not None),
         active_llm_model=active_llm.model if active_llm else None,
-        supports_web_search=llm_service.supports_web_search(active_llm),
+        supports_web_search=await web_search.is_available(db, tenant_id, active_llm),
     )
 
 
