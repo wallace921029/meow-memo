@@ -17,6 +17,7 @@ from app.schemas.files import (
 )
 from app.services import files as file_service
 from app.services import mcp_keys as mcp_keys_service
+from app.services import note_ranges
 from app.services.audit import ActorContext
 
 router = APIRouter(prefix="/files", tags=["files"])
@@ -61,8 +62,14 @@ async def upload_file_by_ticket(ticket: str, db: Database, file: UploadFile) -> 
     claims = decode_upload_ticket(ticket)
     # Resolving the key again makes a deleted or expired key invalidate its links at once.
     actor = await mcp_keys_service.get_key_actor(db, claims["key_id"]) if claims else None
-    if claims is None or actor is None or not actor.has_scope(f"{claims['resource_type']}s:write"):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="上传链接无效或已过期")
+    invalid = HTTPException(status.HTTP_401_UNAUTHORIZED, detail="上传链接无效或已过期")
+    if claims is None or actor is None:
+        raise invalid
+    if claims["resource_type"] == "note":
+        # The note may have been moved into or out of the Wiki since.
+        await note_ranges.check_note(db, actor, claims["resource_id"], "write")
+    elif not actor.has_scope(f"{claims['resource_type']}s:write"):
+        raise invalid
     return await file_service.upload_file_asset(
         db,
         actor,

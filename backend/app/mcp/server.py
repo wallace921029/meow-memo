@@ -17,6 +17,7 @@ from mcp.types import Resource as MCPResource
 from mcp.types import Tool as MCPTool
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -24,7 +25,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core import database
 from app.core.security import VALID_MCP_SCOPES, create_upload_ticket
-from app.models.models import FileAsset, User
+from app.models.models import FileAsset, Note, User
 from app.schemas.auth import AdminUserLevelUpdate, PasswordChangeRequest, ProfileUpdateRequest
 from app.schemas.files import FileAssetOut, FileCategory, FileResourceType
 from app.schemas.friends import (
@@ -50,7 +51,7 @@ from app.schemas.knowledge import (
 )
 from app.schemas.memories import MemoryCreate, MemoryOut, MemoryPromoteRequest, MemoryUpdate
 from app.schemas.note_shares import NoteShareUpdate
-from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteGroupUpdate, NoteUpdate
+from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteGroupUpdate, NoteOut, NoteUpdate
 from app.schemas.search import SearchRequest
 from app.schemas.settings import (
     EmbeddingModelIn,
@@ -85,12 +86,11 @@ from app.schemas.wiki import (
     LlmModelTest,
     LlmProvider,
     LlmRemoteModelsRequest,
+    NoteLinksOut,
     NotePatchRequest,
-    WikiCompileRequest,
     WikiConfigUpdate,
+    WikiEntryCreate,
     WikiLintRequest,
-    WikiQueryRequest,
-    WikiSaveAnswerRequest,
 )
 from app.services import account as account_service
 from app.services import admin as admin_service
@@ -103,6 +103,7 @@ from app.services import knowledge as knowledge_service
 from app.services import llm as llm_service
 from app.services import mcp_keys as mcp_keys_service
 from app.services import memories as memories_service
+from app.services import note_ranges
 from app.services import note_shares as note_shares_service
 from app.services import notes as notes_service
 from app.services import search as search_service
@@ -110,10 +111,9 @@ from app.services import tasks as tasks_service
 from app.services import todos as todos_service
 from app.services import trash as trash_service
 from app.services import web_search as web_search_service
-from app.services import wiki_ask as wiki_ask_service
-from app.services import wiki_compile, wiki_worker
 from app.services import wiki_engine as wiki_engine_service
 from app.services import wiki_links as wiki_links_service
+from app.services import wiki_topics as wiki_topics_service
 from app.services.audit import ActorContext
 
 current_mcp_actor: ContextVar[ActorContext | None] = ContextVar("current_mcp_actor", default=None)
@@ -135,13 +135,16 @@ WRITE_MUTATION_ANNOTATIONS = ToolAnnotations(
 
 # Scope requirements used to dynamically filter tools/list and resources/list per API Key.
 # A tuple means "any of these scopes": the tool itself then checks the scope of the module it touches.
-CONTENT_READ_SCOPES = ("notes:read", "todos:read", "tasks:read", "knowledge:read")
+# Entries of the Wiki are notes with scopes of their own, see `note_ranges`.
+NOTE_READ_SCOPES = ("notes:read", "wiki:read")
+NOTE_WRITE_SCOPES = ("notes:write", "wiki:write")
+CONTENT_READ_SCOPES = (*NOTE_READ_SCOPES, "todos:read", "tasks:read", "knowledge:read")
 TOOL_REQUIRED_SCOPES: dict[str, str | tuple[str, ...]] = {
     "unified_search": (*CONTENT_READ_SCOPES, "memories:read"),
-    "list_notes": "notes:read",
-    "get_note": "notes:read",
-    "manage_note": "notes:write",
-    "manage_note_group": "notes:write",
+    "list_notes": NOTE_READ_SCOPES,
+    "get_note": NOTE_READ_SCOPES,
+    "manage_note": NOTE_WRITE_SCOPES,
+    "manage_note_group": NOTE_WRITE_SCOPES,
     "list_todos": "todos:read",
     "manage_todo": "todos:write",
     "manage_todo_list": "todos:write",
@@ -151,24 +154,24 @@ TOOL_REQUIRED_SCOPES: dict[str, str | tuple[str, ...]] = {
     "manage_subtask": ("todos:write", "tasks:write"),
     "query_knowledge": "knowledge:read",
     "manage_knowledge": "knowledge:write",
-    "query_wiki": "notes:read",
-    "manage_wiki": "notes:write",
+    "query_wiki": "wiki:read",
+    "manage_wiki": "wiki:write",
     "get_memory_context": "memories:read",
     "list_memories": "memories:read",
     "manage_memory": "memories:write",
     "list_files": CONTENT_READ_SCOPES,
-    "manage_file": ("notes:write", "todos:write", "tasks:write", "knowledge:write"),
+    "manage_file": (*NOTE_WRITE_SCOPES, "todos:write", "tasks:write", "knowledge:write"),
     "list_trash": (*CONTENT_READ_SCOPES, "memories:read", "account:read"),
-    "list_people": ("notes:read", "todos:read", "tasks:read", "friends:read"),
+    "list_people": (*NOTE_READ_SCOPES, "todos:read", "tasks:read", "friends:read"),
     "manage_friend": "friends:write",
     "manage_collaborator": "friends:write",
     "query_account": "account:read",
     "manage_account": "account:write",
 }
 
-RESOURCE_REQUIRED_SCOPES: dict[str, str] = {
-    "meow://notes/tree": "notes:read",
-    "meow://wiki/schema": "notes:read",
+RESOURCE_REQUIRED_SCOPES: dict[str, str | tuple[str, ...]] = {
+    "meow://notes/tree": NOTE_READ_SCOPES,
+    "meow://wiki/schema": "wiki:read",
     "meow://todos/today": "todos:read",
     "meow://tasks/board": "tasks:read",
     "meow://memories/long": "memories:read",
@@ -242,6 +245,20 @@ def _require_actor(*required_scopes: str) -> ActorContext:
     return actor
 
 
+def _can(actor: ActorContext, family: str, access: note_ranges.Access) -> bool:
+    """For notes, either of the scopes will do: `note_ranges` then tells which notes it covers."""
+    families = ("notes", "wiki") if family == "notes" else (family,)
+    return any(actor.has_scope(f"{name}:{access}") for name in families)
+
+
+def _require_family(family: str, access: note_ranges.Access) -> ActorContext:
+    actor = _require_actor()
+    if not _can(actor, family, access):
+        scopes = f"{family}:{access}" + (f" 或 wiki:{access}" if family == "notes" else "")
+        raise ToolError(f"当前 API Key 缺少所需权限 Scope: {scopes}")
+    return actor
+
+
 def _parse_optional_date(raw: str | None) -> date | None:
     if raw is None or not raw.strip():
         return None
@@ -252,9 +269,13 @@ def _parse_optional_date(raw: str | None) -> date | None:
 
 
 @asynccontextmanager
-async def _mcp_session() -> AsyncIterator[AsyncSession]:
+async def _mcp_session(*, all_notes: bool = False) -> AsyncIterator[AsyncSession]:
+    """Finds no notes but those that the key may read. With `all_notes` it does, and the tool has
+    to check the notes and folders it works on by itself."""
     async with database.AsyncSessionLocal() as db:
         try:
+            if not all_notes:
+                await note_ranges.limit_reads(db, _require_actor())
             yield db
         except HTTPException as exc:
             detail = (
@@ -274,7 +295,7 @@ async def _mcp_session() -> AsyncIterator[AsyncSession]:
 mcp_server = ScopedMCPServer(
     name="Meow Memo",
     instructions=(
-        "Meow Memo 是个人知识与效率工作台：笔记 notes、待办 todos、项目看板 tasks、知识库 knowledge、分层记忆 memories，外加附件、回收站与好友协作。"
+        "Meow Memo 是个人知识与效率工作台：笔记 notes、Wiki 词条 wiki、待办 todos、项目看板 tasks、知识库 knowledge、分层记忆 memories，外加附件、回收站与好友协作。"
         "工具列表按当前 API Key 的 Scope 过滤，某项能力没有对应工具即表示该 Key 未获授权。\n"
         "按意图选工具：\n"
         "- 对话开场 → get_memory_context；今天要做什么 → list_todos(view='today', today=用户本地日期)\n"
@@ -283,6 +304,7 @@ mcp_server = ScopedMCPServer(
         "- 子任务（检查项）→ manage_subtask，待办和任务通用\n"
         "- 回答需要依据用户收集的资料、手册、论文 → query_knowledge(view='search')，并注明文档名与页码；用户给的资料要存档 → manage_knowledge\n"
         "- 用户希望以后记住的偏好、事实 → manage_memory；用户自己成篇的内容 → manage_note\n"
+        "- 整理 Wiki 词条 → 先 query_wiki(view='config') 读编纂规范，再用 manage_wiki / manage_note\n"
         "- 误删恢复 → list_trash 取 id，再用对应 manage_* 的 action='restore'\n"
         "- 好友、协作成员、可指派的负责人 → list_people\n"
         "- 用户信息、存储用量、操作日志、语义检索配置、API Key、平台管理 → query_account / manage_account\n"
@@ -290,6 +312,7 @@ mcp_server = ScopedMCPServer(
         "- manage_* 用 action 选择操作；update 只改传入的字段，可清空的字段传空字符串 \"\"。\n"
         "- 所有内容的删除（含附件、子任务、泳道）都先进回收站，可用 restore 恢复。彻底删除与清空回收站只能由用户在网页端操作。\n"
         "- 结果含好友共享内容（is_shared_with_me / my_role / owner）：viewer 只读，editor 可改内容，owner 才能管理成员和删除容器。记忆始终私密。\n"
+        "- Wiki 词条就是 Wiki 目录中的笔记，用同一组笔记工具读写，但权限分开：wiki:* 只管 Wiki 目录之内，notes:* 只管之外，跨界移动两者都需要。\n"
         "- 任务相关的 id 参数也接受可读标识：项目 Key（MEOW）、任务编号（MEOW-3）、泳道名（评审中）。"
     ),
 )
@@ -300,7 +323,7 @@ mcp_server = ScopedMCPServer(
 # ---------------------------------------------------------------------------
 
 # Which scope family guards each resource type (used by files, trash and collaboration tools).
-# Files are absent: they follow the record they belong to, see _file_scopes.
+# Files are absent: they follow the record they belong to, see _can_use_file.
 RESOURCE_SCOPE_FAMILY: dict[str, str] = {
     "note": "notes",
     "note_group": "notes",
@@ -391,6 +414,31 @@ def _dump(model: BaseModel) -> dict[str, Any]:
     return model.model_dump(mode="json")
 
 
+NOTE_CHUNK_CHARS = 20_000
+MAX_NOTE_CHUNK_CHARS = 100_000
+
+
+def _dump_note(note: NoteOut, start: int = 0, max_chars: int = NOTE_CHUNK_CHARS) -> dict[str, Any]:
+    """A note with at most `max_chars` of its content, so a long one does not flood the context."""
+    result = _dump(note)
+    content = note.content or ""
+    end = start + max_chars
+    if start == 0 and len(content) <= end:
+        return result
+    result["content"] = content[start:end]
+    result["content_range"] = {
+        "start": start,
+        "end": min(end, len(content)),
+        "total_chars": len(content),
+        "next_start": end if end < len(content) else None,
+    }
+    result["content_notice"] = (
+        "content 只是正文的一段，用 get_note(start=next_start) 继续读。"
+        "修改请用 manage_note 的 patch 或 append_content；用 content 更新会以这一段覆盖全文"
+    )
+    return result
+
+
 def _reject_subtasks_on_update(subtasks: list[str] | None) -> None:
     if subtasks is not None:
         raise ToolError("subtasks 仅用于 action='create'；增改已有子任务请使用 manage_subtask")
@@ -413,10 +461,10 @@ async def unified_search(
     query: Annotated[str, Field(description="关键词或自然语言问题")],
     scope: Annotated[
         Literal["all", "notes", "todos", "tasks", "knowledge", "memories"],
-        Field(description="限定模块；all 时知识库最多返回 5 篇"),
+        Field(description="限定模块，notes 含 Wiki 词条；all 时知识库最多返回 5 篇"),
     ] = "all",
     tag: Tag = None,
-    note_group_id: Annotated[str | None, Field(description="仅搜索该笔记分组")] = None,
+    note_group_id: Annotated[str | None, Field(description="仅搜索该笔记分组及其子分组")] = None,
     memory_tier: Annotated[
         Literal["short", "mid", "long"] | None, Field(description="仅搜索该层级记忆")
     ] = None,
@@ -428,14 +476,14 @@ async def unified_search(
         allowed_scopes = {
             name
             for name in ("notes", "todos", "tasks", "knowledge", "memories")
-            if actor.has_scope(f"{name}:read")
+            if _can(actor, name, "read")
         }
         if not allowed_scopes:
             raise ToolError(
-                "当前 API Key 缺少读取权限（至少需要 notes:read / todos:read / tasks:read / knowledge:read / memories:read 之一）"
+                "当前 API Key 缺少读取权限（至少需要 notes:read / wiki:read / todos:read / tasks:read / knowledge:read / memories:read 之一）"
             )
     else:
-        actor = _require_actor(f"{scope}:read")
+        actor = _require_family(scope, "read")
         allowed_scopes = None
 
     async with _mcp_session() as db:
@@ -479,7 +527,7 @@ async def list_notes(
     offset: Offset = 0,
 ) -> dict[str, Any]:
     """浏览笔记 notes 列表与分组 folder 树，或查看已公开分享的笔记。只返回摘要，正文用 get_note。"""
-    actor = _require_actor("notes:read")
+    actor = _require_family("notes", "read")
     async with _mcp_session() as db:
         if view == "public_shares":
             shares = await note_shares_service.list_my_shares(db, actor.tenant_id)
@@ -501,16 +549,38 @@ async def list_notes(
         return payload
 
 
+async def _hide_linked_notes(db: AsyncSession, actor: ActorContext, links: NoteLinksOut) -> None:
+    """A link to a note that the key may not read is not broken, it just does not tell more."""
+    visible = await note_ranges.load_range(db, actor, "read")
+    if visible.is_full:
+        return
+    linked = {link.target_note_id for link in links.outlinks} | {b.note_id for b in links.backlinks}
+    shown = set(
+        await db.scalars(
+            select(Note.id).where(Note.id.in_(linked - {None}), visible.note_filter)
+        )
+    )
+    links.backlinks = [b for b in links.backlinks if b.note_id in shown]
+    for link in links.outlinks:
+        if link.target_note_id is not None and link.target_note_id not in shown:
+            link.target_note_id = link.resolved_title = None
+
+
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_note(
     note_id: Annotated[str, Field(description="笔记 id")],
+    start: Annotated[
+        int, Field(description="长笔记分段读取：从第几个字符开始，传上次返回的 content_range.next_start")
+    ] = 0,
+    max_chars: Annotated[int, Field(description="本次最多返回的正文字符数，最大 100000")] = NOTE_CHUNK_CHARS,
     include_revisions: Annotated[
         bool, Field(description="为 true 时一并返回最近的历史版本快照列表")
     ] = False,
 ) -> dict[str, Any]:
-    """读取一篇笔记的完整 Markdown 正文、标签、version、双链与反向链接（links）、公开分享状态（share）及可选历史版本（revisions）。附件用 list_files 查看。"""
-    actor = _require_actor("notes:read")
-    async with _mcp_session() as db:
+    """读取一篇笔记的 Markdown 正文（超过 max_chars 时分段返回，见 content_range）、标签、version、双链与反向链接（links）、公开分享状态（share）及可选历史版本（revisions）。附件用 list_files 查看。"""
+    actor = _require_family("notes", "read")
+    async with _mcp_session(all_notes=True) as db:
+        await note_ranges.check_note(db, actor, note_id, "read")
         note = await notes_service.get_note(db, actor.tenant_id, note_id)
         share = (
             await note_shares_service.get_note_share(db, actor.tenant_id, note_id)
@@ -518,8 +588,15 @@ async def get_note(
             else None
         )
         links = await wiki_links_service.get_note_links(db, actor.tenant_id, note_id)
+        await _hide_linked_notes(db, actor, links)
+        if not actor.has_scope("knowledge:read"):
+            links.cited_sources = []
+            for link in links.outlinks:
+                if link.target_type == "knowledge":
+                    link.resolved_title = None
+        size = max(1, min(max_chars, MAX_NOTE_CHUNK_CHARS))
         result: dict[str, Any] = {
-            **_dump(note),
+            **_dump_note(note, max(0, start), size),
             "share": _dump(share) if share else None,
             "links": _dump(links),
         }
@@ -575,9 +652,10 @@ async def manage_note(
     ] = False,
 ) -> dict[str, Any]:
     """新建、编辑、局部精准替换（patch）、追加、恢复历史版本、移动、删除、恢复笔记 note，或开启 / 关闭公开分享链接。每次正文改写会自动保存版本快照并同步 [[双链]] 与 [[kb:id|标题]] 溯源索引。"""
-    actor = _require_actor("notes:write")
-    async with _mcp_session() as db:
+    actor = _require_family("notes", "write")
+    async with _mcp_session(all_notes=True) as db:
         if action == "create":
+            await note_ranges.check_folder(db, actor, _clean(group_id), "write")
             note = await notes_service.create_note(
                 db,
                 actor,
@@ -589,9 +667,10 @@ async def manage_note(
                     is_pinned=bool(is_pinned),
                 ),
             )
-            return _dump(note)
+            return _dump_note(note)
 
         note_id = _need(note_id, f"action='{action}' 必须提供 note_id")
+        await note_ranges.check_note(db, actor, note_id, "write")
 
         if action == "patch":
             req = NotePatchRequest(
@@ -601,11 +680,13 @@ async def manage_note(
                 expected_version=expected_version,
                 change_summary=_clean(change_summary),
             )
-            return _dump(await notes_service.patch_note(db, actor, note_id, req))
+            return _dump_note(await notes_service.patch_note(db, actor, note_id, req))
 
         if action == "restore_revision":
             rev_id = _need(revision_id, "action='restore_revision' 必须提供 revision_id")
-            return _dump(await notes_service.restore_note_revision(db, actor, note_id, rev_id))
+            return _dump_note(
+                await notes_service.restore_note_revision(db, actor, note_id, rev_id)
+            )
 
         if action in ("share", "unshare"):
             data = (
@@ -633,6 +714,7 @@ async def manage_note(
             )
             if group_id is not None:
                 fields["group_id"] = _clean(group_id)
+                await note_ranges.check_folder(db, actor, _clean(group_id), "write")
             note = await notes_service.update_note(
                 db,
                 actor,
@@ -641,7 +723,7 @@ async def manage_note(
                 append_content=append_content,
                 change_summary=_clean(change_summary),
             )
-            return _dump(note)
+            return _dump_note(note)
 
         if action == "restore":
             return await _restore(db, actor, "note", note_id)
@@ -661,13 +743,14 @@ async def manage_note_group(
     parent_id: Annotated[str | None, Field(description="上级分组 id；\"\" 移回根目录")] = None,
     sort_order: Annotated[int | None, Field(description="同级排序，小的在前")] = None,
     delete_notes: Annotated[
-        bool, Field(description="仅 delete：组内笔记一并移入回收站；默认保留并移回根目录")
+        bool, Field(description="仅 delete：组内笔记一并移入回收站；默认保留并移回根目录，Wiki 主题的词条则移回 Wiki 目录")
     ] = False,
 ) -> dict[str, Any]:
     """新建、重命名、移动、删除、恢复笔记分组（文件夹 folder）。查看分组树用 list_notes(include_groups=true)。"""
-    actor = _require_actor("notes:write")
-    async with _mcp_session() as db:
+    actor = _require_family("notes", "write")
+    async with _mcp_session(all_notes=True) as db:
         if action == "create":
+            await note_ranges.check_folder(db, actor, _clean(parent_id), "write")
             group = await notes_service.create_group(
                 db,
                 actor,
@@ -680,11 +763,15 @@ async def manage_note_group(
             return _dump(group)
 
         group_id = _need(group_id, f"action='{action}' 必须提供 group_id")
+        # Moving or deleting a folder does the same to those in it, and one may be the Wiki.
+        whole = parent_id is not None or action == "delete"
+        await note_ranges.check_folder(db, actor, group_id, "write", whole=whole)
 
         if action == "update":
             fields = _given(name=name, sort_order=sort_order)
             if parent_id is not None:
                 fields["parent_id"] = _clean(parent_id)
+                await note_ranges.check_folder(db, actor, _clean(parent_id), "write")
             return _dump(
                 await notes_service.update_group(db, actor, group_id, NoteGroupUpdate(**fields))
             )
@@ -692,7 +779,21 @@ async def manage_note_group(
         if action == "restore":
             return await _restore(db, actor, "note_group", group_id)
 
-        await notes_service.delete_group(db, actor, group_id, delete_notes=delete_notes)
+        # The entries of a topic stay in the Wiki.
+        root_id = await wiki_topics_service.get_root_id(db, actor.tenant_id)
+        topics = (
+            await wiki_topics_service.load_topics(db, actor.tenant_id, root_id) if root_id else None
+        )
+        in_topic = topics is not None and group_id in topics.name_by_group
+        keep_notes_in = root_id if in_topic else None
+        if not delete_notes:
+            await note_ranges.check_folder(db, actor, keep_notes_in, "write")
+        removed = [g.name for g in topics.groups if g.id == group_id] if topics else []
+        await notes_service.delete_group(
+            db, actor, group_id, delete_notes=delete_notes, keep_notes_in=keep_notes_in
+        )
+        if in_topic:
+            await wiki_topics_service.update_index(db, actor, root_id, removed=removed)
         return {"status": "soft_deleted", "group_id": group_id, "delete_notes": delete_notes}
 
 
@@ -782,7 +883,7 @@ async def manage_todo(
 ) -> dict[str, Any]:
     """新建、完成（勾选）、编辑、指派、删除、恢复个人待办 todo / 提醒事项。"""
     actor = _require_actor("todos:write")
-    async with _mcp_session() as db:
+    async with _mcp_session(all_notes=True) as db:
         if action == "create":
             item = await todos_service.create_todo(
                 db,
@@ -845,7 +946,7 @@ async def manage_todo_list(
 ) -> dict[str, Any]:
     """新建、重命名、改色、删除、恢复待办清单（待办的分类容器）。查看清单用 list_todos(include_lists=true)。"""
     actor = _require_actor("todos:write")
-    async with _mcp_session() as db:
+    async with _mcp_session(all_notes=True) as db:
         if action == "create":
             lst = await todos_service.create_todo_list(
                 db,
@@ -992,7 +1093,7 @@ async def manage_task(
 ) -> dict[str, Any]:
     """新建、编辑、指派、移动泳道（变更状态）、删除、恢复项目看板任务 task / issue / bug。标记完成即 move 到 done 类泳道。"""
     actor = _require_actor("tasks:write")
-    async with _mcp_session() as db:
+    async with _mcp_session(all_notes=True) as db:
         if action == "create":
             item = await tasks_service.create_task(
                 db,
@@ -1108,7 +1209,7 @@ async def manage_task_project(
 ) -> dict[str, Any]:
     """新建、编辑、删除、恢复看板项目 project，以及增删改、恢复、重排其泳道 column / 状态列。查看项目与泳道用 query_tasks(mode='projects')。"""
     actor = _require_actor("tasks:write")
-    async with _mcp_session() as db:
+    async with _mcp_session(all_notes=True) as db:
         if action == "create":
             proj = await tasks_service.create_project(
                 db,
@@ -1220,7 +1321,7 @@ async def manage_subtask(
     if is_todo and (status is not None or priority is not None):
         raise ToolError("待办子任务没有 status / priority，请使用 is_completed")
 
-    async with _mcp_session() as db:
+    async with _mcp_session(all_notes=True) as db:
         if action == "create":
             if status is not None or priority is not None or is_completed is not None:
                 raise ToolError("新建子任务仅支持 titles；状态与优先级请在创建后用 update 设置")
@@ -1419,7 +1520,7 @@ async def manage_knowledge(
 ) -> dict[str, Any]:
     """管理知识库 knowledge base 与其中的文档：建库，添加文本、网页、PDF、Word、Markdown 资料，改名、编辑文本文档、移动、打标签、删除与恢复。网页和文件在后台解析，用 query_knowledge(view='documents') 查看 status。文本文档可直接通过 update_document(text=...) 更新正文，文件和网页文档正文只读。"""
     actor = _require_actor("knowledge:write")
-    async with _mcp_session() as db:
+    async with _mcp_session(all_notes=True) as db:
         if action == "create_base":
             data = KnowledgeBaseCreate(
                 name=_need(name, "action='create_base' 必须提供 name"),
@@ -1503,111 +1604,128 @@ async def manage_knowledge(
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def query_wiki(
     view: Annotated[
-        Literal["config", "automation", "lint", "query"],
+        Literal["config", "automation", "lint"],
         Field(
-            description="config 查看 Wiki 根目录与编纂规范 schema；automation 查看自动向量化与自动 LLM Wiki 开关和队列状态；lint 巡检断链/孤立页/未编译知识库文档（可选 use_llm=true 做语义矛盾检查）；query 基于内置大模型检索 Wiki 与知识库回答问题（需 question）"
+            description="config 查看 Wiki 目录与编纂规范 schema，编写词条前先读；lint 巡检断链、孤立词条与未编译的知识库文档；automation 查看自动向量化与自动编译的开关和队列状态"
         ),
     ] = "lint",
-    group_id: Annotated[str | None, Field(description="限定检查或检索的笔记分组 id；默认使用已配置的 Wiki 目录")] = None,
-    question: Annotated[str | None, Field(description="仅 query：要提问的自然语言问题")] = None,
-    use_llm: Annotated[bool, Field(description="仅 lint：为 true 时调用内置大模型扫描词条矛盾与缺失关联")] = False,
-    cursor: Annotated[str, Field(description="仅 lint 且 use_llm=true：词条较多时分批检查，传入上次返回的 next_cursor 继续")] = "",
+    group_id: Annotated[
+        str | None, Field(description="仅 lint：只检查该笔记分组及其子分组；默认为 Wiki 目录")
+    ] = None,
 ) -> dict[str, Any]:
-    """查询 LLM Wiki 状态：读取编纂规范 schema、查看自动向量化与自动 Wiki 状态、执行图谱健康巡检 lint，或调用内置大模型进行带溯源引用的 Wiki 问答。"""
-    actor = _require_actor("notes:read")
-    async with _mcp_session() as db:
+    """查看 LLM Wiki 的编纂规范、健康巡检结果与自动化状态。查找词条用 unified_search(scope='notes', note_group_id=Wiki 目录 id)，全文用 get_note。"""
+    actor = _require_actor("wiki:read")
+    sees_documents = actor.has_scope("knowledge:read")
+    sees_notes = actor.has_scope("notes:read")
+    async with _mcp_session(all_notes=True) as db:
         if view == "config":
             return _dump(await wiki_engine_service.get_wiki_config(db, actor.tenant_id))
         if view == "automation":
-            return _dump(await wiki_engine_service.get_automation_status(db, actor.tenant_id))
-        if view == "query":
-            return _dump(
-                await wiki_ask_service.query_wiki(
-                    db,
-                    actor,
-                    WikiQueryRequest(
-                        question=_need(question, "view='query' 必须提供 question"),
-                        group_id=_clean(group_id),
-                    ),
-                )
-            )
-        return _dump(
-            await wiki_engine_service.run_wiki_lint(
-                db,
-                actor,
-                WikiLintRequest(group_id=_clean(group_id), use_llm=use_llm, cursor=_clean(cursor)),
-            )
+            status = await wiki_engine_service.get_automation_status(db, actor.tenant_id)
+            status.wiki_held_items = [
+                item
+                for item in status.wiki_held_items
+                if (sees_notes if item.kind == "note" else sees_documents)
+            ]
+            if not (sees_documents and sees_notes):
+                # These do not tell whether they are about a document or a note.
+                status.wiki_current_item = status.wiki_last_error = None
+            return _dump(status)
+        target_id = _clean(group_id)
+        if target_id is None and not sees_notes:
+            target_id = await wiki_topics_service.get_root_id(db, actor.tenant_id)
+            if target_id is None:
+                raise ToolError("还没有 Wiki 目录。用 manage_wiki(create_entry) 新建词条时会自动创建")
+        await note_ranges.check_folder(db, actor, target_id, "read", whole=True)
+        report = await wiki_engine_service.run_wiki_lint(
+            db, actor, WikiLintRequest(group_id=target_id)
+        )
+        if not sees_documents:
+            report.uncompiled_documents = []
+        # The semantic check needs the built-in model. An agent judges by itself.
+        return report.model_dump(
+            mode="json",
+            exclude={"semantic_issues", "next_cursor", "checked_entries", "total_entries"},
         )
 
 
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
 async def manage_wiki(
     action: Annotated[
-        Literal["update_config", "compile", "save_answer", "start_held", "skip_held"],
+        Literal["create_entry", "mark_compiled", "update_config"],
         Field(
-            description="update_config 修改 Wiki 目录或自定义规范；compile 调用内置大模型将指定知识库文档/原始笔记编译进 Wiki，长文每次处理一段，返回 complete=false 时用 pending_document_ids 与 pending_note_ids 再次调用，直到 complete=true；start_held / skip_held 开始或跳过因篇幅过长而等待确认的自动编译（id 见 get_wiki automation 的 wiki_held_items）；save_answer 将问答总结沉淀为新 Wiki 词条"
+            description="create_entry 新建词条，并自动更新目录 index 与日志 log，需 title + content；mark_compiled 将已读完并写入词条的知识库文档标记为已编译，需 document_ids，用于已注明出处但巡检仍列为未编译的文档；update_config 修改 Wiki 目录、编纂规范或自动化开关"
         ),
     ],
-    wiki_group_id: Annotated[str | None, Field(description="目标 Wiki 笔记分组 id；update_config 时传 \"\" 取消指定")] = None,
-    custom_schema: Annotated[str | None, Field(description="仅 update_config：追加的自定义 Wiki 编纂规范")] = None,
-    auto_embedding: Annotated[bool | None, Field(description="仅 update_config：是否开启自动向量化")] = None,
-    auto_wiki_compile: Annotated[bool | None, Field(description="仅 update_config：是否开启自动逐步编译 LLM Wiki")] = None,
-    auto_wiki_organize: Annotated[bool | None, Field(description="仅 update_config：是否每天自动整理 Wiki 主题")] = None,
-    document_ids: Annotated[list[str] | None, Field(description="仅 compile / start_held / skip_held：知识库文档 id 列表")] = None,
-    note_ids: Annotated[list[str] | None, Field(description="仅 compile / start_held / skip_held：原始笔记 id 列表")] = None,
-    instruction: Annotated[str | None, Field(description="仅 compile：给大模型的额外整理要求")] = None,
-    title: Annotated[str | None, Field(description="仅 save_answer：新词条标题")] = None,
-    content: Annotated[str | None, Field(description="仅 save_answer：词条 Markdown 正文")] = None,
+    title: Annotated[str | None, Field(description="仅 create_entry：词条标题，不能与已有词条重名")] = None,
+    content: Annotated[
+        str | None,
+        Field(description="仅 create_entry：Markdown 正文；用 [[词条标题]] 互链，用 [[kb:文档id|标题]] 注明出处"),
+    ] = None,
+    summary: Annotated[
+        str | None, Field(description="仅 create_entry：目录中显示的一句话摘要，最多 200 字")
+    ] = None,
+    topic_id: Annotated[
+        str | None,
+        Field(description="仅 create_entry：所属主题，即 Wiki 目录下的子分组 id；省略则放在 Wiki 目录"),
+    ] = None,
     tags: Tags = None,
+    document_ids: Annotated[
+        list[str] | None, Field(description="仅 mark_compiled：知识库文档 id，须已被词条引用")
+    ] = None,
+    wiki_group_id: Annotated[
+        str | None, Field(description="仅 update_config：作为 Wiki 目录的笔记分组 id，需同时有 notes:read 与 notes:write 权限；\"\" 取消指定")
+    ] = None,
+    custom_schema: Annotated[
+        str | None, Field(description="仅 update_config：追加的自定义编纂规范")
+    ] = None,
+    auto_embedding: Annotated[
+        bool | None, Field(description="仅 update_config：是否自动向量化")
+    ] = None,
+    auto_wiki_compile: Annotated[
+        bool | None, Field(description="仅 update_config：是否由内置大模型自动编译资料，开启需有 notes:read 与 knowledge:read 权限")
+    ] = None,
+    auto_wiki_organize: Annotated[
+        bool | None, Field(description="仅 update_config：是否每天自动整理主题")
+    ] = None,
 ) -> dict[str, Any]:
-    """维护 LLM Wiki：配置 Wiki 目录与规范、调用内置大模型一键编译资料进 Wiki，或把问答结果沉淀为常驻 Wiki 词条。若由外部 Agent 直接编纂，推荐配合 manage_note(create/patch) 与 meow://wiki/schema 资源。"""
-    actor = _require_actor("notes:write")
-    async with _mcp_session() as db:
-        if action == "update_config":
-            fields: dict[str, Any] = {}
-            if wiki_group_id is not None:
-                fields["wiki_group_id"] = _clean(wiki_group_id)
-            if custom_schema is not None:
-                fields["custom_schema"] = custom_schema
-            if auto_embedding is not None:
-                fields["auto_embedding"] = auto_embedding
-            if auto_wiki_compile is not None:
-                fields["auto_wiki_compile"] = auto_wiki_compile
-            if auto_wiki_organize is not None:
-                fields["auto_wiki_organize"] = auto_wiki_organize
-            return _dump(
-                await wiki_engine_service.update_wiki_config(db, actor, WikiConfigUpdate(**fields))
-            )
-        if action in ("start_held", "skip_held"):
-            ids = [*(document_ids or []), *(note_ids or [])]
-            if not ids:
-                raise ValueError(f"action='{action}' 必须提供 document_ids 或 note_ids")
-            await wiki_worker.decide_held(db, actor.tenant_id, ids, start=action == "start_held")
-            return _dump(await wiki_engine_service.get_automation_status(db, actor.tenant_id))
-        if action == "save_answer":
-            return _dump(
-                await wiki_engine_service.save_answer_to_wiki(
-                    db,
-                    actor,
-                    WikiSaveAnswerRequest(
-                        title=_need(title, "action='save_answer' 必须提供 title"),
-                        content=_need(content, "action='save_answer' 必须提供 content"),
-                        wiki_group_id=_clean(wiki_group_id),
-                        tags=tags or [],
-                    ),
-                )
-            )
-        return _dump(
-            await wiki_compile.compile_sources_to_wiki(
+    """整理 LLM Wiki：新建词条，或修改 Wiki 设置。词条就是 Wiki 目录中的笔记：修改用 manage_note(patch / update)，移动到主题用 manage_note(update, group_id)，增删主题用 manage_note_group。流程：query_wiki(view='config') 读规范 → query_wiki(view='lint') 找未编译的资料 → query_knowledge(view='read') 读原文 → 新建或更新词条并用 [[kb:文档id|标题]] 注明出处，该资料即视为已编译 → 再次巡检。"""
+    actor = _require_actor("wiki:write")
+    async with _mcp_session(all_notes=True) as db:
+        if action == "create_entry":
+            entry = await wiki_engine_service.create_entry(
                 db,
                 actor,
-                WikiCompileRequest(
-                    document_ids=document_ids or [],
-                    note_ids=note_ids or [],
-                    wiki_group_id=_clean(wiki_group_id),
-                    instruction=_clean(instruction),
+                WikiEntryCreate(
+                    title=_need(title, "action='create_entry' 必须提供 title"),
+                    content=_need(content, "action='create_entry' 必须提供 content"),
+                    summary=_clean(summary),
+                    topic_id=_clean(topic_id),
+                    tags=tags or [],
                 ),
             )
+            return _dump_note(entry)
+        if action == "mark_compiled":
+            _require_actor("knowledge:read")
+            if not document_ids:
+                raise ToolError("action='mark_compiled' 必须提供 document_ids")
+            await wiki_engine_service.mark_documents_compiled(db, actor, document_ids)
+            return {"status": "compiled", "document_ids": document_ids}
+        fields = _given(
+            custom_schema=custom_schema,
+            auto_embedding=auto_embedding,
+            auto_wiki_compile=auto_wiki_compile,
+            auto_wiki_organize=auto_wiki_organize,
+        )
+        if wiki_group_id is not None:
+            # It decides which notes are in the Wiki, and with that what a key gives access to.
+            _require_actor("notes:read", "notes:write")
+            fields["wiki_group_id"] = _clean(wiki_group_id)
+        if auto_wiki_compile:
+            # The entries will tell what is in the notes and documents.
+            _require_actor("notes:read", "knowledge:read")
+        return _dump(
+            await wiki_engine_service.update_wiki_config(db, actor, WikiConfigUpdate(**fields))
         )
 
 
@@ -1734,7 +1852,7 @@ async def manage_memory(
     """记住 remember 用户的偏好、事实或上下文；也可更新、归档、删除、恢复记忆 memory，或将多条低层级记忆提炼合并升级（promote，保留溯源）。"""
     actor = _require_actor("memories:write")
     clamped = max(1, min(importance, 5)) if importance is not None else None
-    async with _mcp_session() as db:
+    async with _mcp_session(all_notes=True) as db:
         if action == "create":
             mem = await memories_service.create_memory(
                 db,
@@ -1818,11 +1936,28 @@ FILE_HIDDEN_FIELDS = {
 
 
 
-def _file_scopes(module: str | None, access: Literal["read", "write"]) -> tuple[str, ...]:
+def _can_use_file(actor: ActorContext, module: str | None, access: note_ranges.Access) -> bool:
     """A file follows the record it belongs to; an unattached one needs access to every module
     that has attachments."""
-    modules = (module,) if module else ATTACHABLE
-    return tuple(f"{RESOURCE_SCOPE_FAMILY[m]}:{access}" for m in modules)
+    if module:
+        return _can(actor, RESOURCE_SCOPE_FAMILY[module], access)
+    return all(actor.has_scope(f"{RESOURCE_SCOPE_FAMILY[m]}:{access}") for m in ATTACHABLE)
+
+
+async def _check_file(
+    db: AsyncSession,
+    actor: ActorContext,
+    module: str | None,
+    record_id: str | None,
+    access: note_ranges.Access,
+) -> None:
+    if not _can_use_file(actor, module, access):
+        modules = (module,) if module else ATTACHABLE
+        for name in modules:
+            _require_family(RESOURCE_SCOPE_FAMILY[name], access)
+        raise ToolError(f"当前 API Key 缺少所需权限 Scope: notes:{access}")
+    if module == "note" and record_id:
+        await note_ranges.check_note(db, actor, record_id, access)
 
 
 def _dump_file(file: FileAssetOut) -> dict[str, Any]:
@@ -1861,18 +1996,18 @@ async def list_files(
     """查看附件 attachments、图片与文件：某条笔记 / 待办 / 任务的附件，或全部文件及占用空间；也可读取文本附件内容。download_url 可直接下载，15 分钟内有效。"""
     actor = _require_actor()
     readable = [
-        r for r in FILE_RESOURCES if actor.has_scope(f"{RESOURCE_SCOPE_FAMILY[r]}:read")
+        r for r in FILE_RESOURCES if _can(actor, RESOURCE_SCOPE_FAMILY[r], "read")
     ]
     if not readable:
-        raise ToolError("当前 API Key 缺少读取权限（需要 notes:read / todos:read / tasks:read / knowledge:read 之一）")
+        raise ToolError("当前 API Key 缺少读取权限（需要 notes:read / wiki:read / todos:read / tasks:read / knowledge:read 之一）")
     if resource_type is not None:
-        _require_actor(f"{RESOURCE_SCOPE_FAMILY[resource_type]}:read")
-    unattached = [None] if set(ATTACHABLE) <= set(readable) else []
+        _require_family(RESOURCE_SCOPE_FAMILY[resource_type], "read")
+    unattached = [None] if _can_use_file(actor, None, "read") else []
 
     async with _mcp_session() as db:
         if single_id := _clean(file_id):
             asset = await files_service.get_file_asset(db, actor, single_id)
-            _require_actor(*_file_scopes(asset.resource_type, "read"))
+            await _check_file(db, actor, asset.resource_type, asset.resource_id, "read")
             payload = _dump_file(asset)
             text = await files_service.read_small_text_file(db, single_id)
             if text is not None:
@@ -1950,29 +2085,30 @@ async def manage_file(
     base64: Annotated[str | None, Field(description="仅 upload：二进制文件的 Base64")] = None,
 ) -> dict[str, Any]:
     """给笔记、待办或任务上传附件 attachment / 图片，删除或恢复文件。create_upload_url 返回 15 分钟内有效的直传链接与 curl 命令，适合大文件。要在笔记正文显示图片，上传后用 manage_note 将 ![](content_url) 写入正文。"""
-    async with _mcp_session() as db:
+    async with _mcp_session(all_notes=True) as db:
         if action in ("delete", "restore"):
             actor = _require_actor()
             ref = _need(file_id, f"action='{action}' 必须提供 file_id")
             if action == "restore":
                 asset = await db.get(FileAsset, ref)
                 if asset is not None and asset.tenant_id == actor.tenant_id:
-                    _require_actor(*_file_scopes(asset.resource_type, "write"))
+                    await _check_file(db, actor, asset.resource_type, asset.resource_id, "write")
                 return await _restore(db, actor, "file", ref)
             file = await files_service.get_file_asset(db, actor, ref)
-            _require_actor(*_file_scopes(file.resource_type, "write"))
+            await _check_file(db, actor, file.resource_type, file.resource_id, "write")
             await files_service.soft_delete_file_asset(db, actor, ref)
             return {"status": "soft_deleted", "file_id": ref}
 
         if resource_type is None:
             raise ToolError(f"action='{action}' 必须提供 resource_type")
-        actor = _require_actor(*_file_scopes(resource_type, "write"))
+        actor = _require_family(RESOURCE_SCOPE_FAMILY[resource_type], "write")
         target_id = await _file_resource_id(
             db,
             actor,
             resource_type,
             _need(resource_id, f"action='{action}' 必须提供 resource_id"),
         )
+        await _check_file(db, actor, resource_type, target_id, "write")
 
         if action == "create_upload_url":
             page = await files_service.list_file_assets(
@@ -2011,20 +2147,16 @@ async def list_trash(
     """查看回收站 trash 中已删除的内容（笔记、待办、任务、知识库与文档、记忆、附件、子任务、泳道、邀请码、Embedding 模型及各类容器），最近删除的在前。恢复时将 id 传给对应 manage_* 工具的 restore 操作。"""
     actor = _require_actor()
 
-    def scopes_of(kind: TrashResourceType, module: str | None = None) -> tuple[str, ...]:
-        if kind == "file":
-            return _file_scopes(module, "read")
-        return (f"{RESOURCE_SCOPE_FAMILY[kind]}:read",)
-
     def visible(item: TrashItemOut) -> bool:
-        module = item.extra.get("module")
-        scopes = scopes_of(item.resource_type, str(module) if module else None)
-        return all(actor.has_scope(scope) for scope in scopes)
+        if item.resource_type == "file":
+            module = item.extra.get("module")
+            return _can_use_file(actor, str(module) if module else None, "read")
+        return _can(actor, RESOURCE_SCOPE_FAMILY[item.resource_type], "read")
 
-    if not any(actor.has_scope(f"{family}:read") for family in RESOURCE_SCOPE_FAMILY.values()):
+    if not any(_can(actor, family, "read") for family in RESOURCE_SCOPE_FAMILY.values()):
         raise ToolError("当前 API Key 缺少读取权限")
     if resource_type is not None and resource_type != "file":
-        _require_actor(*scopes_of(resource_type))
+        _require_family(RESOURCE_SCOPE_FAMILY[resource_type], "read")
     needle = (_clean(q) or "").lower()
     async with _mcp_session() as db:
         items = [
@@ -2088,7 +2220,7 @@ async def list_people(
         raise ToolError("resource_type 与 resource_id 必须同时提供")
     async with _mcp_session() as db:
         if resource_type is not None and target_id is not None:
-            _require_actor(f"{RESOURCE_SCOPE_FAMILY[resource_type]}:read")
+            _require_family(RESOURCE_SCOPE_FAMILY[resource_type], "read")
             target_id = await _collab_resource_id(db, actor, resource_type, target_id)
             return _dump(
                 await friends_service.list_resource_collaborators(
@@ -2122,7 +2254,7 @@ async def manage_friend(
 ) -> dict[str, Any]:
     """管理好友关系 friend：发送、同意、拒绝、撤回好友申请，修改备注，解除好友（会同时取消双方全部共享与指派）。"""
     actor = _require_actor("friends:write")
-    async with _mcp_session() as db:
+    async with _mcp_session(all_notes=True) as db:
         if action in ("accept", "reject", "cancel"):
             ref = _need(request_id, f"action='{action}' 必须提供 request_id")
             return _dump(await friends_service.respond_friend_request(db, actor, ref, action))
@@ -2163,11 +2295,16 @@ async def manage_collaborator(
     ] = "editor",
 ) -> dict[str, Any]:
     """与好友共享 share 笔记、笔记分组、待办清单或看板项目：邀请协作者 collaborator、调整权限、移除成员或退出协作。单条待办 / 任务通过其清单 / 项目共享。"""
-    actor = _require_actor("friends:write", f"{RESOURCE_SCOPE_FAMILY[resource_type]}:write")
-    async with _mcp_session() as db:
+    actor = _require_actor("friends:write")
+    _require_family(RESOURCE_SCOPE_FAMILY[resource_type], "write")
+    async with _mcp_session(all_notes=True) as db:
         target_id = await _collab_resource_id(
             db, actor, resource_type, _need(resource_id, "必须提供 resource_id")
         )
+        if resource_type == "note":
+            await note_ranges.check_note(db, actor, target_id, "write")
+        elif resource_type == "note_group":
+            await note_ranges.check_folder(db, actor, target_id, "write", whole=True)
         user_id = await _find_user_id(db, actor, user)
         if action == "set":
             return _dump(
@@ -2227,7 +2364,7 @@ async def query_account(
     """查看账户 account：个人资料、存储空间 storage、操作审计日志 audit log、语义检索 embedding 配置、API Key 列表；超级管理员还可查看平台用户与邀请码。"""
     actor = _require_actor("account:read")
     page = {"limit": max(1, min(limit, 100)), "offset": max(0, offset)}
-    async with _mcp_session() as db:
+    async with _mcp_session(all_notes=True) as db:
         if section == "profile":
             user = await _load_user(db, actor)
             return {
@@ -2292,7 +2429,7 @@ async def manage_account(
             "set_user_level",
         ],
         Field(
-            description="use_embedding_model 切换或更新模型后需 reindex_embedding，旧向量不通用；*_invite_code(s)、set_open_registration 与 set_user_level 仅超级管理员"
+            description="*_embedding_model 语义检索模型，切换或更新后需 reindex_embedding，旧向量不通用；*_llm_model 内置大模型，删除后不可恢复；*_web_search 联网搜索服务，用于没有自带联网的大模型；*_invite_code(s)、set_open_registration 与 set_user_level 仅超级管理员"
         ),
     ],
     nickname: Annotated[str | None, Field(description="update_profile：昵称；\"\" 清除")] = None,
@@ -2306,7 +2443,7 @@ async def manage_account(
     embedding_model_id: Annotated[
         str | None,
         Field(
-            description="update / delete / restore / use_embedding_model（及 *_llm_model）必填；use 时 \"\" 为关闭；test 时可省略"
+            description="*_embedding_model 与 *_llm_model 的模型配置 id，见 query_account(section='embedding' / 'llm')；update / delete / restore / use 必填，use 时 \"\" 为关闭；test 时可省略"
         ),
     ] = None,
     provider: Annotated[
@@ -2318,7 +2455,7 @@ async def manage_account(
     base_url: Annotated[
         str | None,
         Field(
-            description="*_embedding_model：custom 必填，如 https://example.com/v1；bailian 新加坡填 https://dashscope-intl.aliyuncs.com/compatible-mode/v1，默认北京"
+            description="*_embedding_model / *_llm_model：custom 必填，如 https://example.com/v1；bailian 新加坡填 https://dashscope-intl.aliyuncs.com/compatible-mode/v1，默认北京"
         ),
     ] = None,
     embedding_api_key: Annotated[
@@ -2329,7 +2466,7 @@ async def manage_account(
     ] = None,
     model: Annotated[
         str | None,
-        Field(description="*_embedding_model：模型 id，如 openai/text-embedding-3-small、qwen3.7-text-embedding"),
+        Field(description="*_embedding_model / *_llm_model：服务商的模型名，可用 fetch_embedding_models / fetch_llm_models 查询"),
     ] = None,
     dimensions: Annotated[
         int | None, Field(description="*_embedding_model：向量维度；0 使用模型默认")
@@ -2368,9 +2505,9 @@ async def manage_account(
     user_id: Annotated[str | None, Field(description="set_user_level：目标用户 id")] = None,
     level: Annotated[int | None, Field(description="set_user_level：等级 1~6")] = None,
 ) -> dict[str, Any]:
-    """修改账户 account 设置：昵称头像、登录密码 password、语义检索 embedding 模型（添加 / 切换 / 测试 / 重建索引）、签发或删除 API Key（删除后立即失效且不可恢复）；超级管理员还可批量创建、修改、删除邀请码 invite code，开放或关闭注册，调整用户等级。"""
+    """修改账户 account 设置：昵称头像、登录密码 password、语义检索 embedding 模型（添加 / 切换 / 测试 / 重建索引）、内置大模型 LLM、联网搜索服务、签发或删除 API Key（删除后立即失效且不可恢复）；超级管理员还可批量创建、修改、删除邀请码 invite code，开放或关闭注册，调整用户等级。"""
     actor = _require_actor("account:write")
-    async with _mcp_session() as db:
+    async with _mcp_session(all_notes=True) as db:
         if action == "update_profile":
             user = await _load_user(db, actor)
             data = ProfileUpdateRequest(
@@ -2514,6 +2651,7 @@ async def manage_account(
                 "top_p": saved.top_p if saved else None,
                 "max_tokens": saved.max_tokens if saved else None,
                 "timeout_seconds": saved.timeout_seconds if saved else None,
+                "context_length": saved.context_length if saved else None,
             }
             if not fields["provider"] or not fields["model"]:
                 raise ToolError(f"action='{action}' 必须提供 provider 和 model")
@@ -2598,7 +2736,7 @@ async def manage_account(
 @mcp_server.resource("meow://notes/tree")
 async def resource_notes_tree() -> str:
     """当前账户的完整轻量笔记目录树（分组树与全部笔记的 id / group_id / title）。"""
-    actor = _require_actor("notes:read")
+    actor = _require_family("notes", "read")
     async with _mcp_session() as db:
         tree = await notes_service.get_note_tree(db, actor.tenant_id)
         return json.dumps(tree.model_dump(mode="json"), ensure_ascii=False, indent=2)
@@ -2607,7 +2745,7 @@ async def resource_notes_tree() -> str:
 @mcp_server.resource("meow://wiki/schema")
 async def resource_wiki_schema() -> str:
     """当前账户的 LLM Wiki 根目录、双链/溯源语法约定与自定义编纂规范。"""
-    actor = _require_actor("notes:read")
+    actor = _require_actor("wiki:read")
     async with _mcp_session() as db:
         cfg = await wiki_engine_service.get_wiki_config(db, actor.tenant_id)
         return json.dumps(cfg.model_dump(mode="json"), ensure_ascii=False, indent=2)

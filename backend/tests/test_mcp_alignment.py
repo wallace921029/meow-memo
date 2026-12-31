@@ -153,12 +153,7 @@ COVERED |= {
     "GET /wiki/automation": "query_wiki",
     "PUT /wiki/config": "manage_wiki:update_config",
     "GET /wiki/lint": "query_wiki",
-    "POST /wiki/lint": "query_wiki",
-    "POST /wiki/compile": "manage_wiki:compile",
-    "POST /wiki/compile/held": "manage_wiki:start_held",
-    "POST /wiki/query": "query_wiki",
-    "POST /wiki/query/stream": "query_wiki",
-    "POST /wiki/save-answer": "manage_wiki:save_answer",
+    "POST /wiki/save-answer": "manage_wiki:create_entry",
     "POST /wiki/topics/assign": "manage_note:update",
     "PATCH /wiki/topics/{group_id}": "manage_note_group:update",
     "DELETE /wiki/topics/{group_id}": "manage_note_group:delete",
@@ -174,7 +169,13 @@ COVERED |= {
 
 IRREVERSIBLE = "irreversible: only a person may do this on the web"
 SESSION = "browser sign-in, an MCP key authenticates on its own"
+BUILT_IN_MODEL = "runs the built-in model: an agent reads, judges and writes by itself"
 NOT_EXPOSED = {
+    "POST /wiki/lint": BUILT_IN_MODEL,
+    "POST /wiki/compile": BUILT_IN_MODEL,
+    "POST /wiki/compile/held": BUILT_IN_MODEL,
+    "POST /wiki/query": BUILT_IN_MODEL,
+    "POST /wiki/query/stream": BUILT_IN_MODEL,
     "DELETE /trash/empty": IRREVERSIBLE,
     "DELETE /trash/{resource_type}/{item_id}": IRREVERSIBLE,
     "GET /auth/registration-status": SESSION,
@@ -182,7 +183,7 @@ NOT_EXPOSED = {
     "POST /auth/login": SESSION,
     "POST /auth/refresh": SESSION,
     "GET /notes/export-all": "binary backup download for the browser",
-    "POST /wiki/topics/suggest": "an agent can sort the entries by itself",
+    "POST /wiki/topics/suggest": BUILT_IN_MODEL,
     "POST /settings/embedding/progress": "polled by the page to update its badges",
     "GET /public/shares/{share_token}": "anonymous visitor page",
     "POST /public/shares/{share_token}/verify": "anonymous visitor page",

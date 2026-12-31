@@ -16,13 +16,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import ensure_utc, utcnow
 from app.core.wiki_pages import WIKI_LOG_TAG, is_wiki_system_title
-from app.models.models import Note, NoteGroup, WikiConfig
+from app.models.models import KnowledgeDocument, Note, NoteGroup, NoteLink, WikiConfig
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteOut, NoteUpdate
 from app.schemas.wiki import (
     AutomationStatusOut,
     WikiCompiledNoteOut,
     WikiConfigOut,
     WikiConfigUpdate,
+    WikiEntryCreate,
     WikiHeldItemOut,
     WikiLintOut,
     WikiLintRequest,
@@ -417,14 +418,110 @@ async def organize_topics(db: AsyncSession, actor: ActorContext) -> int:
     return len(moved)
 
 
+def _with_frontmatter(content: str, tags: list[str]) -> str:
+    content = content.strip()
+    if content.startswith("---"):
+        return content
+    tag_lines = "\n".join(f"  - {tag}" for tag in tags)
+    head = f"tags:\n{tag_lines}\n" if tags else ""
+    return f"---\n{head}status: wiki\n---\n\n{content}"
+
+
+async def create_entry(db: AsyncSession, actor: ActorContext, payload: WikiEntryCreate) -> NoteOut:
+    """An entry that an agent wrote by itself. It is listed in the index and in the log."""
+    title = payload.title.strip()
+    if not title or not payload.content.strip():
+        raise HTTPException(status_code=422, detail="词条的标题和正文不能为空")
+    if is_wiki_system_title(title):
+        raise HTTPException(status_code=422, detail=f"「{title}」是 Wiki 的系统页面，请换一个标题")
+    root = await ensure_wiki_group(db, actor)
+    subtree = await wiki_links_service._collect_subtree_group_ids(db, actor.tenant_id, root.id)
+    group_id = payload.topic_id or root.id
+    if group_id not in subtree:
+        raise HTTPException(status_code=404, detail="Wiki 目录中没有这个主题")
+
+    # Links go by title, so a second entry with the same one could not be told apart.
+    entries = await db.execute(
+        select(Note.id, Note.title).where(
+            Note.tenant_id == actor.tenant_id,
+            Note.group_id.in_(subtree),
+            Note.deleted_at.is_(None),
+        )
+    )
+    same = next((id_ for id_, name in entries if name.strip().lower() == title.lower()), None)
+    if same is not None:
+        raise HTTPException(
+            status_code=409, detail=f"已有同名词条（note_id: {same}），请更新该词条或换一个标题"
+        )
+
+    created = await notes_service.create_note(
+        db,
+        actor,
+        NoteCreate(
+            title=title,
+            content=_with_frontmatter(payload.content, payload.tags),
+            group_id=group_id,
+            tags=payload.tags,
+        ),
+    )
+    summary = " ".join((payload.summary or "").split())
+    await wiki_topics.update_index(db, actor, root.id, {created.title: summary or "Wiki 词条"})
+    await _append_log(db, actor, root.id, f"**create** 新建词条 [[{created.title}]]")
+    return created
+
+
+async def mark_documents_compiled(
+    db: AsyncSession, actor: ActorContext, document_ids: list[str]
+) -> None:
+    """An agent has worked through these documents, so automatic compilation leaves them out.
+
+    An entry has to cite them: without a source, nobody could tell what became of a document.
+    """
+    wanted = list(dict.fromkeys(document_ids))
+    titles = dict(
+        (
+            await db.execute(
+                select(KnowledgeDocument.id, KnowledgeDocument.title).where(
+                    KnowledgeDocument.tenant_id == actor.tenant_id,
+                    KnowledgeDocument.id.in_(wanted),
+                    KnowledgeDocument.deleted_at.is_(None),
+                )
+            )
+        ).all()
+    )
+    if missing := [id_ for id_ in wanted if id_ not in titles]:
+        raise HTTPException(status_code=404, detail=f"文档不存在：{'、'.join(missing)}")
+    cited = set(
+        await db.scalars(
+            select(NoteLink.target_knowledge_doc_id)
+            .join(Note, Note.id == NoteLink.source_note_id)
+            .where(
+                NoteLink.tenant_id == actor.tenant_id,
+                NoteLink.target_knowledge_doc_id.in_(wanted),
+                Note.deleted_at.is_(None),
+            )
+        )
+    )
+    if uncited := [id_ for id_ in wanted if id_ not in cited]:
+        raise HTTPException(
+            status_code=400,
+            detail="还没有词条引用这些文档，请先用 [[kb:文档id|标题]] 注明出处："
+            + "、".join(f"《{titles[id_]}》" for id_ in uncited),
+        )
+    await wiki_jobs.mark_compiled(
+        db,
+        actor.tenant_id,
+        compiled={("document", id_): wiki_jobs.Progress() for id_ in wanted},
+        started_at=utcnow(),
+    )
+    await db.commit()
+
+
 async def save_answer_to_wiki(
     db: AsyncSession, actor: ActorContext, payload: WikiSaveAnswerRequest
 ) -> NoteOut:
     wiki_group = await ensure_wiki_group(db, actor, payload.wiki_group_id)
-    content = payload.content.strip()
-    if not content.startswith("---"):
-        tag_lines = "\n".join(f"  - {t}" for t in (payload.tags or ["wiki-synthesis"]))
-        content = f"---\ntags:\n{tag_lines}\nstatus: wiki\n---\n\n{content}"
+    content = _with_frontmatter(payload.content, payload.tags or ["wiki-synthesis"])
 
     created = await notes_service.create_note(
         db,

@@ -244,6 +244,8 @@ async def test_mcp_streamable_http_auth_scopes_tools_resources_and_audit(client)
                 "scopes": [
                     "notes:read",
                     "notes:write",
+                    "wiki:read",
+                    "wiki:write",
                     "todos:read",
                     "todos:write",
                     "tasks:read",

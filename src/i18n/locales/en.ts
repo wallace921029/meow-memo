@@ -978,16 +978,22 @@ export const en: TranslationSchema = {
     tabAudit: "Audit Logs",
     tabAccount: "Account Security",
     tabUsers: "Users",
-    scopeNotesRead: "Read and search folders, notes, and attachments; view trash",
+    scopeWikiRead:
+      "Read and search entries and attachments in the Wiki folder; view its schema and health check",
+    scopeWikiWrite:
+      "Create, edit, sort, soft-delete, and restore entries & topics; change Wiki settings",
+    scopeNotesRead:
+      "Read and search folders, notes, and attachments outside the Wiki; view trash",
     scopeNotesWrite:
-      "Create, update, soft-delete, and restore notes & folders; upload attachments; manage public shares",
+      "Create, update, soft-delete, and restore notes & folders outside the Wiki; upload attachments; manage public shares",
     scopeTodosRead: "Read todo lists, todos, subtasks, and attachments; view trash",
     scopeTodosWrite:
       "Create, update, complete, soft-delete, and restore todos & lists; upload attachments",
     scopeTasksRead: "Read projects, boards, tasks, subtasks, and attachments; view trash",
     scopeTasksWrite:
       "Create, update, move, soft-delete, and restore projects & tasks; upload attachments",
-    scopeKnowledgeRead: "Search and read library documents; view trash",
+    scopeKnowledgeRead:
+      "Search and read library documents; view trash. Needed to write the Wiki from your sources",
     scopeKnowledgeWrite: "Create libraries; add, update, soft-delete, and restore documents",
     scopeMemoriesRead: "Read and search memories, fetch context; view trash",
     scopeMemoriesWrite: "Create, update, promote, soft-delete, and restore memories",
@@ -998,6 +1004,7 @@ export const en: TranslationSchema = {
     scopeAccountWrite: "Change profile, password, and embedding settings, issue or delete API keys; superadmins can also manage invite codes, open or close registration, and set user levels",
     scopeGroupContent: "Workspace Modules",
     scopeGroupSensitive: "Social & Account Security",
+    scopeModuleWiki: "Wiki",
     scopeModuleNotes: "Notes",
     scopeModuleTodos: "Todos",
     scopeModuleTasks: "Tasks",

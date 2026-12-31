@@ -444,6 +444,14 @@ class WikiQueryOut(BaseModel):
     )
 
 
+class WikiEntryCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    content: str = Field(min_length=1)
+    summary: str | None = Field(default=None, max_length=200, description="For the index.")
+    topic_id: str | None = Field(default=None, description="A folder in the Wiki.")
+    tags: list[str] = Field(default_factory=list)
+
+
 class WikiSaveAnswerRequest(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     content: str = Field(min_length=1)

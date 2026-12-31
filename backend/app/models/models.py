@@ -387,6 +387,10 @@ class McpApiKey(Base):
     key_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     scopes: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    # See `mcp_scopes`.
+    scope_version: Mapped[int] = mapped_column(
+        Integer, default=2, server_default="2", nullable=False
+    )
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

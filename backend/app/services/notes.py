@@ -572,8 +572,14 @@ async def update_group(
 
 
 async def delete_group(
-    db: AsyncSession, actor: ActorContext, group_id: str, delete_notes: bool = False
+    db: AsyncSession,
+    actor: ActorContext,
+    group_id: str,
+    delete_notes: bool = False,
+    *,
+    keep_notes_in: str | None = None,
 ) -> None:
+    """Without `delete_notes`, the notes go to `keep_notes_in`, by default outside of all folders."""
     group, role, root_gid = await resolve_note_group_access(db, actor.tenant_id, group_id)
     if role != "owner":
         if not role_at_least(role, "editor") or root_gid == group.id:
@@ -609,7 +615,7 @@ async def delete_group(
             Note.deleted_at.is_(None),
         )
     )
-    fallback_parent = group.parent_id if role != "owner" else None
+    fallback_parent = group.parent_id if role != "owner" else keep_notes_in
     for note in notes_res.scalars().all():
         if delete_notes:
             note.deleted_at = now

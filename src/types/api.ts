@@ -644,6 +644,8 @@ export interface EmbeddingTestResponse {
 export type McpScope =
   | "notes:read"
   | "notes:write"
+  | "wiki:read"
+  | "wiki:write"
   | "todos:read"
   | "todos:write"
   | "tasks:read"

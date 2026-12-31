@@ -178,8 +178,10 @@ flowchart TB
   - 创建时仅展示一次完整明文 Key；数据库只保存 `key_prefix`（用于识别）与 `SHA-256` 哈希。
   - 支持随时吊销（Revoke）与设置过期时间。
 - **精细权限 Scope**：
-  - `notes:read`：读取分组树、笔记列表、笔记正文、搜索笔记
-  - `notes:write`：创建/编辑/移动/软删除笔记与分组
+  - `wiki:read`：读取、搜索 Wiki 目录内的词条，查看编纂规范与巡检结果
+  - `wiki:write`：创建/编辑/归类/软删除词条与主题，修改 Wiki 设置
+  - `notes:read`：读取、搜索 Wiki 目录以外的分组与笔记
+  - `notes:write`：创建/编辑/移动/软删除 Wiki 目录以外的笔记与分组
   - `knowledge:read`：搜索与阅读知识库文档
   - `knowledge:write`：创建/编辑/软删除知识库，添加/修改/软删除文档
   - `memories:read`：读取与搜索各层级记忆、获取上下文聚合包
@@ -235,20 +237,28 @@ flowchart TB
 | 模块 | 读取 | 写入（`action`） |
 | --- | --- | --- |
 | 全局 | `unified_search` | |
-| 笔记 `notes:*` | `list_notes`、`get_note` | `manage_note`（create / update / delete / restore / share / unshare）、`manage_note_group` |
+| 笔记 `notes:*` / 词条 `wiki:*` | `list_notes`、`get_note` | `manage_note`（create / update / patch / restore_revision / delete / restore / share / unshare）、`manage_note_group` |
+| Wiki `wiki:*` | `query_wiki`（config / lint / automation） | `manage_wiki`（create_entry / mark_compiled / update_config） |
 | 待办 `todos:*` | `list_todos` | `manage_todo`、`manage_todo_list` |
 | 任务 `tasks:*` | `query_tasks`（projects / board / list / detail） | `manage_task`（含 move）、`manage_task_project`（含泳道增删改、恢复与重排） |
 | 子任务 | 随父项返回 | `manage_subtask`（待办与任务通用） |
-| 知识库 `knowledge:*` | `query_knowledge`（search / bases / documents / read） | `manage_knowledge`（知识库与文档的增删改、恢复，add_text / add_url / upload / create_upload_url / retry_document） |
+| 知识库 `knowledge:*` | `query_knowledge`（search / bases / documents / read / text / citations） | `manage_knowledge`（知识库与文档的增删改、恢复，add_text / add_url / upload / create_upload_url / retry_document） |
 | 记忆 `memories:*` | `get_memory_context`、`list_memories` | `manage_memory`（含 promote 提炼升级） |
 | 附件 | `list_files` | `manage_file`（upload / create_upload_url / delete / restore） |
 | 回收站 | `list_trash` | 各 `manage_*` 的 `restore` |
 | 好友协作 `friends:*` | `list_people` | `manage_friend`、`manage_collaborator` |
-| 账户与平台 `account:*` | `query_account`（用户信息 / 审计日志 / Embedding / API Key / 平台用户 / 邀请码） | `manage_account`（含邀请码批量创建、修改、删除与恢复，开放或关闭注册） |
+| 账户与平台 `account:*` | `query_account`（用户信息 / 审计日志 / Embedding / 大模型 / 联网搜索 / API Key / 平台用户 / 邀请码） | `manage_account`（含 Embedding、大模型与联网搜索配置，邀请码批量创建、修改、删除与恢复，开放或关闭注册） |
 
+- 词条就是 Wiki 目录中的笔记，用同一组笔记工具读写，但权限分开：`wiki:*` 只管 Wiki 目录及其子分组，`notes:*` 只管目录之外（含好友共享的笔记），两者都有即为全部。范围检查集中在 `backend/app/services/note_ranges.py`：读取在会话级过滤 `Note` / `NoteGroup` / `FileAsset`，写入逐一检查目标。新增会读写笔记的工具时，需同时加入 `backend/tests/test_mcp_wiki_scopes.py`。
+- 跨界移动笔记或分组、移动 / 删除 / 共享包含 Wiki 的上级分组，需要两种写权限。更换 Wiki 目录还需要 `notes:read` 与 `notes:write`；开启自动编译需要 `notes:read` 与 `knowledge:read`，因为词条会写入这些内容。
+- 指向范围外笔记的双链仍显示为有效，但不返回目标的 id 与标题，反向链接则不列出。审计日志（`account:read`）包含所有模块的操作摘要，不受此限制。
+- `wiki:*` 推出前签发的 Key，若有 `notes:*` 会自动补上对应的 `wiki:*`，仅执行一次。
 - 附件与回收站没有独立 Scope，按所属对象的模块校验：只有 `notes:read` 的 Key 只能看到笔记的附件和已删除笔记。
 - `manage_collaborator` 需要 `friends:write` 加上对应模块的写权限；`list_people` 查看某对象的成员只需该模块的读权限。
-- 除彻底删除与清空回收站外，MCP 与账户所有者权限对等。另外不提供登录注册和整库 ZIP 导出（笔记可逐篇读取）。
+- Wiki 的问答、编译与语义巡检会调用内置大模型，只在网页端提供：外部 Agent 本身就是大模型，应自行阅读资料、撰写词条。词条用 `[[kb:文档id|标题]]` 引用文档后，该文档即视为已编译；处于搁置或分段编译中的文档还需 `mark_compiled`。
+- 没有 `knowledge:read` 的 Key 看不到知识库文档的标题，包括笔记引用、Wiki 巡检与自动化状态中的标题。
+- 长笔记按 `max_chars`（默认 20000 字符）分段返回，用 `content_range.next_start` 继续读取。
+- 除彻底删除、清空回收站和上述内置大模型功能外，MCP 与账户所有者权限对等。另外不提供登录注册和整库 ZIP 导出（笔记可逐篇读取）。
 - `account:*` 在网页端创建 Key 时默认不勾选，已有 Key 不会自动获得。平台管理操作还要求 Key 的所有者是超级管理员。
 - `create_mcp_key` 只能签发权限和有效期都不超过自身的 Key；`query_account` 不返回已有 Key 的明文；改密码需要当前密码；更换 Embedding 地址需要重新提供密钥。
 - 上传：`upload` 把内容放在工具参数里，受 MCP SDK 默认 4 MB 请求体限制，Base64 后约合 3 MB 原文件。更大的文件用 `create_upload_url` 取得 15 分钟有效的直传链接（`POST /files/upload-by-ticket`），上限与网页端相同；Key 被删除或过期后链接立即失效。
@@ -256,7 +266,8 @@ flowchart TB
 
 ### 6.2 MCP Resources
 
-- `meow://notes/tree`（需 `notes:read`）：当前租户的分组与笔记目录树摘要
+- `meow://notes/tree`（需 `notes:read` 或 `wiki:read`）：当前租户的分组与笔记目录树摘要
+- `meow://wiki/schema`（需 `wiki:read`）：Wiki 目录与编纂规范
 - `meow://todos/today`（需 `todos:read`）：今日到期与逾期未完成待办
 - `meow://tasks/board`（需 `tasks:read`）：全部任务项目及首个项目的看板
 - `meow://memories/long`（需 `memories:read`）：所有活跃长期记忆列表

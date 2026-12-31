@@ -87,6 +87,7 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
     from app.core.embedding_chunks import move_embeddings
     from app.core.embedding_models import move_embedding_configs
     from app.core.invite_codes import move_platform_invite_code
+    from app.core.mcp_scopes import split_note_scopes
     from app.core.note_images import ensure_file_placement
     from app.core.soft_delete import ensure_soft_delete_columns
     from app.models.models import new_uuid
@@ -104,6 +105,7 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
                 ensure_file_placement(sync_conn)
             ensure_soft_delete_columns(sync_conn)
             move_platform_invite_code(sync_conn)
+            split_note_scopes(sync_conn)
             move_embedding_configs(sync_conn)
             move_embeddings(sync_conn)
             if "users" in tables:

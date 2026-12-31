@@ -14,6 +14,7 @@ import {
   Library,
   Plus,
   Shield,
+  Sparkles,
   Trash2,
   Users,
   type LucideIcon,
@@ -55,6 +56,8 @@ interface ScopeModuleGroup {
 }
 
 const DEFAULT_SCOPES: McpScope[] = [
+  "wiki:read",
+  "wiki:write",
   "notes:read",
   "notes:write",
   "knowledge:read",
@@ -75,6 +78,15 @@ export default function McpPage() {
     {
       title: t("settings.scopeGroupContent"),
       modules: [
+        {
+          id: "wiki",
+          label: t("settings.scopeModuleWiki"),
+          icon: Sparkles,
+          scopes: [
+            { value: "wiki:read", kind: "read", desc: t("settings.scopeWikiRead") },
+            { value: "wiki:write", kind: "write", desc: t("settings.scopeWikiWrite") },
+          ],
+        },
         {
           id: "notes",
           label: t("settings.scopeModuleNotes"),

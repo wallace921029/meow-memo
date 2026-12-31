@@ -17,6 +17,8 @@ JWT_ALGORITHM = "HS256"
 VALID_MCP_SCOPES = (
     "notes:read",
     "notes:write",
+    "wiki:read",
+    "wiki:write",
     "todos:read",
     "todos:write",
     "tasks:read",

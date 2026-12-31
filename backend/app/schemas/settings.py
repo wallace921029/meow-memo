@@ -9,6 +9,8 @@ from pydantic import BaseModel, Field
 McpScope = Literal[
     "notes:read",
     "notes:write",
+    "wiki:read",
+    "wiki:write",
     "todos:read",
     "todos:write",
     "tasks:read",

@@ -12,6 +12,7 @@ from app.models.models import (
     EmbeddingChunk,
     Memory,
     Note,
+    NoteGroup,
     TaskColumn,
     TaskItem,
     TaskProject,
@@ -134,6 +135,25 @@ def _extract_snippet(content: str, query: str, max_len: int = 180) -> str:
     return f"{prefix}{compact[start:end]}{suffix}"
 
 
+async def _with_subfolders(db: AsyncSession, owner_ids: set[str], group_id: str) -> set[str]:
+    rows = await db.execute(
+        select(NoteGroup.id, NoteGroup.parent_id).where(
+            NoteGroup.tenant_id.in_(owner_ids), NoteGroup.deleted_at.is_(None)
+        )
+    )
+    children: dict[str | None, list[str]] = {}
+    for id_, parent_id in rows:
+        children.setdefault(parent_id, []).append(id_)
+    found: set[str] = set()
+    pending = [group_id]
+    while pending:
+        current = pending.pop()
+        if current not in found:
+            found.add(current)
+            pending.extend(children.get(current, []))
+    return found
+
+
 async def unified_search(
     db: AsyncSession,
     tenant_id: str,
@@ -170,7 +190,10 @@ async def unified_search(
 
         stmt = select(Note).where(Note.deleted_at.is_(None), or_(*access_filters))
         if req.note_group_id:
-            stmt = stmt.where(Note.group_id == req.note_group_id)
+            folders = await _with_subfolders(
+                db, {tenant_id, *group_scope.group_owner_ids.values()}, req.note_group_id
+            )
+            stmt = stmt.where(Note.group_id.in_(folders))
         notes = list((await db.execute(stmt)).scalars().all())
         if req.tag:
             tl = req.tag.strip().lower()
