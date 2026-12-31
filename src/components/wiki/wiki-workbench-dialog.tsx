@@ -46,6 +46,7 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
+import { NoLlmHint } from "@/components/wiki/no-llm-hint";
 import { NewConversationButton, WikiAskPanel } from "@/components/wiki/wiki-ask-panel";
 import {
   KnowledgeBaseDocPicker,
@@ -408,21 +409,7 @@ export function WikiWorkbenchDialog({
 
       <ResponsiveModalBody className="space-y-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:max-h-[68dvh] sm:pb-5">
           {config && !config.has_active_llm && (tab === "compile" || tab === "query") && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/[0.06] px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
-              <span className="flex-1 leading-5">{t("wiki.noLlmNotice")}</span>
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-8 shrink-0 rounded-xl text-xs"
-                onClick={() => {
-                  onOpenChange(false);
-                  navigate("/settings/ai");
-                }}
-              >
-                <Bot className="size-3.5" />
-                {t("llm.goConfigure")}
-              </Button>
-            </div>
+            <NoLlmHint onNavigate={() => onOpenChange(false)} />
           )}
 
           {/* TAB 1: COMPILE / INGEST */}

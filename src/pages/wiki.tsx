@@ -58,6 +58,7 @@ import { useHideMobileDock } from "@/components/layout/shell-sidebar-context";
 import { MarkdownSlashEditor } from "@/components/notes/markdown-slash-editor";
 import { NoteShareDialog } from "@/components/notes/note-share-dialog";
 import { NoteLinksPanel } from "@/components/wiki/note-links-panel";
+import { NoLlmHint } from "@/components/wiki/no-llm-hint";
 import { NoteRevisionsDialog } from "@/components/wiki/note-revisions-dialog";
 import { WikilinkAutocomplete } from "@/components/wiki/wikilink-autocomplete";
 import { detectWikilinkQuery, type WikiAutocompleteMatch } from "@/components/wiki/wikilink-query";
@@ -787,22 +788,6 @@ export default function WikiPage() {
                 />
               )}
 
-              {/* No active LLM banner */}
-              {config && !config.has_active_llm && (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/[0.06] px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
-                  <span className="flex-1 leading-5">{t("wiki.noLlmNotice")}</span>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 shrink-0 rounded-xl text-xs"
-                    onClick={() => navigate("/settings/ai")}
-                  >
-                    <Bot className="size-3.5" />
-                    {t("llm.goConfigure")}
-                  </Button>
-                </div>
-              )}
-
               {/* Main Q&A Input Card */}
               <div className={cn(!inConversation && "glass-card space-y-3 rounded-3xl p-5 sm:p-6")}>
                 {!inConversation && (
@@ -818,6 +803,7 @@ export default function WikiPage() {
                   openDocument={(id) => navigate(`/knowledge/${id}`)}
                   saved={(note) => void handleAnswerSaved(note)}
                 />
+                {config && !config.has_active_llm && <NoLlmHint />}
               </div>
 
               {/* Stats & Quick Actions Strip */}
