@@ -25,6 +25,10 @@ class ProtocolError(ValueError):
     """The provider answered, but without a usable message."""
 
 
+class RefusedError(ProtocolError):
+    """The model does not want to work with this text."""
+
+
 def auth_headers(provider: str, api_key: str | None) -> dict[str, str]:
     if provider == "anthropic":
         headers = {"anthropic-version": ANTHROPIC_VERSION}
@@ -64,10 +68,15 @@ def request_body(
             body["tools"] = [_anthropic_tool(tool) for tool in tools]
             body["tool_choice"] = {"type": tool_choice} if tool_choice else None
     else:
-        body["messages"] = [{k: v for k, v in m.items() if k != "native"} for m in messages]
+        body["messages"] = [
+            {k: v for k, v in m.items() if k not in ("native", "cut")} for m in messages
+        ]
         body["max_completion_tokens" if provider == "kimi" else "max_tokens"] = max_tokens
         if json_mode:
             body["response_format"] = {"type": "json_object"}
+        if provider == "openrouter":
+            # It would leave out the middle of a long prompt for small models, without saying so.
+            body["plugins"] = [{"id": "context-compression", "enabled": False}]
         if tools:
             # Zhipu knows no other choice than "auto".
             choice = None if provider == "zhipu" else tool_choice
@@ -80,15 +89,18 @@ def without_json_mode(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def read_message(provider: str, data: dict[str, Any]) -> dict[str, Any]:
-    """The answer as a message of Chat Completions."""
+    """The answer as a message of Chat Completions. `cut` tells that the model could not finish it."""
     if provider == "openai":
         return _read_responses(data)
     if provider == "anthropic":
         return _read_anthropic(data)
-    message = data["choices"][0]["message"]
+    choice = data["choices"][0]
+    message = choice["message"]
     if not isinstance(message, dict):
         raise TypeError("message is not an object")
-    return message
+    if choice.get("finish_reason") in ("content_filter", "sensitive"):
+        raise RefusedError("模型出于安全策略拒绝回答")
+    return message | {"cut": True} if choice.get("finish_reason") == "length" else message
 
 
 def _native(provider: str, message: dict[str, Any]) -> list[dict[str, Any]] | None:
@@ -140,6 +152,8 @@ def _responses_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _read_responses(data: dict[str, Any]) -> dict[str, Any]:
     if data.get("status") == "failed":
         raise ProtocolError(str((data.get("error") or {}).get("message") or "failed"))
+    if (data.get("incomplete_details") or {}).get("reason") == "content_filter":
+        raise RefusedError("模型出于安全策略拒绝回答")
     text: list[str] = []
     calls: list[dict[str, Any]] = []
     citations: list[dict[str, Any]] = []
@@ -159,6 +173,7 @@ def _read_responses(data: dict[str, Any]) -> dict[str, Any]:
         "tool_calls": calls,
         "annotations": citations,
         "native": {"provider": "openai", "items": items},
+        "cut": data.get("status") == "incomplete",
     }
 
 
@@ -217,7 +232,7 @@ def _anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _read_anthropic(data: dict[str, Any]) -> dict[str, Any]:
     if data.get("stop_reason") == "refusal":
-        raise ProtocolError("模型出于安全策略拒绝回答")
+        raise RefusedError("模型出于安全策略拒绝回答")
     text: list[str] = []
     calls: list[dict[str, Any]] = []
     citations: list[dict[str, Any]] = []
@@ -243,4 +258,5 @@ def _read_anthropic(data: dict[str, Any]) -> dict[str, Any]:
         "tool_calls": calls,
         "annotations": citations or results,
         "native": {"provider": "anthropic", "items": blocks},
+        "cut": data.get("stop_reason") in ("max_tokens", "model_context_window_exceeded"),
     }

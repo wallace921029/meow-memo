@@ -228,6 +228,13 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
                     sync_conn.execute(
                         text("ALTER TABLE llm_models ADD COLUMN timeout_seconds INTEGER")
                     )
+                for name in ("context_length", "detected_context_length"):
+                    if name not in cols:
+                        sync_conn.execute(text(f"ALTER TABLE llm_models ADD COLUMN {name} INTEGER"))
+            if "wiki_compile_jobs" in tables:
+                cols = {c["name"] for c in inspector.get_columns("wiki_compile_jobs")}
+                if "progress" not in cols:
+                    sync_conn.execute(text("ALTER TABLE wiki_compile_jobs ADD COLUMN progress JSON"))
             if "wiki_configs" in tables:
                 cols = {c["name"] for c in inspector.get_columns("wiki_configs")}
                 if "auto_embedding" not in cols:

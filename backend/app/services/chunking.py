@@ -28,8 +28,8 @@ TINY = 16
 MAX_LEAD = 60
 # Bounds the work for unusual notes with a huge number of tiny sections.
 MAX_UNITS = 64
-# Default limit: the rest of an extremely long note is found by keyword only.
-MAX_CHARS = 200_000
+# As much as a document may have. The rest of an even longer note is found by keyword only.
+MAX_CHARS = 3_000_000
 
 # Price of cutting before a unit.
 CUT_HEADING = 0.0

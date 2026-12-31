@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertCircle, CheckCircle2, ExternalLink } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
@@ -14,17 +14,17 @@ import {
 } from "@/components/ui/responsive-modal";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import type { EmbeddingModel, EmbeddingProvider, EmbeddingTestResponse } from "@/types/api";
+import type {
+  EmbeddingModel,
+  EmbeddingProvider,
+  EmbeddingRemoteModel,
+  EmbeddingTestResponse,
+} from "@/types/api";
 import { BAILIAN_REGIONS, PROVIDER_IDS, PROVIDERS } from "./embedding-providers";
+import { ModelPicker } from "./model-picker";
 
-const OTHER = "other";
+// Notes and documents come in parts of a few hundred tokens, but a memory can be longer.
+const SHORT_INPUT = 2048;
 const FIELD = "h-9.5 rounded-xl bg-secondary";
 
 interface EmbeddingModelDialogProps {
@@ -115,19 +115,25 @@ function EmbeddingModelForm({
   const [customUrl, setCustomUrl] = useState(saved?.provider === "custom" ? saved.base_url : "");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState(saved?.model ?? PROVIDERS.openrouter.models[0].id);
-  const [otherModel, setOtherModel] = useState(
-    () =>
-      saved !== null &&
-      saved.provider !== "custom" &&
-      !PROVIDERS[saved.provider].models.some((m) => m.id === saved.model),
-  );
   const [dimensions, setDimensions] = useState(saved?.dimensions ? String(saved.dimensions) : "");
   const [busy, setBusy] = useState<"save" | "test" | null>(null);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const preset = provider === "custom" ? null : PROVIDERS[provider];
-  const presetModels =
-    preset?.models.filter((m) => provider !== "bailian" || !m.region || m.region === region) ?? [];
+  const recommended = useMemo(
+    () =>
+      (preset?.models ?? [])
+        .filter((m) => provider !== "bailian" || !m.region || m.region === region)
+        .map((m) => ({ id: m.id, note: t(m.hintKey) })),
+    [preset, provider, region, t],
+  );
+  const describe = useCallback(
+    ({ name, context_length: tokens }: EmbeddingRemoteModel) =>
+      [name, tokens !== null && tokens < SHORT_INPUT && t("embedding.shortInput", { tokens })]
+        .filter(Boolean)
+        .join(" · ") || null,
+    [t],
+  );
   const baseUrl =
     provider === "bailian" ? region : provider === "custom" ? customUrl.trim() : undefined;
   // A stored key stays with the address it was entered for.
@@ -141,7 +147,6 @@ function EmbeddingModelForm({
     if (next === provider) return;
     setProvider(next);
     setModel(next === "custom" ? "" : PROVIDERS[next].models[0].id);
-    setOtherModel(false);
     setDimensions("");
     setApiKey("");
     setResult(null);
@@ -268,56 +273,31 @@ function EmbeddingModelForm({
           />
         </div>
 
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <Label htmlFor={preset ? undefined : "emb-model"} className="text-xs">
-              {t("embedding.model")}
-            </Label>
-            {preset && <DocLink href={preset.modelsUrl}>{t("embedding.allModels")}</DocLink>}
-          </div>
-          {preset && (
-            <Select
-              value={otherModel ? OTHER : model}
-              onValueChange={(value) => {
-                if (!value) return;
-                setOtherModel(value === OTHER);
-                setModel(value === OTHER ? "" : value);
-                // A size chosen for one model is often invalid for another.
-                setDimensions("");
-              }}
-            >
-              <SelectTrigger
-                aria-label={t("embedding.model")}
-                className="h-9.5 w-full rounded-xl bg-secondary px-3 text-[13px]"
-              >
-                <SelectValue>{otherModel ? t("embedding.otherModel") : model}</SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                {presetModels.map((m) => (
-                  <SelectItem key={m.id} value={m.id}>
-                    <span className="flex flex-col py-0.5">
-                      <span className="text-[13px]">{m.id}</span>
-                      <span className="text-[11px] text-muted-foreground">{t(m.hintKey)}</span>
-                    </span>
-                  </SelectItem>
-                ))}
-                <SelectItem value={OTHER}>{t("embedding.otherModel")}</SelectItem>
-              </SelectContent>
-            </Select>
-          )}
-          {(!preset || otherModel) && (
-            <Input
-              id="emb-model"
-              aria-label={t("embedding.model")}
-              required
-              maxLength={255}
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              placeholder={t("embedding.modelPlaceholder")}
-              className={FIELD}
-            />
-          )}
-        </div>
+        <ModelPicker
+          source={provider === "bailian" ? region : provider}
+          endpoint="/settings/embedding/remote-models"
+          request={{
+            model_id: saved?.id ?? null,
+            provider,
+            base_url: baseUrl || null,
+            api_key: apiKey.trim() || null,
+          }}
+          describe={describe}
+          recommended={recommended}
+          // The list of OpenRouter is public.
+          autoFetch={provider === "openrouter" || keepsKey}
+          canFetch={
+            provider === "openrouter" ||
+            Boolean(provider === "custom" ? customUrl.trim() : apiKey.trim() || keepsKey)
+          }
+          value={model}
+          onChange={setModel}
+          onPick={(id) => {
+            // A size chosen for one model is often invalid for another.
+            if (id !== model) setDimensions("");
+            setModel(id);
+          }}
+        />
 
         <div className="space-y-1.5">
           <Label htmlFor="emb-dimensions" className="text-xs">

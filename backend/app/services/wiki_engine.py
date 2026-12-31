@@ -1,6 +1,6 @@
-"""LLM Wiki engine: Schema config, built-in LLM compilation (Ingest), Save-Answer, and Lint.
+"""LLM Wiki engine: Schema config, Save-Answer, and Lint.
 
-Questions are answered in `wiki_ask`.
+Sources are compiled in `wiki_compile`, and questions are answered in `wiki_ask`.
 """
 
 from __future__ import annotations
@@ -8,39 +8,36 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import asc, desc, select
+from sqlalchemy import asc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import ensure_utc, utcnow
 from app.core.wiki_pages import WIKI_LOG_TAG, is_wiki_system_title
-from app.models.models import KnowledgeChunk, KnowledgeDocument, Note, NoteGroup, WikiConfig
+from app.models.models import Note, NoteGroup, WikiConfig
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteOut, NoteUpdate
 from app.schemas.wiki import (
     AutomationStatusOut,
-    NotePatchRequest,
     WikiCompiledNoteOut,
-    WikiCompileRequest,
-    WikiCompileResultOut,
     WikiConfigOut,
     WikiConfigUpdate,
+    WikiHeldItemOut,
     WikiLintOut,
     WikiLintRequest,
     WikiSaveAnswerRequest,
     WikiSemanticIssueOut,
 )
 from app.services import embedding as embedding_service
-from app.services import embedding_queue
 from app.services import llm as llm_service
 from app.services import notes as notes_service
 from app.services import web_search, wiki_jobs
 from app.services import wiki_links as wiki_links_service
 from app.services import wiki_topics
 from app.services.audit import ActorContext, record_audit
-from app.services.frontmatter import parse_frontmatter
+from app.services.llm_limits import count_tokens
+from app.services.source_parts import cut_part
 
 logger = logging.getLogger(__name__)
 
@@ -72,18 +69,6 @@ DEFAULT_WIKI_SCHEMA = """# Meow Memo LLM Wiki 编纂规范（Schema）
    - 每个主题是 Wiki 目录下的一个子分组，新词条放进最贴切的主题；`index` 与 `log` 留在 Wiki 目录本身。
    - 优先使用已有主题；新主题应是能容纳多篇词条的大类，名称 2~8 个字。
 """
-
-_MAX_SOURCE_CHARS = 18_000
-_MAX_TOTAL_SOURCE_CHARS = 48_000
-# Existing entries shown to the model, which decides between updating one and adding a new one.
-_MAX_CATALOG_NOTES = 40
-# Added to the similarity (at most 1) of an entry whose title is in the sources.
-_TITLE_MENTION_SCORE = 0.35
-# How long a compile waits for the vectors of notes that were just saved.
-_EMBEDDING_WAIT_SECONDS = 20.0
-# Text of the entries shown while new content is merged into them. The rest of a longer entry
-# cannot be edited, but is kept.
-_MAX_MERGE_CHARS = 48_000
 
 
 def _build_effective_schema(custom_schema: str) -> str:
@@ -146,6 +131,7 @@ async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationS
     lint = await wiki_links_service.lint_wiki_graph(db, tenant_id, group_id=cfg.wiki_group_id)
     embedding_missing = active_emb is not None and emb_overview.indexed_count < emb_overview.indexable_count
     jobs = await wiki_jobs.get_status(db, tenant_id) if cfg.auto_wiki_compile else wiki_jobs.JobStatus()
+    part: tuple[int, int] | None = runtime["wiki_current_part"]  # type: ignore[assignment]
     return AutomationStatusOut(
         auto_embedding=cfg.auto_embedding,
         auto_wiki_compile=cfg.auto_wiki_compile,
@@ -166,6 +152,12 @@ async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationS
         wiki_queue_pending=max(0, jobs.waiting - int(runtime["wiki_current_item"] is not None)),
         wiki_running=bool(runtime["wiki_running"]),
         wiki_current_item=runtime["wiki_current_item"],  # type: ignore[arg-type]
+        wiki_current_part=part[0] if part else None,
+        wiki_current_parts=part[1] if part else None,
+        wiki_held_items=[
+            WikiHeldItemOut(kind=item.kind, id=item.id, title=item.title, parts=item.parts)
+            for item in jobs.held
+        ],
         wiki_last_error=jobs.last_error,
         wiki_retry_at=jobs.retry_at,
         wiki_failed_count=jobs.failed,
@@ -313,22 +305,11 @@ async def ensure_wiki_group(
     return grp
 
 
-async def _load_document_full_text(db: AsyncSession, doc: KnowledgeDocument) -> str:
-    if doc.kind == "text" and doc.content:
-        return doc.content[:_MAX_SOURCE_CHARS]
-    chunks = list(
-        (
-            await db.execute(
-                select(KnowledgeChunk.text)
-                .where(KnowledgeChunk.document_id == doc.id)
-                .order_by(asc(KnowledgeChunk.chunk_index))
-            )
-        )
-        .scalars()
-        .all()
-    )
-    joined = "\n\n".join(chunks)
-    return joined[:_MAX_SOURCE_CHARS]
+class UnusableJson(HTTPException):
+    """The model answered, but not in the way it was asked to."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
 
 
 def extract_json_object(raw: str) -> dict[str, Any]:
@@ -346,158 +327,10 @@ def extract_json_object(raw: str) -> dict[str, Any]:
         except json.JSONDecodeError as exc:
             problem = problem or exc
     else:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"大模型返回的结构化结果格式异常，请重试：{problem}",
-        ) from problem
+        raise UnusableJson(f"大模型返回的结构化结果格式异常，请重试：{problem}") from problem
     if not isinstance(parsed, dict):
-        raise HTTPException(status_code=502, detail="大模型返回结果不是有效的 JSON 对象")
+        raise UnusableJson("大模型返回结果不是有效的 JSON 对象")
     return parsed
-
-
-async def _pick_catalog_notes(
-    db: AsyncSession,
-    tenant_id: str,
-    group_ids: set[str],
-    *,
-    sources_text: str,
-    document_ids: list[str],
-    source_note_ids: list[str],
-) -> list[Note]:
-    """The Wiki entries that the sources most likely belong to, or all of a small Wiki.
-
-    Without vectors, entries named in the sources come first, then the latest ones.
-    """
-    rows = await db.scalars(
-        select(Note)
-        .where(
-            Note.tenant_id == tenant_id,
-            Note.group_id.in_(group_ids),
-            Note.deleted_at.is_(None),
-        )
-        .order_by(desc(Note.updated_at))
-    )
-    notes = [n for n in rows if not is_wiki_system_title(n.title)]
-    if len(notes) <= _MAX_CATALOG_NOTES:
-        return notes
-    # The source, or an entry of the compile before, may have been saved a moment ago.
-    await embedding_queue.wait_until_idle(tenant_id, _EMBEDDING_WAIT_SECONDS)
-    similarity = await embedding_service.score_notes_by_sources(
-        db,
-        tenant_id,
-        [n.id for n in notes],
-        document_ids=document_ids,
-        source_note_ids=source_note_ids,
-        max_chars=_MAX_SOURCE_CHARS,
-    )
-    haystack = sources_text.lower()
-
-    def score(note: Note) -> float:
-        title = note.title.strip().lower()
-        mentioned = len(title) > 1 and title in haystack
-        return similarity.get(note.id, 0.0) + (_TITLE_MENTION_SCORE if mentioned else 0.0)
-
-    # Sorting is stable, so entries with the same score stay in order of their last update.
-    return sorted(notes, key=score, reverse=True)[:_MAX_CATALOG_NOTES]
-
-
-async def _request_entry_edits(
-    db: AsyncSession,
-    tenant_id: str,
-    schema: str,
-    instruction: str,
-    drafts: list[tuple[Note, str]],
-) -> dict[str, dict[str, Any]]:
-    """Ask how to work each draft into its entry, now that the model can read the whole entry.
-
-    The answer holds only changes, so what the model leaves out or cuts short is not lost.
-    """
-    limit = _MAX_MERGE_CHARS // len(drafts)
-    system_prompt = (
-        f"{schema}\n\n"
-        "现在要把新内容合并进已有词条。词条原文由系统保留，你只需返回改动，不要复述全文。\n"
-        "请严格返回单个 JSON 对象（不要输出 JSON 以外的解释文字），格式如下：\n"
-        "{\n"
-        '  "entries": [\n'
-        "    {\n"
-        '      "note_id": "词条 id",\n'
-        '      "edits": [{"old_text": "原文片段", "new_text": "替换后的片段"}],\n'
-        '      "append": "追加到文末的 Markdown，没有则为空字符串"\n'
-        "    }\n"
-        "  ]\n"
-        "}\n"
-        "约束：\n"
-        "1. old_text 必须从原文逐字复制，并且在原文中只出现一次；在能唯一定位的前提下尽量短。\n"
-        "2. new_text 会替换 old_text：保留其中仍成立的事实与引用，在此基础上补充或更正。\n"
-        "3. 要在某处插入内容时，以该处的标题或句子作为 old_text，new_text 写成「原句 + 新内容」。\n"
-        "4. 找不到合适位置的新内容放进 append；原文已有的信息不要重复添加。\n"
-        "5. 新内容中的 `[[kb:...]]` 与 `[[...]]` 引用必须一并保留。\n"
-        "6. 每篇词条都要返回一项；确实没有新信息时，edits 为空数组，append 为空字符串。"
-    )
-    blocks = []
-    for note, draft in drafts:
-        content = note.content or ""
-        cut = f"（原文较长，仅显示前 {limit} 字符）" if len(content) > limit else ""
-        blocks.append(
-            f"# 词条 note_id={note.id} | title={note.title}\n\n"
-            f"## 原文{cut}\n{content[:limit]}\n\n"
-            f"## 待合并的新内容\n{draft}"
-        )
-    user_prompt = "\n\n---\n\n".join(blocks)
-    if instruction:
-        user_prompt += f"\n\n---\n\n# 用户额外要求\n{instruction}"
-    raw_reply = await llm_service.chat_completion(
-        db,
-        tenant_id,
-        [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        json_mode=True,
-        temperature=0.2,
-        max_tokens=6000,
-    )
-    try:
-        entries = extract_json_object(raw_reply).get("entries")
-    except HTTPException as exc:
-        logger.warning("Wiki merge reply was unusable, drafts are appended: %s", exc.detail)
-        return {}
-    return {
-        str(entry.get("note_id") or "").strip(): entry
-        for entry in (entries if isinstance(entries, list) else [])
-        if isinstance(entry, dict)
-    }
-
-
-def _merge_into_entry(content: str, changes: dict[str, Any] | None, draft: str) -> str:
-    """Apply the model's changes without losing text of the entry.
-
-    New text that cannot be put in its place goes to the end. So does the draft if there is no
-    usable answer for the entry.
-    """
-    edits = changes.get("edits") if changes else None
-    append = changes.get("append") if changes else None
-    additions: list[str] = []
-    if isinstance(edits, list) or isinstance(append, str):
-        for edit in edits if isinstance(edits, list) else []:
-            if not isinstance(edit, dict):
-                continue
-            old, new = str(edit.get("old_text") or ""), str(edit.get("new_text") or "")
-            if not new.strip():
-                continue
-            # A much shorter text would drop facts rather than correct them.
-            if old and content.count(old) == 1 and len(new) * 2 >= len(old):
-                content = content.replace(old, new)
-            else:
-                additions.append(new.strip())
-        if isinstance(append, str):
-            additions.append(append.strip())
-    else:
-        additions.append(parse_frontmatter(draft)[1].strip())
-    for text in additions:
-        if text and text not in content:
-            content = f"{content.rstrip()}\n\n{text}\n"
-    return content
 
 
 def _tag_update(note: Note, tag: str) -> NoteUpdate:
@@ -584,300 +417,6 @@ async def organize_topics(db: AsyncSession, actor: ActorContext) -> int:
     return len(moved)
 
 
-@dataclass
-class _EntryUpdate:
-    note: Note
-    title: str
-    draft: str
-    tags: list[str]
-    summary: str
-
-
-async def compile_sources_to_wiki(
-    db: AsyncSession, actor: ActorContext, payload: WikiCompileRequest
-) -> WikiCompileResultOut:
-    if not payload.document_ids and not payload.note_ids:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="请至少选择 1 篇知识库文档或笔记作为编译原料",
-        )
-
-    started_at = utcnow()
-    wiki_group = await ensure_wiki_group(db, actor, payload.wiki_group_id)
-    cfg = await get_wiki_config(db, actor.tenant_id)
-
-    # Collect source texts
-    sources_blocks: list[str] = []
-    source_labels: list[str] = []
-    used_document_ids: list[str] = []
-    used_note_ids: list[str] = []
-    budget = _MAX_TOTAL_SOURCE_CHARS
-
-    if payload.document_ids:
-        docs = list(
-            (
-                await db.execute(
-                    select(KnowledgeDocument).where(
-                        KnowledgeDocument.tenant_id == actor.tenant_id,
-                        KnowledgeDocument.id.in_(payload.document_ids),
-                        KnowledgeDocument.deleted_at.is_(None),
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for doc in docs:
-            text = await _load_document_full_text(db, doc)
-            if not text.strip():
-                continue
-            chunk = text[: max(1000, budget)]
-            budget -= len(chunk)
-            sources_blocks.append(
-                f"### [知识库文档] 标题: {doc.title}\n"
-                f"- 文档ID: {doc.id}\n"
-                f"- 引用语法: [[kb:{doc.id}|{doc.title}]]\n"
-                f"- 来源URL: {doc.source_url or '无'}\n"
-                f"正文:\n{chunk}"
-            )
-            source_labels.append(f"[[kb:{doc.id}|{doc.title}]]")
-            used_document_ids.append(doc.id)
-            if budget <= 0:
-                break
-
-    if payload.note_ids and budget > 0:
-        src_notes = list(
-            (
-                await db.execute(
-                    select(Note).where(
-                        Note.tenant_id == actor.tenant_id,
-                        Note.id.in_(payload.note_ids),
-                        Note.deleted_at.is_(None),
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for sn in src_notes:
-            chunk = (sn.content or "")[: max(1000, budget)]
-            budget -= len(chunk)
-            sources_blocks.append(
-                f"### [原始笔记] 标题: {sn.title}\n"
-                f"- 笔记ID: {sn.id}\n"
-                f"- 引用语法: [[{sn.title}]]\n"
-                f"正文:\n{chunk}"
-            )
-            source_labels.append(f"[[{sn.title}]]")
-            used_note_ids.append(sn.id)
-            if budget <= 0:
-                break
-
-    if not sources_blocks:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="所选资料均无可用文本内容（请先确认知识库文档已解析成功）",
-        )
-
-    # Load existing Wiki notes in this group (for incremental update & avoiding duplicates)
-    subtree_ids = await wiki_links_service._collect_subtree_group_ids(
-        db, actor.tenant_id, wiki_group.id
-    )
-    existing_wiki_notes = await _pick_catalog_notes(
-        db,
-        actor.tenant_id,
-        subtree_ids,
-        sources_text="\n".join(sources_blocks),
-        document_ids=used_document_ids,
-        source_note_ids=used_note_ids,
-    )
-    existing_by_id = {n.id: n for n in existing_wiki_notes}
-    existing_by_title = {n.title.strip().lower(): n for n in existing_wiki_notes}
-
-    existing_catalog = "\n".join(
-        f"- id={n.id} | title={n.title} | 摘要: {(n.content or '')[:160].replace(chr(10), ' ')}"
-        for n in existing_wiki_notes
-    ) or "（当前 Wiki 目录为空）"
-
-    topics = await wiki_topics.load_topics(db, actor.tenant_id, wiki_group.id)
-    has_topics = wiki_group.id == cfg.wiki_group_id
-
-    system_prompt = (
-        f"{cfg.effective_schema}\n\n"
-        "请严格返回单个 JSON 对象（不要输出 JSON 以外的解释文字），格式如下：\n"
-        "{\n"
-        '  "summary": "本次编译的一句话总结",\n'
-        '  "operations": [\n'
-        "    {\n"
-        '      "action": "create 或 update",\n'
-        '      "note_id": "若更新已有词条则填其 id，否则 null",\n'
-        '      "title": "词条标题（不要包含 .md，不要使用 index 或 log）",\n'
-        '      "topic": "仅 create：词条所属主题的名称",\n'
-        '      "tags": ["标签1", "标签2"],\n'
-        '      "content": "create 时为完整 Markdown 正文（必须含 YAML frontmatter、[[词条双链]] 以及 [[kb:文档ID|文档标题]] 源文件引用）；update 时只写新资料带来的新增或更正内容（同样带引用，不含 frontmatter）",\n'
-        '      "summary": "这篇词条的一句话摘要"\n'
-        "    }\n"
-        "  ],\n"
-        '  "index_entries": [{"title": "词条标题", "one_liner": "一句话摘要"}]\n'
-        "}\n"
-        "约束：\n"
-        "1. 每次编译生成或更新 1~5 篇高度提炼的主题词条，避免碎片化。\n"
-        "2. 若新资料属于已有词条主题，务必使用 update。目录只显示原文开头，不要猜测或复述其余原文，系统随后会把你写的内容合并进去。\n"
-        "3. 关键事实务必标注原始引用 `[[kb:文档ID|文档标题]]` 或 `[[笔记标题]]`。\n"
-        "4. 不要在 operations 中修改 index 或 log，系统会自动维护它们。\n"
-        "5. topic 优先从「现有主题」中选最贴切的一个，名称逐字照抄；都不合适时才新建一个能容纳多篇词条的大类（2~8 个字），不要用词条标题当主题。"
-    )
-
-    user_prompt = (
-        f"## 现有主题\n{await wiki_topics.describe_topics(db, topics)}\n\n"
-        f"## 现有 Wiki 词条目录\n{existing_catalog}\n\n"
-        f"## 本次待编译的原始资料\n\n" + "\n\n---\n\n".join(sources_blocks)
-    )
-    instruction = (payload.instruction or "").strip()
-    if instruction:
-        user_prompt += f"\n\n## 用户额外要求\n{instruction}"
-
-    raw_reply = await llm_service.chat_completion(
-        db,
-        actor.tenant_id,
-        [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        json_mode=True,
-        temperature=0.2,
-        max_tokens=6000,
-    )
-    data = extract_json_object(raw_reply)
-    ops = data.get("operations")
-    if not isinstance(ops, list) or not ops:
-        raise HTTPException(status_code=502, detail="大模型未生成任何 Wiki 词条操作，请重试")
-
-    creations: list[NoteCreate] = []
-    creation_summaries: list[str] = []
-    creation_topics: list[str | None] = []
-    updates: dict[str, _EntryUpdate] = {}
-    for op in ops[:8]:
-        if not isinstance(op, dict):
-            continue
-        title = str(op.get("title") or "").strip()[:255]
-        content = str(op.get("content") or "").strip()
-        if not title or not content:
-            continue
-        if is_wiki_system_title(title):
-            continue
-        tags = [str(t).strip() for t in (op.get("tags") or []) if str(t).strip()][:10]
-        op_summary = str(op.get("summary") or "").strip()[:200]
-        action = str(op.get("action") or "create").lower()
-        target_id = str(op.get("note_id") or "").strip()
-
-        target_note = existing_by_id.get(target_id) or existing_by_title.get(title.lower())
-        if action == "update" and target_note is not None:
-            if (earlier := updates.get(target_note.id)) is not None:
-                earlier.draft += f"\n\n{content}"
-                earlier.tags += tags
-            else:
-                updates[target_note.id] = _EntryUpdate(target_note, title, content, tags, op_summary)
-        else:
-            creations.append(
-                NoteCreate(title=title, content=content, group_id=wiki_group.id, tags=tags)
-            )
-            creation_summaries.append(op_summary)
-            creation_topics.append(wiki_topics.clean_topic_name(op.get("topic")))
-
-    # Asked for before anything is written, so a failed request leaves the Wiki as it was.
-    changes: dict[str, dict[str, Any]] = {}
-    if updates:
-        changes = await _request_entry_edits(
-            db,
-            actor.tenant_id,
-            cfg.effective_schema,
-            instruction,
-            [(update.note, update.draft) for update in updates.values()],
-        )
-        # Ends the read transaction, so that edits made in the meantime are seen below.
-        await db.commit()
-
-    compiled: list[WikiCompiledNoteOut] = []
-    for update in updates.values():
-        note = update.note
-        await db.refresh(note)
-        content = _merge_into_entry(note.content or "", changes.get(note.id), update.draft)
-        tags = notes_service.normalize_tags([*(note.tags or []), *update.tags])
-        changed = (content, update.title, tags) != (note.content, note.title, list(note.tags or []))
-        if changed:
-            await notes_service.update_note(
-                db,
-                actor,
-                note.id,
-                NoteUpdate(title=update.title, content=content, tags=tags),
-                change_source="llm_wiki",
-                change_summary=update.summary or "LLM Wiki 增量编译更新",
-            )
-        compiled.append(
-            WikiCompiledNoteOut(
-                note_id=note.id,
-                title=note.title,
-                action="updated" if changed else "unchanged",
-                summary=update.summary,
-            )
-        )
-    for creation, op_summary, topic in zip(creations, creation_summaries, creation_topics):
-        if has_topics:
-            creation.group_id = await topics.group_id_for(
-                db, actor, topic, limit=wiki_topics.MAX_AUTO_TOPICS
-            )
-        created = await notes_service.create_note(db, actor, creation)
-        compiled.append(
-            WikiCompiledNoteOut(
-                note_id=created.id,
-                title=created.title,
-                action="created",
-                summary=op_summary,
-            )
-        )
-
-    if not compiled:
-        raise HTTPException(status_code=502, detail="大模型返回的词条内容为空，未执行写入")
-
-    overall_summary = str(data.get("summary") or "").strip() or f"已编译生成/更新 {len(compiled)} 篇 Wiki 词条"
-    links_summary = "、".join(f"[[{c.title}]]" for c in compiled)
-    log_line = f"**ingest** 来源：{'、'.join(source_labels)} → {links_summary}（{overall_summary}）"
-    index_id, log_id = await _upsert_index_and_log(
-        db,
-        actor,
-        wiki_group.id,
-        compiled,
-        data.get("index_entries") if isinstance(data.get("index_entries"), list) else [],
-        log_line,
-    )
-
-    await record_audit(
-        db,
-        actor,
-        "wiki_compile",
-        "wiki",
-        wiki_group.id,
-        f"LLM Wiki 编译 {len(compiled)} 篇词条：{overall_summary[:120]}",
-    )
-    await wiki_jobs.mark_compiled(
-        db,
-        actor.tenant_id,
-        document_ids=used_document_ids,
-        note_ids=used_note_ids,
-        started_at=started_at,
-    )
-    await db.commit()
-
-    return WikiCompileResultOut(
-        wiki_group_id=wiki_group.id,
-        summary=overall_summary,
-        notes=compiled,
-        index_note_id=index_id,
-        log_note_id=log_id,
-    )
-
-
 async def save_answer_to_wiki(
     db: AsyncSession, actor: ActorContext, payload: WikiSaveAnswerRequest
 ) -> NoteOut:
@@ -914,9 +453,51 @@ async def save_answer_to_wiki(
     return created
 
 
+_LINT_PROMPT = (
+    "你是 LLM Wiki 健康巡检助手。请审阅以下 Wiki 词条，找出真正有价值的 0~8 个问题："
+    "矛盾陈述(contradiction)、重复主题(duplicate)、明显缺失的交叉链接(missing_link)、"
+    "过时或需补充的内容(stale/suggestion)。标有「节选」的是长词条的一段，不要因此认为它不完整。\n"
+    '严格返回 JSON：`{"issues": [{"severity": "warning|info", "kind": "contradiction|stale|missing_link|duplicate|suggestion", "title": "简短标题", "detail": "具体说明与修复建议", "note_titles": ["相关词条标题"]}]}`'
+)
+# In tokens. Enough to compare many entries, and still read with care.
+_LINT_STEP_TOKENS = 30_000
+
+
+def _read_cursor(cursor: str | None) -> tuple[int, int]:
+    index, _, offset = (cursor or "0:0").partition(":")
+    if not index.isdecimal() or not offset.isdecimal():
+        raise HTTPException(status_code=422, detail="cursor 无效")
+    return int(index), int(offset)
+
+
+def _take_entries(
+    notes: list[Note], index: int, offset: int, budget: int
+) -> tuple[list[str], list[str], tuple[int, int]]:
+    """As many entries as fit, whole if possible, their titles, and where the next step begins."""
+    blocks: list[str] = []
+    titles: list[str] = []
+    while index < len(notes):
+        note = notes[index]
+        content = (note.content or "").rstrip()
+        tokens = count_tokens(content[offset:]) + 20
+        if tokens > budget and blocks:
+            break
+        end = len(content) if tokens <= budget else cut_part(content, offset, budget)
+        part = f"（节选，第 {offset + 1}~{end} 字，共 {len(content)} 字）" if end - offset < len(content) else ""
+        blocks.append(f"## {note.title}{part}\n{content[offset:end]}")
+        titles.append(note.title)
+        budget -= tokens
+        if end < len(content):
+            return blocks, titles, (index, end)
+        index, offset = index + 1, 0
+    return blocks, titles, (index, offset)
+
+
 async def run_wiki_lint(
     db: AsyncSession, actor: ActorContext, payload: WikiLintRequest
 ) -> WikiLintOut:
+    """The state of the links. With `use_llm`, the model also reads as many entries as one request
+    can hold, beginning at the cursor."""
     cfg = await get_wiki_config(db, actor.tenant_id)
     target_group = payload.group_id if payload.group_id is not None else cfg.wiki_group_id
     report = await wiki_links_service.lint_wiki_graph(db, actor.tenant_id, group_id=target_group)
@@ -931,61 +512,79 @@ async def run_wiki_lint(
             db, actor.tenant_id, target_group
         )
         note_stmt = note_stmt.where(Note.group_id.in_(subtree))
-    notes = list(
-        (await db.execute(note_stmt.order_by(desc(Note.updated_at)).limit(25))).scalars().all()
-    )
-    corpus = "\n\n---\n\n".join(
-        f"## {n.title}\n{(n.content or '')[:1400]}"
-        for n in notes
-        if not is_wiki_system_title(n.title)
-    )
-    if not corpus.strip():
+    # Entries of a topic come together, as those are the ones that may contradict each other.
+    rows = await db.scalars(note_stmt.order_by(Note.group_id, Note.title, Note.id))
+    notes = [n for n in rows if not is_wiki_system_title(n.title) and (n.content or "").strip()]
+    index, offset = _read_cursor(payload.cursor)
+    report.total_entries = len(notes)
+    report.checked_entries = min(index, len(notes))
+    if index >= len(notes):
         return report
 
-    raw = await llm_service.chat_completion(
-        db,
-        actor.tenant_id,
-        [
-            {
-                "role": "system",
-                "content": (
-                    "你是 LLM Wiki 健康巡检助手。请审阅以下 Wiki 词条，找出真正有价值的 0~8 个问题："
-                    "矛盾陈述(contradiction)、重复主题(duplicate)、明显缺失的交叉链接(missing_link)、"
-                    "过时或需补充的内容(stale/suggestion)。\n"
-                    '严格返回 JSON：`{"issues": [{"severity": "warning|info", "kind": "contradiction|stale|missing_link|duplicate|suggestion", "title": "简短标题", "detail": "具体说明与修复建议", "note_titles": ["相关词条标题"]}]}`'
-                ),
-            },
-            {"role": "user", "content": corpus[:36000]},
-        ],
-        json_mode=True,
-        temperature=0.1,
-        max_tokens=2048,
-    )
-    try:
-        parsed = extract_json_object(raw)
-        raw_issues = parsed.get("issues") or []
-        valid_kinds = {"contradiction", "stale", "missing_link", "duplicate", "suggestion"}
-        for item in raw_issues[:10]:
-            if not isinstance(item, dict):
-                continue
-            kind = str(item.get("kind") or "suggestion")
-            if kind not in valid_kinds:
-                kind = "suggestion"
-            sev = "warning" if item.get("severity") == "warning" else "info"
-            title = str(item.get("title") or "").strip()
-            detail = str(item.get("detail") or "").strip()
-            if not title or not detail:
-                continue
-            report.semantic_issues.append(
-                WikiSemanticIssueOut(
-                    severity=sev,  # type: ignore[arg-type]
-                    kind=kind,  # type: ignore[arg-type]
-                    title=title[:120],
-                    detail=detail[:500],
-                    note_titles=[str(x) for x in (item.get("note_titles") or []) if str(x).strip()][:5],
-                )
+    context: int | None = None
+    share = 1.0
+    while True:
+        limits = await llm_service.get_limits(db, actor.tenant_id, output=3000, context=context)
+        budget = min(_LINT_STEP_TOKENS, limits.input - count_tokens(_LINT_PROMPT) - 100)
+        blocks, titles, following = _take_entries(
+            notes, index, offset, max(300, int(budget * share))
+        )
+        try:
+            raw = await llm_service.chat_completion(
+                db,
+                actor.tenant_id,
+                [
+                    {"role": "system", "content": _LINT_PROMPT},
+                    {"role": "user", "content": "\n\n---\n\n".join(blocks)},
+                ],
+                json_mode=True,
+                temperature=0.1,
+                limits=limits,
             )
-    except HTTPException:
-        logger.warning("LLM lint response could not be parsed cleanly; returning deterministic lint.")
+            raw_issues = extract_json_object(raw).get("issues")
+            break
+        except llm_service.LlmContextOverflow as exc:
+            context = exc.next_context(limits)
+        except llm_service.LlmOutputCut:
+            if share < 0.1:
+                raise
+            share /= 2
+        except HTTPException as exc:
+            if not llm_service.is_about_content(exc):
+                raise
+            # The other entries are still to be checked.
+            raw_issues = [
+                {
+                    "severity": "info",
+                    "title": "大模型拒绝检查部分词条",
+                    "detail": f"以下词条没有检查：{'、'.join(titles)}。原因：{exc.detail}",
+                    "note_titles": titles,
+                }
+            ]
+            break
 
+    valid_kinds = {"contradiction", "stale", "missing_link", "duplicate", "suggestion"}
+    for item in raw_issues if isinstance(raw_issues, list) else []:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "suggestion")
+        title = str(item.get("title") or "").strip()
+        detail = str(item.get("detail") or "").strip()
+        if not title or not detail:
+            continue
+        note_titles = item.get("note_titles")
+        report.semantic_issues.append(
+            WikiSemanticIssueOut(
+                severity="warning" if item.get("severity") == "warning" else "info",
+                kind=kind if kind in valid_kinds else "suggestion",  # type: ignore[arg-type]
+                title=title[:120],
+                detail=detail,
+                note_titles=[str(x) for x in note_titles if str(x).strip()]
+                if isinstance(note_titles, list)
+                else [],
+            )
+        )
+    report.checked_entries = following[0]
+    if following[0] < len(notes):
+        report.next_cursor = f"{following[0]}:{following[1]}"
     return report

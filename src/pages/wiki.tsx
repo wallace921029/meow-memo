@@ -30,6 +30,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
+import { describeCompiling } from "@/lib/wiki-automation";
 import { downloadNote } from "@/lib/export-note";
 import { parseFrontmatter, replaceFrontmatterBody } from "@/lib/frontmatter";
 import {
@@ -68,6 +69,7 @@ import {
   RenameTopicDialog,
 } from "@/components/wiki/wiki-topic-dialogs";
 import { WikiAskPanel } from "@/components/wiki/wiki-ask-panel";
+import { HeldSources } from "@/components/wiki/held-sources";
 import { WikiWorkbenchDialog } from "@/components/wiki/wiki-workbench-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -763,16 +765,19 @@ export default function WikiPage() {
                 <div className="flex items-center gap-2.5 rounded-2xl border border-primary/30 bg-primary/[0.06] px-4 py-2.5 text-xs text-primary">
                   <LoaderCircle className="size-4 shrink-0 animate-spin" />
                   <span className="min-w-0 flex-1 truncate font-medium">
-                    {automation.wiki_current_item
-                      ? t("automation.wikiRunningItem", {
-                          title: automation.wiki_current_item,
-                          remaining: automation.wiki_queue_pending,
-                        })
-                      : t("automation.wikiRunningGeneric", {
-                          remaining: automation.wiki_queue_pending,
-                        })}
+                    {describeCompiling(t, automation)}
                   </span>
                 </div>
+              )}
+              {automation && (
+                <HeldSources
+                  status={automation}
+                  onDecided={(status) => {
+                    setAutomation(status);
+                    // The worker begins a moment later.
+                    window.setTimeout(() => void loadWorkspace(), 1000);
+                  }}
+                />
               )}
 
               {/* No active LLM banner */}

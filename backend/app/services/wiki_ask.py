@@ -7,6 +7,7 @@ read. A model that cannot use tools answers from the first search alone.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -29,6 +30,7 @@ from app.schemas.wiki import (
     WikiQueryOut,
     WikiQueryRequest,
     WikiQueryStepOut,
+    WikiQueryTurn,
     WikiWebSourceOut,
 )
 from app.services import knowledge as knowledge_service
@@ -40,6 +42,7 @@ from app.services.audit import ActorContext
 from app.services.document_text import DocumentError
 from app.services.embedding import embed_query
 from app.services.friends import resolve_note_access
+from app.services.llm_limits import Limits, count_tokens, total_tokens
 from app.services.web_page import normalize_url
 
 logger = logging.getLogger(__name__)
@@ -70,8 +73,24 @@ _MAX_PAGE_BYTES = 5 * 1024 * 1024
 _MAX_HISTORY_TURNS = 6
 _MAX_HISTORY_CHARS = 4000
 
-# Answers with which a provider refuses tools, or more text than the model can take.
-_REFUSED = frozenset({400, 404, 413, 422})
+_OUTPUT_TOKENS = 4096
+# How the text of a request is divided if the model cannot take all of it, by share of the input.
+_HISTORY_SHARE = 0.2
+_CATALOG_SHARE = 0.1
+_FIRST_SHARE = 0.45
+# With less room, the descriptions of the tools would take up too much of it.
+_LEAST_INPUT_FOR_TOOLS = 4000
+# What has to be free, in tokens, for looking up something else.
+_LEAST_ROOM = 700
+# How often a model is asked to go on with an answer that it could not finish.
+_MAX_CONTINUATIONS = 4
+_GO_ON = (
+    "上面的回答因长度限制中断了。请从中断的地方直接接着写完，"
+    "不要重复已经写过的内容，不要再写标题行，也不要加任何说明。"
+)
+
+# Answers with which a provider refuses tools.
+_REFUSED = frozenset({400, 404, 422})
 
 _URL = re.compile(r"https?://[^\s<>\"'`|\\，。；、）】》」]+")
 _TITLE_LINE = re.compile(r"\A\s*(?:#+\s*)?\**标题\**\s*[:：]\s*\**(.+?)\**\s*(?:\n|\Z)")
@@ -181,6 +200,26 @@ def _around(content: str, match_start: int | None, length: int) -> str:
     return _cut(content, start, length)
 
 
+def _fit(texts: list[str], room: int) -> tuple[list[str], bool]:
+    """The texts, the longest ones shortened so that all of them have a place."""
+    sizes = [count_tokens(text) for text in texts]
+    if sum(sizes) <= room:
+        return texts, False
+    # The most that a text may have: short texts leave their share to the others.
+    left, most = max(room, 0), 0
+    for i, size in enumerate(sorted(sizes)):
+        most = left // (len(sizes) - i)
+        if size > most:
+            break
+        left -= size
+    fitted = []
+    for text, size in zip(texts, sizes):
+        if size > most:
+            text = f"{text[: max(0, len(text) * most // size - 20)]}\n…（因篇幅有限，后面省略）"
+        fitted.append(text)
+    return fitted, True
+
+
 def _passage_text(passage: KnowledgePassageOut) -> str:
     place = f"第 {passage.index} 段" + (f"，第 {passage.page} 页" if passage.page else "")
     heading = f" {passage.headings}" if passage.headings else ""
@@ -198,6 +237,8 @@ class _Library:
         self.read_notes: dict[str, str] = {}
         self.documents: dict[str, str] = {}
         self.pages: dict[str, str] = {}
+        # How much is read at a time. Less if the model cannot take much more.
+        self.read_chars = _READ_CHARS
         self._page_texts: dict[str, str] = {}
         self._web_searches = 0
         for url in urls:
@@ -250,7 +291,9 @@ class _Library:
                     start=max(0, index - 1) if passages > 1 else index,
                     limit=passages,
                 )
-                text = "\n\n".join(_passage_text(p) for p in page.items)[:document_chars]
+                text = "\n\n".join(_passage_text(p) for p in page.items)
+                if len(text) > document_chars:
+                    text = f"{text[:document_chars]}\n…（节选，可用 read_document 继续读）"
                 blocks.append(
                     f"### [知识库原文] [[kb:{hit.id}|{hit.title}]]（共 {page.total} 段）\n{text}"
                 )
@@ -326,8 +369,8 @@ class _Library:
         hits = await self.find(query, notes=8, documents=5)
         blocks = await self.show(
             hits,
-            note_chars=_SEARCH_EXCERPT_CHARS,
-            document_chars=_SEARCH_EXCERPT_CHARS,
+            note_chars=min(_SEARCH_EXCERPT_CHARS, self.read_chars // 13),
+            document_chars=min(_SEARCH_EXCERPT_CHARS, self.read_chars // 13),
             passages=1,
         )
         text = "\n\n".join(blocks) or "没有找到相关内容，可以换个词再搜。"
@@ -336,7 +379,7 @@ class _Library:
     async def read_note(self, ref: str, start: int) -> _Found:
         note = await self._open_note(ref)
         self.read_notes[note.id] = note.title
-        text = _cut(note.content or "（空）", start, _READ_CHARS)
+        text = _cut(note.content or "（空）", start, self.read_chars)
         return _Found(f"# [[{note.title}]]\n{text}", label=note.title)
 
     async def read_document(self, ref: str, query: str, start: int) -> _Found:
@@ -367,21 +410,31 @@ class _Library:
             hits = await knowledge_service.find_passages(
                 self.db, self.tenant_id, query[:500], vector, signature, document_id=document_id
             )
-            best = sorted(hits[:6], key=lambda h: h.passage_index)
-            if best:
-                parts = [
-                    f"【第 {h.passage_index} 段{f'，第 {h.page} 页' if h.page else ''}】"
-                    f" {h.headings}\n{h.text}"
-                    for h in best
-                ]
-                return _Found(head + "\n\n".join(parts)[:_READ_CHARS], label=page.title)
+            texts = {
+                h.passage_index: f"【第 {h.passage_index} 段{f'，第 {h.page} 页' if h.page else ''}】"
+                f" {h.headings}\n{h.text}"
+                for h in hits[:6]
+            }
+            if texts:
+                # The best ones, as many as there is room for.
+                shown: list[int] = []
+                left = self.read_chars
+                for index, text in texts.items():
+                    if shown and len(text) > left:
+                        break
+                    shown.append(index)
+                    left -= len(text)
+                body = "\n\n".join(texts[i] for i in sorted(shown))
+                if others := [str(i) for i in texts if i not in shown]:
+                    body += f"\n\n…（第 {'、'.join(others)} 段也相关，可用 start 读取）"
+                return _Found(head + body, label=page.title)
             head += "（没有与查询直接匹配的段落，以下按顺序给出）\n"
         parts, size = [], 0
         for passage in page.items:
             text = _passage_text(passage)
-            if parts and size + len(text) > _READ_CHARS:
+            if parts and size + len(text) > self.read_chars:
                 break
-            parts.append(text[:_READ_CHARS])
+            parts.append(text)
             size += len(text)
         if not parts:
             raise _ToolProblem(f"文档「{page.title}」在这个位置没有正文，共 {page.total} 段")
@@ -407,8 +460,11 @@ class _Library:
         for link in links.backlinks:
             self.notes.setdefault(link.note_id, link.title)
             backlinks.append(f"- [[{link.title}]]：{link.context_snippet[:120]}")
+        most = max(5, min(40, self.read_chars // 200))
         parts = [
-            f"{name}\n" + "\n".join(lines[:40])
+            f"{name}\n"
+            + "\n".join(lines[:most])
+            + (f"\n…（另有 {len(lines) - most} 条未列出）" if len(lines) > most else "")
             for name, lines in (
                 ("引用的词条：", notes),
                 ("引用的知识库文档：", documents),
@@ -450,7 +506,7 @@ class _Library:
             self._allow_page(source.url, source.title)
             excerpt = " ".join(source.excerpt.split())[:_WEB_EXCERPT_CHARS]
             lines.append(f"- [{source.title}]({source.url})\n  {excerpt}".rstrip())
-        parts = ["以下内容来自公开网页。", summary[:_READ_CHARS], "网页：\n" + "\n".join(lines)]
+        parts = ["以下内容来自公开网页。", summary[: self.read_chars], "网页：\n" + "\n".join(lines)]
         return _Found("\n\n".join(part for part in parts if part), count=len(sources))
 
     async def read_web_page(self, url: str, start: int) -> _Found:
@@ -469,7 +525,7 @@ class _Library:
             if page.title:
                 self.pages[address] = page.title
         title = self.pages[address]
-        text = _cut(self._page_texts[address], start, _READ_CHARS)
+        text = _cut(self._page_texts[address], start, self.read_chars)
         return _Found(f"以下内容来自公开网页 [{title}]({address})。\n\n{text}", label=title)
 
     # --- What the answer names ---
@@ -671,25 +727,17 @@ async def query_wiki(
     steps = _Steps(on_step)
 
     entries = await library.list_entries(payload.group_id or config.wiki_group_id)
-    blocks: list[str] = []
+    hits: list[SearchHit] = []
 
     async def first_search() -> _Found:
         # "And for dark roasts?" only finds something together with what was asked before.
         query = " ".join(asked[-2:]) if history else question
-        hits = await library.find(query, notes=_FIRST_NOTES, documents=_FIRST_DOCUMENTS)
-        blocks.extend(
-            await library.show(
-                hits,
-                note_chars=_FIRST_NOTE_CHARS,
-                document_chars=_FIRST_DOCUMENT_CHARS,
-                passages=4,
-            )
-        )
-        return _Found("", count=len(blocks))
+        hits.extend(await library.find(query, notes=_FIRST_NOTES, documents=_FIRST_DOCUMENTS))
+        return _Found("", count=len(hits))
 
     await steps.run("search", question, first_search())
     # Shared notes also count, but those are only known if the search found them.
-    if not blocks and not payload.use_web and await library.is_empty():
+    if not hits and not payload.use_web and await library.is_empty():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="当前笔记和知识库中暂无可供检索的内容，请先添加资料或编译 Wiki",
@@ -697,70 +745,222 @@ async def query_wiki(
     for entry_id, title in entries:
         library.notes.setdefault(entry_id, title)
 
-    def messages(mode: Literal["tools", "web", "plain"], context: list[str]) -> list[dict[str, Any]]:
-        parts = [f"## 用户问题\n{question}"]
-        if mode != "plain" and entries:
-            titles = "\n".join(f"- {title}" for _, title in entries[:_MAX_CATALOG_TITLES])
-            more = f"（共 {len(entries)} 条，仅列出最近更新的）" if len(entries) > _MAX_CATALOG_TITLES else ""
-            parts.append(f"## Wiki 词条目录{more}\n{titles}")
-        found = "\n\n---\n\n".join(context) or "没有找到直接相关的内容。"
-        parts.append(f"## 检索到的上下文资料\n\n{found}")
-        earlier = [
-            message
-            for turn in history
-            for message in (
-                {"role": "user", "content": turn.question},
-                {"role": "assistant", "content": turn.answer[:_MAX_HISTORY_CHARS] or "（无）"},
-            )
-        ]
-        return [
-            {"role": "system", "content": _instructions(mode)},
-            *earlier,
-            {"role": "user", "content": "\n\n".join(parts)},
-        ]
-
-    single_pass = False
-    try:
-        reply = await _converse(
-            db,
-            actor.tenant_id,
-            library,
-            steps,
-            messages("web" if payload.use_web else "tools", blocks),
-            use_web=payload.use_web,
-        )
-    except llm_service.LlmRequestError as exc:
-        if exc.provider_status not in _REFUSED:
-            raise
-        logger.info("Answering without tools, as the provider refused: %s", exc.detail)
-        single_pass = True
-        context = blocks
-        if len(blocks) < 6:
-            # Such a model cannot look for more, so it gets the latest entries as well.
-            context = blocks + await _latest_entries(db, entries, blocks)
-        if not context:
-            raise
-        reply = await llm_service.chat_completion(
-            db, actor.tenant_id, messages("plain", context), temperature=0.2, max_tokens=4096
-        )
-    if not reply:
+    prompts = _Prompts(question, history, [title for _, title in entries])
+    answer = await _answer(db, actor.tenant_id, library, steps, prompts, hits, entries, payload.use_web)
+    if not answer.text:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="大模型没有给出回答，请重试，或在「设置 → AI 配置」中调大最大输出长度",
         )
 
-    title, answer = _split_title(reply, question)
-    answer = _REMOTE_IMAGE.sub("", answer)
-    notes, documents, pages = await library.cited(answer)
+    title, text = _split_title(answer.text, question)
+    text = _REMOTE_IMAGE.sub("", text)
+    notes, documents, pages = await library.cited(text)
     return WikiQueryOut(
-        answer=answer,
+        answer=text,
         suggested_title=title,
         cited_notes=notes,
         cited_documents=documents,
         web_sources=pages if payload.use_web else [],
         steps=steps.all,
-        single_pass=single_pass,
+        single_pass=answer.single_pass,
+        shortened=answer.shortened,
+        incomplete=answer.incomplete,
     )
+
+
+@dataclass
+class _Answer:
+    text: str
+    incomplete: bool = False
+    # The model could not use tools.
+    single_pass: bool = False
+    # Not all that was found fitted into the request.
+    shortened: bool = False
+
+
+class _NoMoreRoom(Exception):
+    """The model takes less than expected, and has already looked up something."""
+
+    def __init__(self, findings: list[str], context: int) -> None:
+        super().__init__("no more room")
+        self.findings = findings
+        self.context = context
+
+
+@dataclass
+class _Prompts:
+    question: str
+    history: list[WikiQueryTurn]
+    titles: list[str]
+
+    def _earlier(self, room: int) -> list[dict[str, Any]]:
+        """The conversation so far. The latest turns are kept if not all of them fit."""
+        turns: list[list[dict[str, Any]]] = []
+        for turn in reversed(self.history):
+            answer = turn.answer
+            if len(answer) > _MAX_HISTORY_CHARS:
+                # With its end, as the next question may be to go on from there.
+                half = _MAX_HISTORY_CHARS // 2
+                answer = f"{answer[:half]}\n…（中间省略）…\n{answer[-half:]}"
+            room -= count_tokens(turn.question) + count_tokens(answer)
+            if room < 0:
+                break
+            turns.append(
+                [
+                    {"role": "user", "content": turn.question},
+                    {"role": "assistant", "content": answer or "（无）"},
+                ]
+            )
+        return [message for turn in reversed(turns) for message in turn]
+
+    def _catalog(self, room: int) -> str:
+        lines: list[str] = []
+        for title in self.titles[:_MAX_CATALOG_TITLES]:
+            if (room := room - count_tokens(title) - 2) < 0:
+                break
+            lines.append(f"- {title}")
+        more = f"（共 {len(self.titles)} 条，仅列出最近更新的）" if len(lines) < len(self.titles) else ""
+        return f"## Wiki 词条目录{more}\n" + "\n".join(lines) if lines else ""
+
+    def build(
+        self, mode: Literal["tools", "web", "plain"], context: list[str], limits: Limits
+    ) -> list[dict[str, Any]]:
+        parts = [f"## 用户问题\n{self.question}"]
+        if mode != "plain" and (catalog := self._catalog(int(limits.input * _CATALOG_SHARE))):
+            parts.append(catalog)
+        found = "\n\n---\n\n".join(context) or "没有找到直接相关的内容。"
+        parts.append(f"## 检索到的上下文资料\n\n{found}")
+        return [
+            {"role": "system", "content": _instructions(mode)},
+            *self._earlier(int(limits.input * _HISTORY_SHARE)),
+            {"role": "user", "content": "\n\n".join(parts)},
+        ]
+
+
+def _message_tokens(messages: list[dict[str, Any]]) -> int:
+    return total_tokens(
+        message["content"]
+        if set(message) <= {"role", "content", "tool_call_id"} and message.get("content")
+        else json.dumps(message, ensure_ascii=False)
+        for message in messages
+    )
+
+
+async def _show_first(library: _Library, hits: list[SearchHit], room: int) -> tuple[list[str], bool]:
+    """What the first search found, with less of each hit if there is little room."""
+    blocks: list[str] = []
+    for share in (1.0, 0.5, 0.25, 0.12):
+        blocks = await library.show(
+            hits,
+            note_chars=int(_FIRST_NOTE_CHARS * share),
+            document_chars=int(_FIRST_DOCUMENT_CHARS * share),
+            passages=4 if share > 0.2 else 1,
+        )
+        if total_tokens(blocks) <= room:
+            return blocks, False
+    return _fit(blocks, room)
+
+
+async def _answer(
+    db: AsyncSession,
+    tenant_id: str,
+    library: _Library,
+    steps: _Steps,
+    prompts: _Prompts,
+    hits: list[SearchHit],
+    entries: list[tuple[str, str]],
+    use_web: bool,
+) -> _Answer:
+    context: int | None = None
+    findings: list[str] = []
+    refusal: llm_service.LlmRequestError | None = None
+    while True:
+        limits = await llm_service.get_limits(
+            db, tenant_id, output=_OUTPUT_TOKENS, context=context
+        )
+        if limits.input < _LEAST_INPUT_FOR_TOOLS:
+            break
+        blocks, _ = await _show_first(library, hits, int(limits.input * _FIRST_SHARE))
+        messages = prompts.build("web" if use_web else "tools", blocks, limits)
+        try:
+            text, incomplete = await _converse(
+                db, tenant_id, library, steps, messages, limits, use_web=use_web
+            )
+            return _Answer(text, incomplete)
+        except _NoMoreRoom as exc:
+            findings, context = exc.findings, exc.context
+            break
+        except llm_service.LlmContextOverflow as exc:
+            context = exc.next_context(limits)
+        except llm_service.LlmRequestError as exc:
+            if exc.provider_status not in _REFUSED or exc.about_content:
+                raise
+            logger.info("Answering without tools, as the provider refused: %s", exc.detail)
+            refusal = exc
+            break
+
+    # All that is known goes into a single request, without tools.
+    while True:
+        limits = await llm_service.get_limits(
+            db, tenant_id, output=_OUTPUT_TOKENS, context=context
+        )
+        blocks, shortened = await _show_first(library, hits, int(limits.input * _FIRST_SHARE))
+        if refusal is not None and len(blocks) < 6:
+            # Such a model cannot look for more, so it gets the latest entries as well.
+            blocks = blocks + await _latest_entries(db, entries, blocks)
+        if not blocks and not findings and refusal is not None:
+            raise refusal
+        room = limits.input - _message_tokens(prompts.build("plain", [], limits)) - 50
+        fitted, cut = _fit([*blocks, *findings], room)
+        messages = prompts.build("plain", fitted, limits)
+        try:
+            reply = await llm_service.chat_with_tools(db, tenant_id, messages, limits=limits)
+            text, incomplete = await _finish(db, tenant_id, messages, reply, limits)
+        except llm_service.LlmContextOverflow as exc:
+            context = exc.next_context(limits)
+            continue
+        return _Answer(
+            text,
+            incomplete,
+            single_pass=refusal is not None,
+            shortened=refusal is None or cut or shortened,
+        )
+
+
+def _join(text: str, more: str) -> str:
+    """Models tend to begin with the last words once more."""
+    for size in range(min(len(text), len(more), 200), 4, -1):
+        if text.endswith(more[:size]):
+            return text + more[size:]
+    return text + more
+
+
+async def _finish(
+    db: AsyncSession,
+    tenant_id: str,
+    messages: list[dict[str, Any]],
+    reply: llm_service.ChatReply,
+    limits: Limits,
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[str, bool]:
+    """The whole answer, and whether its end is missing nevertheless."""
+    text = reply.text
+    for _ in range(_MAX_CONTINUATIONS):
+        if not reply.cut or not reply.text:
+            break
+        messages = [*messages, reply.message, {"role": "user", "content": _GO_ON}]
+        if _message_tokens(messages) > limits.input:
+            break
+        try:
+            reply = await llm_service.chat_with_tools(
+                db, tenant_id, messages, tools, tool_choice="none", limits=limits
+            )
+        except HTTPException as exc:
+            logger.info("An answer could not be continued: %s", exc.detail)
+            break
+        text = _join(text, reply.text)
+    return text, reply.cut
 
 
 async def _latest_entries(
@@ -781,35 +981,58 @@ async def _converse(
     library: _Library,
     steps: _Steps,
     messages: list[dict[str, Any]],
+    limits: Limits,
     *,
     use_web: bool,
-) -> str:
-    """Let the model look things up until it answers."""
+) -> tuple[str, bool]:
+    """Let the model look things up until it answers. Returns what `_finish` does."""
     tools = _TOOLS + _WEB_TOOLS if use_web else _TOOLS
     started = time.monotonic()
     calls = size = 0
     seen: set[str] = set()
+    findings: list[str] = []
+    # What can still be added, in tokens.
+    room = limits.input - _message_tokens(messages) - count_tokens(json.dumps(tools, ensure_ascii=False))
+
+    async def ask(tool_choice: str) -> llm_service.ChatReply:
+        try:
+            return await llm_service.chat_with_tools(
+                db, tenant_id, messages, tools, tool_choice=tool_choice, limits=limits
+            )
+        except llm_service.LlmContextOverflow as exc:
+            if not findings:
+                raise
+            # Taking something out of a conversation is not allowed everywhere, so a new one
+            # begins with what was found.
+            raise _NoMoreRoom(findings, exc.next_context(limits)) from exc
+
     for _ in range(_MAX_ROUNDS):
-        reply = await llm_service.chat_with_tools(db, tenant_id, messages, tools)
+        reply = await ask("auto")
         if not reply.tool_calls:
-            return reply.text
+            return await _finish(db, tenant_id, messages, reply, limits, tools)
         messages.append(reply.message)
+        room -= _message_tokens([reply.message])
         # Every call has to be answered, or the provider refuses the next request.
         for call in reply.tool_calls:
             key = f"{call.name}:{sorted(call.arguments.items(), key=str)}"
             if key in seen:
                 result = "已经查过同样的内容，结果见前面。"
-            elif calls >= _MAX_CALLS or size >= _MAX_TOOL_CHARS:
-                result = "可查阅的次数已用完，请根据已有资料回答。"
+            elif calls >= _MAX_CALLS or size >= _MAX_TOOL_CHARS or room < _LEAST_ROOM:
+                result = "可查阅的次数或篇幅已用完，请根据已有资料回答。"
             else:
                 calls += 1
+                library.read_chars = max(500, min(_READ_CHARS, room // 2))
                 result = await _run_tool(library, steps, call, use_web=use_web)
+                (result,), _ = _fit([result], room - _LEAST_ROOM // 2)
                 size += len(result)
+                findings.append(result)
             seen.add(key)
+            room -= count_tokens(result) + 10
             messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
         if (
             calls >= _MAX_CALLS
             or size >= _MAX_TOOL_CHARS
+            or room < _LEAST_ROOM
             or time.monotonic() - started > _TIME_LIMIT_SECONDS
         ):
             break
@@ -817,5 +1040,4 @@ async def _converse(
         {"role": "user", "content": "请不要再查资料，根据已有内容直接给出最终回答，没查到的部分如实说明。"}
     )
     # The tools stay listed, as some providers refuse earlier calls of tools they do not know.
-    reply = await llm_service.chat_with_tools(db, tenant_id, messages, tools, tool_choice="none")
-    return reply.text
+    return await _finish(db, tenant_id, messages, await ask("none"), limits, tools)

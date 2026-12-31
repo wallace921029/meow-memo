@@ -9,7 +9,9 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
+import { HeldSources } from "@/components/wiki/held-sources";
 import { WikiWorkbenchDialog } from "@/components/wiki/wiki-workbench-dialog";
+import { describeCompiling } from "@/lib/wiki-automation";
 import type { AutomationStatus } from "@/types/api";
 import { useSettingsData } from "./use-settings-data";
 
@@ -282,19 +284,21 @@ export default function AutomationSettingsPage() {
                 {statusData.wiki_running && (
                   <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-primary">
                     <LoaderCircle className="size-3.5 animate-spin" />
-                    {statusData.wiki_current_item
-                      ? t("automation.wikiRunningItem", {
-                          title: statusData.wiki_current_item,
-                          remaining: statusData.wiki_queue_pending,
-                        })
-                      : t("automation.wikiRunningGeneric", {
-                          remaining: statusData.wiki_queue_pending,
-                        })}
+                    {describeCompiling(t, statusData)}
                   </span>
                 )}
               </div>
               <Progress value={wikiPct} className="h-1.5" />
             </div>
+
+            <HeldSources
+              status={statusData}
+              onDecided={(status) => {
+                setStatusData(status);
+                // The worker begins a moment later.
+                window.setTimeout(() => void refresh(), 1000);
+              }}
+            />
 
             {statusData.wiki_last_error && (
               <WorkerError

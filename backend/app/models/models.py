@@ -847,6 +847,9 @@ class LlmModel(Base):
     top_p: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # In tokens: set by the user, and what the provider says.
+    context_length: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    detected_context_length: Mapped[int | None] = mapped_column(Integer, nullable=True)
     is_active: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
@@ -926,9 +929,12 @@ class WikiCompileJob(Base):
     tenant_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
-    state: Mapped[str] = mapped_column(String(16), nullable=False)  # "waiting" | "failed" | "done"
+    # "waiting" | "failed" | "done", or "held" if it is so long that the user has to agree.
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_error: Mapped[str | None] = mapped_column(String(300), nullable=True)
     requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     # When the next attempt is due. A running job is moved ahead, so a crash only delays it.
     run_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # How far a long source has been compiled, see `wiki_jobs.Progress`.
+    progress: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)

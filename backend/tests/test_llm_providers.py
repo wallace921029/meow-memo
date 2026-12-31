@@ -249,13 +249,15 @@ async def test_the_models_of_claude_are_listed(client, monkeypatch):
     headers = await _account(client, "list", provider="anthropic")
     server = Server(
         monkeypatch,
-        {"data": [{"id": "claude-x", "display_name": "Claude X", "created_at": "2026-01-01T00:00:00Z"}]},
+        {"data": [{"id": "claude-x", "display_name": "Claude X", "max_input_tokens": 200_000}]},
         claude(text("OK")),
     )
     resp = await client.post(
         f"{LLM}/remote-models", json={"provider": "anthropic", "api_key": KEY}, headers=headers
     )
-    assert resp.json()["models"] == [{"id": "claude-x", "name": "Claude X", "owned_by": None}]
+    assert resp.json()["models"] == [
+        {"id": "claude-x", "name": "Claude X", "owned_by": None, "context_length": 200_000}
+    ]
     assert server.requests[0].headers["x-api-key"] == KEY
     tested = await client.post(
         f"{LLM}/test",

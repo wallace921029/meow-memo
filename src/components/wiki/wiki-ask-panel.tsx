@@ -25,7 +25,6 @@ import {
 } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
-import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { useStableHandlers } from "@/hooks/use-stable-handlers";
 import type { WikiAsk, WikiAskTurn } from "@/hooks/use-wiki-ask";
@@ -141,10 +140,7 @@ function AskInput({
       <div className="relative min-w-0 flex-1">
         <Input
           autoFocus={autoFocus}
-          className={cn(
-            "h-10.5 rounded-2xl bg-background/85 text-sm",
-            canSearchWeb && "pr-11 sm:pr-19",
-          )}
+          className={cn("h-10.5 rounded-2xl bg-background/85 text-sm", canSearchWeb && "pr-11")}
           placeholder={t(ask.turns.length ? "wiki.followUpPlaceholder" : "wiki.queryPlaceholder")}
           aria-label={t("wiki.queryAction")}
           maxLength={2000}
@@ -160,24 +156,19 @@ function AskInput({
         />
         {canSearchWeb && (
           <SimpleTooltip content={t("wiki.webHint")}>
-            <label
+            <button
+              type="button"
+              aria-label={t("wiki.useWeb")}
+              aria-pressed={webOn}
+              disabled={ask.asking}
+              onClick={() => ask.setUseWeb(!webOn)}
               className={cn(
-                // On a phone the icon alone is the switch, with a background while it is on.
-                "absolute inset-y-1 right-1 flex w-9 cursor-pointer items-center justify-center gap-1.5 rounded-xl text-muted-foreground transition-colors sm:inset-y-0 sm:right-3 sm:w-auto sm:bg-transparent",
-                "max-sm:has-focus-visible:ring-3 max-sm:has-focus-visible:ring-ring/50",
-                webOn && "bg-primary/15 text-primary",
+                "absolute inset-y-1 right-1 flex w-9 items-center justify-center rounded-xl text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50",
+                webOn && "bg-primary/15 text-primary hover:text-primary",
               )}
             >
               <Globe className="size-4" />
-              <Switch
-                size="sm"
-                className="max-sm:pointer-events-none max-sm:absolute max-sm:opacity-0"
-                aria-label={t("wiki.useWeb")}
-                checked={webOn}
-                disabled={ask.asking}
-                onCheckedChange={ask.setUseWeb}
-              />
-            </label>
+            </button>
           </SimpleTooltip>
         )}
       </div>
@@ -250,6 +241,17 @@ const Turn = memo(function Turn({
             </p>
           )}
           <Answer result={result} handlers={handlers} />
+          {(result.shortened || result.incomplete) && (
+            <p className="flex items-start gap-1.5 text-xs leading-5 text-amber-700 dark:text-amber-300">
+              <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
+              {[
+                result.incomplete && t("wiki.answerIncomplete"),
+                result.shortened && t("wiki.answerShortened"),
+              ]
+                .filter(Boolean)
+                .join(" ")}
+            </p>
+          )}
           {result.web_sources.length > 0 && (
             <div className="space-y-1 rounded-xl border border-border/60 bg-muted/30 px-3 py-2 text-xs">
               <p className="flex items-center gap-1.5 font-medium text-muted-foreground">

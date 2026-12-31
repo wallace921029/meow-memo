@@ -55,6 +55,7 @@ from app.schemas.search import SearchRequest
 from app.schemas.settings import (
     EmbeddingModelIn,
     EmbeddingModelTest,
+    EmbeddingRemoteModelsRequest,
     EmbeddingProvider,
     McpApiKeyCreate,
     McpScope,
@@ -110,6 +111,7 @@ from app.services import todos as todos_service
 from app.services import trash as trash_service
 from app.services import web_search as web_search_service
 from app.services import wiki_ask as wiki_ask_service
+from app.services import wiki_compile, wiki_worker
 from app.services import wiki_engine as wiki_engine_service
 from app.services import wiki_links as wiki_links_service
 from app.services.audit import ActorContext
@@ -1509,6 +1511,7 @@ async def query_wiki(
     group_id: Annotated[str | None, Field(description="限定检查或检索的笔记分组 id；默认使用已配置的 Wiki 目录")] = None,
     question: Annotated[str | None, Field(description="仅 query：要提问的自然语言问题")] = None,
     use_llm: Annotated[bool, Field(description="仅 lint：为 true 时调用内置大模型扫描词条矛盾与缺失关联")] = False,
+    cursor: Annotated[str, Field(description="仅 lint 且 use_llm=true：词条较多时分批检查，传入上次返回的 next_cursor 继续")] = "",
 ) -> dict[str, Any]:
     """查询 LLM Wiki 状态：读取编纂规范 schema、查看自动向量化与自动 Wiki 状态、执行图谱健康巡检 lint，或调用内置大模型进行带溯源引用的 Wiki 问答。"""
     actor = _require_actor("notes:read")
@@ -1532,7 +1535,7 @@ async def query_wiki(
             await wiki_engine_service.run_wiki_lint(
                 db,
                 actor,
-                WikiLintRequest(group_id=_clean(group_id), use_llm=use_llm),
+                WikiLintRequest(group_id=_clean(group_id), use_llm=use_llm, cursor=_clean(cursor)),
             )
         )
 
@@ -1540,9 +1543,9 @@ async def query_wiki(
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
 async def manage_wiki(
     action: Annotated[
-        Literal["update_config", "compile", "save_answer"],
+        Literal["update_config", "compile", "save_answer", "start_held", "skip_held"],
         Field(
-            description="update_config 修改 Wiki 目录或自定义规范；compile 调用内置大模型将指定知识库文档/原始笔记编译进 Wiki；save_answer 将问答总结沉淀为新 Wiki 词条"
+            description="update_config 修改 Wiki 目录或自定义规范；compile 调用内置大模型将指定知识库文档/原始笔记编译进 Wiki，长文每次处理一段，返回 complete=false 时用 pending_document_ids 与 pending_note_ids 再次调用，直到 complete=true；start_held / skip_held 开始或跳过因篇幅过长而等待确认的自动编译（id 见 get_wiki automation 的 wiki_held_items）；save_answer 将问答总结沉淀为新 Wiki 词条"
         ),
     ],
     wiki_group_id: Annotated[str | None, Field(description="目标 Wiki 笔记分组 id；update_config 时传 \"\" 取消指定")] = None,
@@ -1550,8 +1553,8 @@ async def manage_wiki(
     auto_embedding: Annotated[bool | None, Field(description="仅 update_config：是否开启自动向量化")] = None,
     auto_wiki_compile: Annotated[bool | None, Field(description="仅 update_config：是否开启自动逐步编译 LLM Wiki")] = None,
     auto_wiki_organize: Annotated[bool | None, Field(description="仅 update_config：是否每天自动整理 Wiki 主题")] = None,
-    document_ids: Annotated[list[str] | None, Field(description="仅 compile：待编译的知识库文档 id 列表")] = None,
-    note_ids: Annotated[list[str] | None, Field(description="仅 compile：待编译的原始笔记 id 列表")] = None,
+    document_ids: Annotated[list[str] | None, Field(description="仅 compile / start_held / skip_held：知识库文档 id 列表")] = None,
+    note_ids: Annotated[list[str] | None, Field(description="仅 compile / start_held / skip_held：原始笔记 id 列表")] = None,
     instruction: Annotated[str | None, Field(description="仅 compile：给大模型的额外整理要求")] = None,
     title: Annotated[str | None, Field(description="仅 save_answer：新词条标题")] = None,
     content: Annotated[str | None, Field(description="仅 save_answer：词条 Markdown 正文")] = None,
@@ -1575,6 +1578,12 @@ async def manage_wiki(
             return _dump(
                 await wiki_engine_service.update_wiki_config(db, actor, WikiConfigUpdate(**fields))
             )
+        if action in ("start_held", "skip_held"):
+            ids = [*(document_ids or []), *(note_ids or [])]
+            if not ids:
+                raise ValueError(f"action='{action}' 必须提供 document_ids 或 note_ids")
+            await wiki_worker.decide_held(db, actor.tenant_id, ids, start=action == "start_held")
+            return _dump(await wiki_engine_service.get_automation_status(db, actor.tenant_id))
         if action == "save_answer":
             return _dump(
                 await wiki_engine_service.save_answer_to_wiki(
@@ -1589,7 +1598,7 @@ async def manage_wiki(
                 )
             )
         return _dump(
-            await wiki_engine_service.compile_sources_to_wiki(
+            await wiki_compile.compile_sources_to_wiki(
                 db,
                 actor,
                 WikiCompileRequest(
@@ -2262,6 +2271,7 @@ async def manage_account(
             "restore_embedding_model",
             "use_embedding_model",
             "test_embedding_model",
+            "fetch_embedding_models",
             "reindex_embedding",
             "add_llm_model",
             "update_llm_model",
@@ -2423,6 +2433,27 @@ async def manage_account(
 
         if action == "reindex_embedding":
             return _dump(await embedding_service.reindex_tenant_embeddings(db, actor.tenant_id))
+
+        if action == "fetch_embedding_models":
+            ref = _clean(embedding_model_id)
+            overview = await embedding_service.get_embedding_overview(db, actor.tenant_id)
+            saved = next((m for m in overview.models if m.id == ref), None)
+            same_provider = saved is not None and provider in (None, saved.provider)
+            resolved_provider = provider or (saved.provider if saved else None)
+            if not resolved_provider:
+                raise ToolError("action='fetch_embedding_models' 必须提供 provider")
+            return _dump(
+                await embedding_service.fetch_remote_embedding_models(
+                    db,
+                    actor.tenant_id,
+                    EmbeddingRemoteModelsRequest(
+                        model_id=ref,
+                        provider=resolved_provider,
+                        base_url=_clean(base_url) or (saved.base_url if same_provider else None),
+                        api_key=embedding_api_key,
+                    ),
+                )
+            )
 
         if action == "fetch_llm_models":
             ref = _clean(embedding_model_id)

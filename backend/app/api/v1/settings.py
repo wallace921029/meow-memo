@@ -13,6 +13,8 @@ from app.schemas.settings import (
     EmbeddingModelOut,
     EmbeddingModelTest,
     EmbeddingOverviewOut,
+    EmbeddingRemoteModelsRequest,
+    EmbeddingRemoteModelsResponse,
     EmbeddingProgressIn,
     EmbeddingProgressOut,
     EmbeddingTestResponse,
@@ -114,6 +116,15 @@ async def test_embedding_model(
     db: AsyncSession = Depends(get_db),
 ) -> EmbeddingTestResponse:
     return await embedding_service.test_embedding_model(db, actor.tenant_id, payload)
+
+
+@router.post("/settings/embedding/remote-models", response_model=EmbeddingRemoteModelsResponse)
+async def fetch_remote_embedding_models(
+    payload: EmbeddingRemoteModelsRequest,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> EmbeddingRemoteModelsResponse:
+    return await embedding_service.fetch_remote_embedding_models(db, actor.tenant_id, payload)
 
 
 @router.post("/settings/embedding/progress", response_model=EmbeddingProgressOut)

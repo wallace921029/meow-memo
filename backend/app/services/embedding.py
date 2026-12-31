@@ -20,7 +20,7 @@ from typing import Literal
 
 import httpx
 from fastapi import HTTPException, status
-from sqlalchemy import Row, and_, delete, desc, func, or_, select, update
+from sqlalchemy import Row, and_, delete, desc, false, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,15 +41,20 @@ from app.models.models import (
     WikiConfig,
 )
 from app.schemas.settings import (
+    EmbeddingConnection,
     EmbeddingModelIn,
     EmbeddingModelOut,
     EmbeddingModelTest,
     EmbeddingOverviewOut,
+    EmbeddingRemoteModel,
+    EmbeddingRemoteModelsRequest,
+    EmbeddingRemoteModelsResponse,
     EmbeddingTestResponse,
     ReindexResponse,
 )
 from app.services.audit import ActorContext, record_audit
 from app.services.chunking import split_markdown
+from app.services.model_catalog import MAX_ENTRIES, CatalogError, fetch_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -252,7 +257,7 @@ async def fetch_embeddings(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_base_url(data: EmbeddingModelIn) -> str:
+def _resolve_base_url(data: EmbeddingConnection) -> str:
     base_url = (data.base_url or "").strip().rstrip("/")
     if data.provider == "openrouter":
         return OPENROUTER_BASE_URL
@@ -527,6 +532,50 @@ async def test_embedding_model(
         message=f"连接成功，返回 {len(vector)} 维向量",
         dimensions=len(vector),
         latency_ms=int((time.monotonic() - start) * 1000),
+    )
+
+
+# Lists of other providers do not tell which models compute vectors.
+_EMBEDDING_MODEL_HINTS = ("embed", "bge-", "bge_", "gte-", "e5-", "minilm", "m3e", "voyage")
+
+
+async def fetch_remote_embedding_models(
+    db: AsyncSession, tenant_id: str, data: EmbeddingRemoteModelsRequest
+) -> EmbeddingRemoteModelsResponse:
+    base_url = _resolve_base_url(data)
+    api_key = (data.api_key or "").strip() or None
+    if api_key is None and data.model_id:
+        saved = await _get_model(db, tenant_id, data.model_id)
+        # A stored key is only ever sent to the address it was entered for.
+        if saved.api_key_encrypted and saved.base_url == base_url:
+            api_key = decrypt_secret(saved.api_key_encrypted)
+    # The one of OpenRouter has nothing but embedding models, and needs no key.
+    path = "/embeddings/models" if data.provider == "openrouter" else "/models"
+    try:
+        entries = await fetch_catalog(
+            base_url + path,
+            {"Authorization": f"Bearer {api_key}"} if api_key else {},
+            public_only=await _public_only(db, tenant_id, data.provider),
+        )
+    except CatalogError as exc:
+        return EmbeddingRemoteModelsResponse(ok=False, error=str(exc))
+    if data.provider != "openrouter":
+        fitting = [
+            entry
+            for entry in entries
+            if any(hint in entry.id.lower() for hint in _EMBEDDING_MODEL_HINTS)
+            and "rerank" not in entry.id.lower()
+        ]
+        # The names on a server of one's own may say nothing.
+        entries = fitting if fitting or data.provider != "custom" else entries
+    return EmbeddingRemoteModelsResponse(
+        ok=True,
+        models=[
+            EmbeddingRemoteModel(
+                id=entry.id, name=entry.name, context_length=entry.context_length
+            )
+            for entry in entries[:MAX_ENTRIES]
+        ],
     )
 
 
@@ -1015,11 +1064,10 @@ async def score_notes_by_sources(
     tenant_id: str,
     note_ids: list[str],
     *,
-    document_ids: list[str],
-    source_note_ids: list[str],
-    max_chars: int,
+    documents: dict[str, tuple[int, int]],
+    source_notes: dict[str, tuple[int, int]],
 ) -> dict[str, float]:
-    """How close each note is to the first `max_chars` of the sources, by its best pair of chunks.
+    """How close each note is to the given parts of the sources, by its best pair of chunks.
 
     Only compares stored vectors, so it costs no request. Notes without vectors are left out, and
     nothing is returned without a model or when no source has been indexed.
@@ -1030,15 +1078,21 @@ async def score_notes_by_sources(
     passages = await db.execute(
         select(KnowledgeChunk.vector_bytes, KnowledgeChunk.dimensions).where(
             KnowledgeChunk.tenant_id == tenant_id,
-            KnowledgeChunk.document_id.in_(document_ids),
+            or_(
+                *(
+                    (KnowledgeChunk.document_id == document_id)
+                    & (KnowledgeChunk.start_offset < end)
+                    & (KnowledgeChunk.end_offset > start)
+                    for document_id, (start, end) in documents.items()
+                ),
+                false(),
+            ),
             KnowledgeChunk.model_signature == target.signature,
             KnowledgeChunk.vector_bytes.is_not(None),
-            KnowledgeChunk.start_offset < max_chars,
         )
     )
     source_blobs = [tuple(row) for row in passages]
     wanted = set(note_ids)
-    sources = set(source_note_ids)
     note_blobs: list[tuple[str, bytes, int]] = []
     chunks = await db.execute(
         select(
@@ -1046,16 +1100,18 @@ async def score_notes_by_sources(
             EmbeddingChunk.vector_bytes,
             EmbeddingChunk.dimensions,
             EmbeddingChunk.start_offset,
+            EmbeddingChunk.end_offset,
         ).where(
             EmbeddingChunk.tenant_id == tenant_id,
             EmbeddingChunk.target_type == "note",
             EmbeddingChunk.model_signature == target.signature,
         )
     )
-    for target_id, blob, dimensions, start in chunks:
+    for target_id, blob, dimensions, start, end in chunks:
         if target_id in wanted:
             note_blobs.append((target_id, blob, dimensions))
-        if target_id in sources and start < max_chars:
+        first, last = source_notes.get(target_id, (0, 0))
+        if start < last and end > first:
             source_blobs.append((blob, dimensions))
 
     def unit(blob: bytes, dimensions: int) -> tuple[float, ...]:

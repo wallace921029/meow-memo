@@ -12,9 +12,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core import database
-from app.models.models import EmbeddingChunk
+from app.models.models import EmbeddingChunk, Note
 from app.services import embedding as embedding_service
-from app.services import embedding_queue, wiki_engine
+from app.services import embedding_queue, wiki_compile, wiki_jobs
 from tests.conftest import new_invite_code, register_and_headers
 
 MODEL = {"provider": "openrouter", "api_key": "sk-or-v1-abc", "model": "m"}
@@ -206,7 +206,7 @@ async def test_a_compile_waits_for_vectors_of_the_source(client, provider, monke
         await client.post("/api/v1/notes", json=body, headers=headers)
     await _idle()
     source = await _create(client, headers, "slow source")
-    monkeypatch.setattr(wiki_engine, "_MAX_CATALOG_NOTES", 1)
+    monkeypatch.setattr(wiki_compile, "_MAX_CATALOG_NOTES", 1)
     scores: list[dict] = []
     score = embedding_service.score_notes_by_sources
 
@@ -217,8 +217,11 @@ async def test_a_compile_waits_for_vectors_of_the_source(client, provider, monke
     monkeypatch.setattr(embedding_service, "score_notes_by_sources", record)
     asyncio.get_running_loop().call_later(0.2, provider.release.set)
     async with database.AsyncSessionLocal() as db:
-        picked = await wiki_engine._pick_catalog_notes(
-            db, tenant_id, {group.json()["id"]}, sources_text="", document_ids=[],
-            source_note_ids=[source["id"]],
+        entries = list(await db.scalars(select(Note).where(Note.group_id == group.json()["id"])))
+        text = "slow source"
+        new = wiki_compile._Source(
+            "note", source["id"], "", "", text, None, wiki_jobs.Progress()
         )
+        part = wiki_compile._Part(new, len(text), 1)
+        picked = await wiki_compile._pick_catalog_notes(db, tenant_id, entries, [part])
     assert len(picked) == 1 and len(scores[0]) == 2

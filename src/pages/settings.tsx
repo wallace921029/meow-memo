@@ -2,13 +2,13 @@ import { Link, Navigate, Outlet, useMatch } from "react-router";
 import { useTranslation } from "react-i18next";
 import { motion } from "motion/react";
 import {
-  Bot,
   CircleUserRound,
   type LucideIcon,
   ChevronRight,
   Files,
   KeyRound,
   Palette,
+  ScrollText,
   Share2,
   Shield,
   Sparkles,
@@ -25,14 +25,14 @@ import { CatAvatar } from "@/components/ui/cat-avatar";
 
 type SettingsSection =
   | "profile"
+  | "account"
   | "appearance"
-  | "files"
-  | "shares"
   | "ai"
   | "automation"
   | "mcp"
+  | "files"
+  | "shares"
   | "audit"
-  | "account"
   | "users"
   | "invite-codes";
 
@@ -49,35 +49,40 @@ export default function SettingsPage() {
   const isMobile = useIsMobile();
   const groups: SettingsGroup[] = [
     {
-      title: t("settings.groupPersonal"),
+      title: t("settings.groupAccount"),
       sections: [
         { id: "profile", label: t("settings.tabProfile"), icon: CircleUserRound },
+        { id: "account", label: t("settings.tabAccount"), icon: Shield },
         { id: "appearance", label: t("settings.tabAppearance"), icon: Palette },
       ],
     },
     {
-      title: t("settings.groupFeatures"),
+      title: t("settings.groupAi"),
       sections: [
-        { id: "files", label: t("files.title"), icon: Files },
-        { id: "shares", label: t("settings.tabShares"), icon: Share2 },
         { id: "ai", label: t("settings.tabAi"), icon: Sparkles },
         { id: "automation", label: t("settings.tabAutomation"), icon: Zap },
         { id: "mcp", label: t("settings.tabMcp"), icon: KeyRound },
       ],
     },
     {
-      title: t("settings.groupSecurity"),
+      title: t("settings.groupData"),
       sections: [
-        { id: "account", label: t("settings.tabAccount"), icon: Shield },
-        { id: "audit", label: t("settings.tabAudit"), icon: Bot },
-        ...(user?.is_superadmin
-          ? [
-              { id: "users" as const, label: t("settings.tabUsers"), icon: Users },
-              { id: "invite-codes" as const, label: t("invites.title"), icon: Ticket },
-            ]
-          : []),
+        { id: "files", label: t("files.title"), icon: Files },
+        { id: "shares", label: t("settings.tabShares"), icon: Share2 },
+        { id: "audit", label: t("settings.tabAudit"), icon: ScrollText },
       ],
     },
+    ...(user?.is_superadmin
+      ? [
+          {
+            title: t("settings.groupPlatform"),
+            sections: [
+              { id: "users" as const, label: t("settings.tabUsers"), icon: Users },
+              { id: "invite-codes" as const, label: t("invites.title"), icon: Ticket },
+            ],
+          },
+        ]
+      : []),
   ];
 
   const selected = groups.flatMap((group) => group.sections).find(({ id }) => id === section);

@@ -107,6 +107,12 @@ class LlmModelIn(BaseModel):
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     max_tokens: int | None = Field(default=None, ge=128, le=128000)
     timeout_seconds: int | None = Field(default=None, ge=10, le=600)
+    context_length: int | None = Field(
+        default=None,
+        ge=2000,
+        le=10_000_000,
+        description="In tokens. Found out by itself if it is left out.",
+    )
 
 
 class LlmModelTest(BaseModel):
@@ -132,6 +138,9 @@ class LlmModelOut(BaseModel):
     top_p: float | None = None
     max_tokens: int | None = None
     timeout_seconds: int | None = None
+    context_length: int | None = None
+    # What the provider says, used unless `context_length` is set.
+    detected_context_length: int | None = None
     is_active: bool
     last_tested_at: datetime | None = None
     created_at: datetime
@@ -167,6 +176,7 @@ class LlmRemoteModelItem(BaseModel):
     id: str
     name: str | None = None
     owned_by: str | None = None
+    context_length: int | None = None
 
 
 class LlmRemoteModelsResponse(BaseModel):
@@ -201,6 +211,21 @@ class WikiConfigUpdate(BaseModel):
     auto_wiki_organize: bool | None = None
 
 
+class WikiHeldItemOut(BaseModel):
+    kind: Literal["document", "note"]
+    id: str
+    title: str
+    # About how many requests it takes, each for one part.
+    parts: int
+
+
+class WikiHeldRequest(BaseModel):
+    """What to do with items that are too long to be compiled without being asked."""
+
+    action: Literal["start", "skip"]
+    ids: list[str] = Field(min_length=1, max_length=200)
+
+
 class AutomationStatusOut(BaseModel):
     auto_embedding: bool = True
     auto_wiki_compile: bool = False
@@ -220,6 +245,11 @@ class AutomationStatusOut(BaseModel):
     wiki_running: bool = False
     wiki_current_item: str | None = None
     wiki_last_error: str | None = None
+    # Where the current item is, if it is a long one that is compiled in parts.
+    wiki_current_part: int | None = None
+    wiki_current_parts: int | None = None
+    # Too long to be compiled without being asked.
+    wiki_held_items: list[WikiHeldItemOut] = Field(default_factory=list)
     # Set if the item that failed last is tried again.
     wiki_retry_at: datetime | None = None
     wiki_failed_count: int = 0
@@ -311,11 +341,16 @@ class WikiLintOut(BaseModel):
     orphan_notes: list[WikiOrphanNoteOut] = Field(default_factory=list)
     uncompiled_documents: list[WikiUncompiledDocOut] = Field(default_factory=list)
     semantic_issues: list[WikiSemanticIssueOut] = Field(default_factory=list)
+    # The model reads a large Wiki in steps: send `next_cursor` back to go on.
+    next_cursor: str | None = None
+    checked_entries: int = 0
+    total_entries: int = 0
 
 
 class WikiLintRequest(BaseModel):
     group_id: str | None = None
     use_llm: bool = False
+    cursor: str | None = Field(default=None, max_length=40)
 
 
 class WikiCompileRequest(BaseModel):
@@ -332,10 +367,31 @@ class WikiCompiledNoteOut(BaseModel):
     summary: str = ""
 
 
+class WikiSourceProgressOut(BaseModel):
+    kind: Literal["document", "note"]
+    id: str
+    title: str
+    parts_done: int
+    # An estimate until the last part is done.
+    parts_total: int
+    # Parts that the model refused to work with.
+    refused_parts: int = 0
+
+
 class WikiCompileResultOut(BaseModel):
+    """What one step has done. Long sources, or many of them, take several steps: as long as
+    `complete` is false, send the pending ids again."""
+
     wiki_group_id: str
     summary: str
     notes: list[WikiCompiledNoteOut] = Field(default_factory=list)
+    complete: bool = True
+    pending_document_ids: list[str] = Field(default_factory=list)
+    pending_note_ids: list[str] = Field(default_factory=list)
+    progress: list[WikiSourceProgressOut] = Field(default_factory=list)
+    skipped_titles: list[str] = Field(
+        default_factory=list, description="Sources without any text to compile."
+    )
     index_note_id: str | None = None
     log_note_id: str | None = None
 
@@ -379,6 +435,12 @@ class WikiQueryOut(BaseModel):
     single_pass: bool = Field(
         default=False,
         description="The model cannot use tools: it only saw the first search, and nothing of the web.",
+    )
+    shortened: bool = Field(
+        default=False, description="Not all that was found fitted into the context of the model."
+    )
+    incomplete: bool = Field(
+        default=False, description="The answer was still not finished after going on several times."
     )
 
 

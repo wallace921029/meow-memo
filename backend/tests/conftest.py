@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core import database
 from app.main import create_app
 from app.mcp.server import mcp_server
+from app.services import llm as llm_service
 
 
 @pytest.fixture
@@ -22,6 +23,16 @@ def file_database(monkeypatch, tmp_path):
     build_engine = database.build_engine
     url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
     monkeypatch.setattr(database, "build_engine", lambda *args: build_engine(url))
+
+
+@pytest.fixture(autouse=True)
+def no_context_lookup(monkeypatch):
+    """The size of a model is not asked for on the internet."""
+
+    async def unknown(db, row):
+        return None
+
+    monkeypatch.setattr(llm_service, "_ask_context_length", unknown)
 
 
 @pytest_asyncio.fixture

@@ -627,6 +627,13 @@ export interface EmbeddingOverview {
   indexable_count: number;
 }
 
+export interface EmbeddingRemoteModel {
+  id: string;
+  name: string | null;
+  /** The longest input in tokens. */
+  context_length: number | null;
+}
+
 export interface EmbeddingTestResponse {
   ok: boolean;
   message: string;
@@ -868,6 +875,10 @@ export interface LlmModelItem {
   top_p: number | null;
   max_tokens: number | null;
   timeout_seconds: number | null;
+  /** Set by the user. */
+  context_length: number | null;
+  /** Found out from the provider. */
+  detected_context_length: number | null;
   is_active: boolean;
   last_tested_at: string | null;
   created_at: string;
@@ -891,12 +902,7 @@ export interface LlmRemoteModelItem {
   id: string;
   name: string | null;
   owned_by: string | null;
-}
-
-export interface LlmRemoteModelsResponse {
-  ok: boolean;
-  models: LlmRemoteModelItem[];
-  error: string | null;
+  context_length: number | null;
 }
 
 export type WebSearchProvider = "tavily" | "exa" | "querit" | "firecrawl";
@@ -944,6 +950,16 @@ export interface AutomationStatus {
   wiki_queue_pending: number;
   wiki_running: boolean;
   wiki_current_item: string | null;
+  /** The part of a long source, and about how many there are. */
+  wiki_current_part: number | null;
+  wiki_current_parts: number | null;
+  /** Too long to be compiled without being asked. */
+  wiki_held_items: Array<{
+    kind: "document" | "note";
+    id: string;
+    title: string;
+    parts: number;
+  }>;
   wiki_last_error: string | null;
   wiki_retry_at: string | null;
   wiki_failed_count: number;
@@ -1009,6 +1025,10 @@ export interface WikiLintReport {
   orphan_notes: WikiOrphanNote[];
   uncompiled_documents: WikiUncompiledDoc[];
   semantic_issues: WikiSemanticIssue[];
+  /** The model reads a large Wiki in steps. Sent back, it goes on from here. */
+  next_cursor: string | null;
+  checked_entries: number;
+  total_entries: number;
 }
 
 export interface WikiCompiledNote {
@@ -1018,10 +1038,27 @@ export interface WikiCompiledNote {
   summary: string;
 }
 
+export interface WikiSourceProgress {
+  kind: "document" | "note";
+  id: string;
+  title: string;
+  parts_done: number;
+  /** An estimate until the last part is done. */
+  parts_total: number;
+  /** The model did not want to work with these. */
+  refused_parts: number;
+}
+
 export interface WikiCompileResult {
   wiki_group_id: string;
   summary: string;
   notes: WikiCompiledNote[];
+  /** Otherwise the pending ids are to be sent again. */
+  complete: boolean;
+  pending_document_ids: string[];
+  pending_note_ids: string[];
+  progress: WikiSourceProgress[];
+  skipped_titles: string[];
   index_note_id: string | null;
   log_note_id: string | null;
 }
@@ -1044,4 +1081,8 @@ export interface WikiQueryResult {
   steps: WikiQueryStep[];
   /** The model cannot use tools, so it only saw the first search. */
   single_pass: boolean;
+  /** Not all that was found fitted into the context of the model. */
+  shortened: boolean;
+  /** The end is missing, although the model was asked to go on. */
+  incomplete: boolean;
 }

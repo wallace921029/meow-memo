@@ -31,6 +31,7 @@ from app.schemas.wiki import (
 from app.services import llm as llm_service
 from app.services import notes as notes_service
 from app.services.audit import ActorContext, record_audit
+from app.services.llm_limits import count_tokens
 
 UNSORTED = "未分类"
 MAX_NAME_CHARS = 30
@@ -38,6 +39,7 @@ MAX_NAME_CHARS = 30
 MAX_AUTO_TOPICS = 40
 # Entries shown to the model in one request, those without a topic first.
 MAX_SHOWN_ENTRIES = 300
+_LEAST_SHOWN = 5
 
 _ENTRY_LINE_RE = re.compile(r"^[-*] \[\[([^\]|]+)(?:\|[^\]]*)?\]\]")
 _NEW_INDEX = "---\ntags:\n  - wiki-index\nstatus: wiki\n---\n\n# Wiki 总目录\n"
@@ -401,6 +403,7 @@ def _list_entries(
 ) -> str:
     numbers = {note.id: i for i, note in enumerate(notes, start=1)}
     blocks = []
+    others = []
     for topic in [*dict.fromkeys(names), None]:
         lines = []
         for note in notes:
@@ -412,6 +415,10 @@ def _list_entries(
             lines.append(line + (" | 手动" if note.id in pinned else ""))
         if lines:
             blocks.append(f"## {topic or UNSORTED}\n" + "\n".join(lines))
+        elif topic is not None:
+            others.append(f"- {topic}")
+    if others:
+        blocks.append("## 其他现有主题（这次没有列出词条）\n" + "\n".join(others))
     return "\n\n".join(blocks)
 
 
@@ -425,25 +432,37 @@ async def _propose(db: AsyncSession, tenant_id: str) -> _Proposal:
     # What the user keeps out of all topics is none of the model's business.
     unsorted = [n for n in entries if current[n.id] is None and n.id not in pinned]
     shown = [*unsorted, *(n for n in entries if current[n.id] is not None)][:MAX_SHOWN_ENTRIES]
-    proposal = _Proposal(
-        entries, current, dict(current), pinned, max(0, len(unsorted) - MAX_SHOWN_ENTRIES)
-    )
+    proposal = _Proposal(entries, current, dict(current), pinned, 0)
     if not shown:
         return proposal
-    listing = _list_entries(shown, current, topics.names, pinned)
-    # Do not keep a database transaction open while the model answers.
-    await db.commit()
-    raw_reply = await llm_service.chat_completion(
-        db,
-        tenant_id,
-        [
-            {"role": "system", "content": _ORGANIZE_PROMPT},
-            {"role": "user", "content": listing},
-        ],
-        json_mode=True,
-        temperature=0.2,
-        max_tokens=4000,
-    )
+    context: int | None = None
+    while True:
+        limits = await llm_service.get_limits(db, tenant_id, output=4000, context=context)
+        room = limits.input - count_tokens(_ORGANIZE_PROMPT) - 100
+        listing = _list_entries(shown, current, topics.names, pinned)
+        while count_tokens(listing) > room and len(shown) > _LEAST_SHOWN:
+            shown = shown[: max(_LEAST_SHOWN, len(shown) * 4 // 5)]
+            listing = _list_entries(shown, current, topics.names, pinned)
+        try:
+            raw_reply = await llm_service.chat_completion(
+                db,
+                tenant_id,
+                [
+                    {"role": "system", "content": _ORGANIZE_PROMPT},
+                    {"role": "user", "content": listing},
+                ],
+                json_mode=True,
+                temperature=0.2,
+                limits=limits,
+            )
+            break
+        except llm_service.LlmContextOverflow as exc:
+            context = exc.next_context(limits)
+        except llm_service.LlmOutputCut:
+            if len(shown) <= _LEAST_SHOWN:
+                raise
+            shown = shown[: max(_LEAST_SHOWN, len(shown) // 2)]
+    proposal.remaining = max(0, len(unsorted) - len(shown))
     reply = extract_json_object(raw_reply)
     renames, moves = reply.get("topics"), reply.get("moves")
     if not isinstance(renames, list) and not isinstance(moves, list):
@@ -511,6 +530,13 @@ async def is_due(db: AsyncSession, tenant_id: str) -> bool:
     if organized_at is None:
         return bool(entries)
     return any((ensure_utc(n.created_at) or organized_at) > organized_at for n in entries)
+
+
+async def is_unfinished(db: AsyncSession, tenant_id: str) -> bool:
+    """Whether the last run moved entries, but could not look at all that have no topic."""
+    return (await _load_config(db, tenant_id)).topics_organized_at is None and await is_due(
+        db, tenant_id
+    )
 
 
 async def organize(db: AsyncSession, actor: ActorContext) -> list[tuple[str, str]]:

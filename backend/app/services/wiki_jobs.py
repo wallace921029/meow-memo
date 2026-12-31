@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -34,11 +35,89 @@ CLAIM_EXPIRES = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
+class Progress:
+    """How far a source is compiled that takes more than one request."""
+
+    # The Wiki it goes into.
+    group_id: str | None = None
+    # For each part its end, a digest of the text up to there, and whether the model refused it.
+    marks: tuple[tuple[int, str, bool], ...] = ()
+    # Entries that the parts went into, latest last.
+    entries: tuple[str, ...] = ()
+    # An estimate of all parts.
+    parts: int = 0
+    # The user agreed to compile it although it is very long.
+    approved: bool = False
+
+    @property
+    def offset(self) -> int:
+        return self.marks[-1][0] if self.marks else 0
+
+    @property
+    def refused(self) -> int:
+        return sum(refused for _, _, refused in self.marks)
+
+    def add(self, text: str, end: int, entries: list[str], *, refused: bool) -> Progress:
+        marks = (*self.marks, (end, _digest(text[:end]), refused))
+        others = (e for e in self.entries if e not in entries)
+        return replace(self, marks=marks, entries=(*others, *entries)[-_MAX_ENTRIES:])
+
+    def still_valid(self, text: str) -> Progress:
+        """Without the parts from the first change of the text on."""
+        digest, position, valid = hashlib.sha256(), 0, []
+        for mark in self.marks:
+            if mark[0] > len(text):
+                break
+            digest.update(text[position : mark[0]].encode())
+            if digest.hexdigest()[:16] != mark[1]:
+                break
+            position = mark[0]
+            valid.append(mark)
+        return replace(self, marks=tuple(valid))
+
+    def dump(self) -> dict[str, Any]:
+        return {
+            "group_id": self.group_id,
+            "marks": [list(mark) for mark in self.marks],
+            "entries": list(self.entries),
+            "parts": self.parts,
+            "approved": self.approved,
+        }
+
+
+_MAX_ENTRIES = 60
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def read_progress(job: WikiCompileJob | None) -> Progress:
+    saved = (job.progress if job is not None else None) or {}
+    return Progress(
+        group_id=saved.get("group_id"),
+        marks=tuple((int(end), str(digest), bool(refused)) for end, digest, refused in saved.get("marks", [])),
+        entries=tuple(saved.get("entries", [])),
+        parts=int(saved.get("parts", 0)),
+        approved=bool(saved.get("approved")),
+    )
+
+
+@dataclass(frozen=True)
+class HeldItem:
+    kind: Kind
+    id: str
+    title: str
+    parts: int
+
+
+@dataclass(frozen=True)
 class JobStatus:
     waiting: int = 0
     failed: int = 0
     retry_at: datetime | None = None
     last_error: str | None = None
+    held: list[HeldItem] = field(default_factory=list)
 
 
 async def _upsert(db: AsyncSession, rows: list[dict[str, Any]]) -> None:
@@ -187,6 +266,61 @@ async def record_failure(
     )
 
 
+async def find(db: AsyncSession, kind: Kind, item_id: str) -> WikiCompileJob | None:
+    return await db.get(WikiCompileJob, (kind, item_id), populate_existing=True)
+
+
+async def save_progress(
+    db: AsyncSession, tenant_id: str, kind: Kind, item_id: str, progress: Progress
+) -> None:
+    """After some of the parts. If nobody goes on with the rest, the queue does so later."""
+    row = _row(tenant_id, kind, item_id, "waiting") | {
+        "progress": progress.dump(),
+        "run_after": utcnow() + CLAIM_EXPIRES,
+    }
+    if await find(db, kind, item_id) is not None:
+        # Kept, as it tells whether the source was changed meanwhile.
+        del row["requested_at"]
+        await db.execute(
+            update(WikiCompileJob)
+            .where(WikiCompileJob.kind == kind, WikiCompileJob.item_id == item_id)
+            .values({k: v for k, v in row.items() if k not in ("kind", "item_id", "tenant_id")})
+            .execution_options(synchronize_session=False)
+        )
+    else:
+        await _upsert(db, [row])
+
+
+async def hold(db: AsyncSession, job: WikiCompileJob, progress: Progress) -> None:
+    """Wait until the user agrees, as the source takes very many requests."""
+    await db.execute(
+        update(WikiCompileJob)
+        .where(_unchanged(job))
+        .values(state="held", attempts=0, last_error=None, progress=progress.dump())
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def decide_held(
+    db: AsyncSession, tenant_id: str, item_ids: list[str], *, start: bool
+) -> None:
+    jobs = await db.scalars(
+        select(WikiCompileJob)
+        .where(
+            WikiCompileJob.tenant_id == tenant_id,
+            WikiCompileJob.state == "held",
+            WikiCompileJob.item_id.in_(item_ids),
+        )
+        .execution_options(populate_existing=True)
+    )
+    for job in jobs:
+        if start:
+            job.progress = replace(read_progress(job), approved=True).dump()
+            job.state, job.run_after = "waiting", utcnow()
+        else:
+            job.state = "done"
+
+
 async def drop(db: AsyncSession, job: WikiCompileJob) -> None:
     await db.execute(
         delete(WikiCompileJob)
@@ -199,8 +333,7 @@ async def mark_compiled(
     db: AsyncSession,
     tenant_id: str,
     *,
-    document_ids: list[str],
-    note_ids: list[str],
+    compiled: dict[tuple[Kind, str], Progress],
     started_at: datetime,
 ) -> None:
     """Settle the jobs of compiled sources, also when they were compiled by hand."""
@@ -209,33 +342,61 @@ async def mark_compiled(
         await db.scalars(
             select(WikiCompileJob.item_id).where(
                 WikiCompileJob.tenant_id == tenant_id,
-                WikiCompileJob.item_id.in_([*document_ids, *note_ids]),
+                WikiCompileJob.item_id.in_([item_id for _, item_id in compiled]),
                 WikiCompileJob.requested_at > started_at,
             )
         )
     )
-    done = [_row(tenant_id, "document", i, "done") for i in document_ids if i not in newer]
-    await _upsert(db, [{**row, "requested_at": started_at} for row in done])
-    await db.execute(
-        delete(WikiCompileJob)
-        .where(
-            WikiCompileJob.kind == "note",
-            WikiCompileJob.item_id.in_([i for i in note_ids if i not in newer]),
-        )
-        .execution_options(synchronize_session=False)
-    )
+    for (kind, item_id), progress in compiled.items():
+        # Of a long source, only what is changed later has to be compiled again.
+        saved = replace(progress, approved=False).dump() if len(progress.marks) > 1 else None
+        if item_id in newer:
+            await db.execute(
+                update(WikiCompileJob)
+                .where(WikiCompileJob.kind == kind, WikiCompileJob.item_id == item_id)
+                .values(progress=saved)
+                .execution_options(synchronize_session=False)
+            )
+        elif kind == "document" or saved is not None:
+            row = _row(tenant_id, kind, item_id, "done")
+            await _upsert(db, [{**row, "requested_at": started_at, "progress": saved}])
+        else:
+            await db.execute(
+                delete(WikiCompileJob)
+                .where(WikiCompileJob.kind == kind, WikiCompileJob.item_id == item_id)
+                .execution_options(synchronize_session=False)
+            )
 
 
 async def delete_orphans(db: AsyncSession) -> None:
-    """Forget documents that were deleted for good."""
-    await db.execute(
-        delete(WikiCompileJob)
-        .where(
-            WikiCompileJob.kind == "document",
-            WikiCompileJob.item_id.not_in(select(KnowledgeDocument.id)),
+    """Forget documents and notes that were deleted for good."""
+    for kind, model in (("document", KnowledgeDocument), ("note", Note)):
+        await db.execute(
+            delete(WikiCompileJob)
+            .where(WikiCompileJob.kind == kind, WikiCompileJob.item_id.not_in(select(model.id)))
+            .execution_options(synchronize_session=False)
         )
-        .execution_options(synchronize_session=False)
-    )
+
+
+async def _list_held(db: AsyncSession, tenant_id: str) -> list[HeldItem]:
+    held: list[HeldItem] = []
+    for kind, model in (("document", KnowledgeDocument), ("note", Note)):
+        rows = await db.execute(
+            select(WikiCompileJob, model.title)
+            .join(model, model.id == WikiCompileJob.item_id)
+            .where(
+                WikiCompileJob.tenant_id == tenant_id,
+                WikiCompileJob.kind == kind,
+                WikiCompileJob.state == "held",
+                model.deleted_at.is_(None),
+            )
+            .order_by(WikiCompileJob.requested_at)
+            .execution_options(populate_existing=True)
+        )
+        for job, title in rows:
+            progress = read_progress(job)
+            held.append(HeldItem(kind, job.item_id, title, progress.parts - len(progress.marks)))
+    return held
 
 
 async def get_status(db: AsyncSession, tenant_id: str) -> JobStatus:
@@ -252,7 +413,7 @@ async def get_status(db: AsyncSession, tenant_id: str) -> JobStatus:
         select(WikiCompileJob)
         .where(
             WikiCompileJob.tenant_id == tenant_id,
-            WikiCompileJob.state != "done",
+            WikiCompileJob.state.in_(("waiting", "failed")),
             WikiCompileJob.last_error.is_not(None),
         )
         # One that is tried again soon says more about the present than one that was given up.
@@ -265,4 +426,5 @@ async def get_status(db: AsyncSession, tenant_id: str) -> JobStatus:
         failed=counts.get("failed", 0),
         retry_at=ensure_utc(problem.run_after) if problem and problem.state == "waiting" else None,
         last_error=problem.last_error if problem else None,
+        held=await _list_held(db, tenant_id) if counts.get("held") else [],
     )

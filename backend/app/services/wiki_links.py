@@ -9,7 +9,14 @@ from fastapi import HTTPException, status
 from sqlalchemy import and_, delete, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.models import KnowledgeDocument, Note, NoteGroup, NoteLink, WikiConfig
+from app.models.models import (
+    KnowledgeDocument,
+    Note,
+    NoteGroup,
+    NoteLink,
+    WikiCompileJob,
+    WikiConfig,
+)
 from app.schemas.wiki import (
     BacklinkOut,
     CitedSourceOut,
@@ -587,6 +594,17 @@ async def lint_wiki_graph(
         )
         .scalars()
         .all()
+    )
+    # Entries cite a long document from its first part on, but the rest is still to be compiled.
+    cited_kb_ids -= set(
+        await db.scalars(
+            select(WikiCompileJob.item_id).where(
+                WikiCompileJob.tenant_id == tenant_id,
+                WikiCompileJob.kind == "document",
+                WikiCompileJob.state != "done",
+                WikiCompileJob.progress.is_not(None),
+            )
+        )
     )
 
     uncompiled_docs: list[WikiUncompiledDocOut] = [

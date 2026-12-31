@@ -36,7 +36,7 @@ export const ALL_DOCK_MODULES: readonly DockModuleMeta[] = [
 export const DEFAULT_MOBILE_DOCK_MODULES: readonly DockModuleId[] = [
   "wiki",
   "notes",
-  "tasks",
+  "todos",
 ] as const;
 
 export const MIN_DOCK_MODULES = 1;
@@ -101,8 +101,14 @@ export function setMobileDockModules(next: DockModuleId[]): void {
   window.dispatchEvent(new Event(CHANGE_EVENT));
 }
 
+/** Forgets the choice, so that the device follows the default from now on. */
 export function resetMobileDockModules(): void {
-  setMobileDockModules([...DEFAULT_MOBILE_DOCK_MODULES]);
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  window.dispatchEvent(new Event(CHANGE_EVENT));
 }
 
 function subscribe(callback: () => void): () => void {

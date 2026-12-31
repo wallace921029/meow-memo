@@ -25,12 +25,11 @@ interface Preset {
 // Models that take a whole note as input. Many others on OpenRouter stop at 512 tokens.
 export const PROVIDERS: Record<
   "openrouter" | "bailian",
-  { keyPlaceholder: string; keysUrl: string; modelsUrl: string; models: Preset[] }
+  { keyPlaceholder: string; keysUrl: string; models: Preset[] }
 > = {
   openrouter: {
     keyPlaceholder: "sk-or-v1-...",
     keysUrl: "https://openrouter.ai/settings/keys",
-    modelsUrl: "https://openrouter.ai/models?output_modalities=embeddings",
     models: [
       { id: "openai/text-embedding-3-small", hintKey: "embedding.hintDefaultCheap" },
       { id: "openai/text-embedding-3-large", hintKey: "embedding.hintLarge" },
@@ -42,7 +41,6 @@ export const PROVIDERS: Record<
   bailian: {
     keyPlaceholder: "sk-...",
     keysUrl: "https://help.aliyun.com/zh/model-studio/get-api-key",
-    modelsUrl: "https://help.aliyun.com/zh/model-studio/embedding",
     models: [
       { id: "qwen3.7-text-embedding", hintKey: "embedding.hintBest" },
       {

@@ -61,9 +61,13 @@ import type {
   WikiCompileResult,
   WikiConfig,
   WikiLintReport,
+  WikiSourceProgress,
 } from "@/types/api";
 
 type TabId = "compile" | "query" | "lint" | "config";
+
+/** Of a kind, in one request. */
+const MAX_SOURCES = 50;
 
 interface WikiWorkbenchDialogProps {
   open: boolean;
@@ -107,10 +111,10 @@ export function WikiWorkbenchDialog({
   const [instruction, setInstruction] = useState("");
   const [compiling, setCompiling] = useState(false);
   const [compileProgress, setCompileProgress] = useState<{
-    batch: number;
-    totalBatches: number;
     done: number;
     total: number;
+    /** A long source with more parts to come. */
+    current: WikiSourceProgress | null;
   } | null>(null);
   const [compileResult, setCompileResult] = useState<WikiCompileResult | null>(null);
   const compileAbortRef = useRef<AbortController | null>(null);
@@ -121,6 +125,8 @@ export function WikiWorkbenchDialog({
   // Lint state
   const [lintReport, setLintReport] = useState<WikiLintReport | null>(null);
   const [linting, setLinting] = useState(false);
+  const [lintProgress, setLintProgress] = useState<{ done: number; total: number } | null>(null);
+  const lintAbortRef = useRef<AbortController | null>(null);
 
   // Config form state
   const [cfgGroupId, setCfgGroupId] = useState<string>("__auto__");
@@ -149,14 +155,33 @@ export function WikiWorkbenchDialog({
   }, []);
 
   const runLint = useCallback(async (useLlm = false) => {
+    const controller = new AbortController();
+    lintAbortRef.current?.abort();
+    lintAbortRef.current = controller;
     setLinting(true);
+    setLintProgress(null);
+    const issues: WikiLintReport["semantic_issues"] = [];
+    let cursor: string | null = null;
     try {
-      const { data } = await api.post<WikiLintReport>("/wiki/lint", { use_llm: useLlm });
-      setLintReport(data);
+      do {
+        const { data }: { data: WikiLintReport } = await api.post<WikiLintReport>(
+          "/wiki/lint",
+          { use_llm: useLlm, cursor },
+          { signal: controller.signal },
+        );
+        issues.push(...data.semantic_issues);
+        setLintReport({ ...data, semantic_issues: [...issues] });
+        cursor = data.next_cursor;
+        if (cursor) setLintProgress({ done: data.checked_entries, total: data.total_entries });
+      } while (cursor);
     } catch (err) {
-      toast.add({ title: getApiError(err), type: "error" });
+      if (!controller.signal.aborted) toast.add({ title: getApiError(err), type: "error" });
     } finally {
-      setLinting(false);
+      if (lintAbortRef.current === controller) {
+        lintAbortRef.current = null;
+        setLinting(false);
+        setLintProgress(null);
+      }
     }
   }, []);
 
@@ -169,6 +194,7 @@ export function WikiWorkbenchDialog({
     if (initialTab === "lint") void runLint(false);
   }, [open, initialTab, initialNoteIds, loadBasics, runLint]);
 
+  const refusedSources = compileResult?.progress.filter((s) => s.refused_parts > 0) ?? [];
   const flatGroups = useMemo(() => flattenGroups(groups), [groups]);
 
   const jumpToNote = (noteId: string) => {
@@ -186,76 +212,63 @@ export function WikiWorkbenchDialog({
   };
 
   const handleCompile = async () => {
-    const queue: Array<{ kind: "doc" | "note"; id: string }> = [
-      ...selectedDocIds.map((id) => ({ kind: "doc" as const, id })),
-      ...selectedNoteIds.map((id) => ({ kind: "note" as const, id })),
-    ];
-    if (!queue.length) return;
-
-    const BATCH_SIZE = 4;
-    const batches: Array<typeof queue> = [];
-    for (let i = 0; i < queue.length; i += BATCH_SIZE) {
-      batches.push(queue.slice(i, i + BATCH_SIZE));
-    }
+    let documentIds = selectedDocIds;
+    let noteIds = selectedNoteIds;
+    const total = documentIds.length + noteIds.length;
+    if (!total) return;
 
     const controller = new AbortController();
     compileAbortRef.current = controller;
     setCompiling(true);
     setCompileResult(null);
-    setCompileProgress({ batch: 1, totalBatches: batches.length, done: 0, total: queue.length });
+    setCompileProgress({ done: 0, total, current: null });
 
     const mergedNotesMap = new Map<string, WikiCompileResult["notes"][number]>();
-    let lastResult: WikiCompileResult | null = null;
-    let doneCount = 0;
-    let stopped = false;
+    const sources = new Map<string, WikiSourceProgress>();
+    const skipped = new Set<string>();
 
     try {
-      for (let i = 0; i < batches.length; i++) {
-        if (controller.signal.aborted) {
-          stopped = true;
-          break;
-        }
-        const slice = batches[i];
-        setCompileProgress({
-          batch: i + 1,
-          totalBatches: batches.length,
-          done: doneCount,
-          total: queue.length,
-        });
+      // Every request is one step: as many sources as fit, or one part of a long one.
+      while (documentIds.length || noteIds.length) {
         const { data } = await api.post<WikiCompileResult>(
           "/wiki/compile",
           {
-            document_ids: slice.filter((x) => x.kind === "doc").map((x) => x.id),
-            note_ids: slice.filter((x) => x.kind === "note").map((x) => x.id),
+            document_ids: documentIds.slice(0, MAX_SOURCES),
+            note_ids: noteIds.slice(0, MAX_SOURCES),
             instruction: instruction.trim() || null,
           },
           { signal: controller.signal },
         );
-        doneCount += slice.length;
+        documentIds = [...data.pending_document_ids, ...documentIds.slice(MAX_SOURCES)];
+        noteIds = [...data.pending_note_ids, ...noteIds.slice(MAX_SOURCES)];
+        // Whatever ends this run, the next one goes on with the rest.
+        setSelectedDocIds(documentIds);
+        setSelectedNoteIds(noteIds);
         for (const cn of data.notes) {
-          // A later batch without news must not hide what an earlier one did.
+          // A later step without news must not hide what an earlier one did.
           if (cn.action === "unchanged" && mergedNotesMap.has(cn.note_id)) continue;
           mergedNotesMap.set(cn.note_id, cn);
         }
-        lastResult = {
+        for (const source of data.progress) sources.set(source.id, source);
+        for (const title of data.skipped_titles) skipped.add(title);
+        const current = data.progress.find((source) => source.parts_done < source.parts_total);
+        setCompileProgress({
+          done: total - documentIds.length - noteIds.length,
+          total,
+          current: current ?? null,
+        });
+        setCompileResult({
           ...data,
           notes: Array.from(mergedNotesMap.values()),
-        };
-        setCompileResult(lastResult);
+          progress: Array.from(sources.values()),
+          skipped_titles: Array.from(skipped),
+        });
         onWikiMutated?.();
       }
-
-      if (stopped) {
-        toast.add({
-          title: t("wiki.compileStopped", { count: mergedNotesMap.size }),
-          type: "info",
-        });
-      } else if (lastResult) {
-        toast.add({
-          title: t("wiki.compileSuccess", { count: lastResult.notes.length }),
-          type: "success",
-        });
-      }
+      toast.add({
+        title: t("wiki.compileSuccess", { count: mergedNotesMap.size }),
+        type: "success",
+      });
       void loadBasics();
     } catch (err) {
       if (controller.signal.aborted) {
@@ -264,7 +277,11 @@ export function WikiWorkbenchDialog({
           type: "info",
         });
       } else {
-        toast.add({ title: getApiError(err), type: "error" });
+        toast.add({
+          title: getApiError(err),
+          description: sources.size ? t("wiki.compileResumable") : undefined,
+          type: "error",
+        });
       }
     } finally {
       compileAbortRef.current = null;
@@ -422,9 +439,20 @@ export function WikiWorkbenchDialog({
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="inline-flex items-center gap-1.5 font-medium text-primary">
                       <LoaderCircle className="size-3.5 animate-spin" />
-                      {compileProgress.totalBatches > 1
-                        ? t("wiki.compilingBatch", compileProgress)
-                        : t("wiki.compiling")}
+                      {compileProgress.current
+                        ? t("wiki.compilingPart", {
+                            title: compileProgress.current.title,
+                            part: compileProgress.current.parts_done + 1,
+                            parts: compileProgress.current.parts_total,
+                            done: compileProgress.done,
+                            total: compileProgress.total,
+                          })
+                        : compileProgress.total > 1
+                          ? t("wiki.compilingSources", {
+                              done: compileProgress.done,
+                              total: compileProgress.total,
+                            })
+                          : t("wiki.compiling")}
                     </span>
                     <Button
                       size="sm"
@@ -439,7 +467,15 @@ export function WikiWorkbenchDialog({
                   <Progress
                     value={Math.max(
                       8,
-                      Math.round((compileProgress.done / Math.max(1, compileProgress.total)) * 100),
+                      Math.round(
+                        ((compileProgress.done +
+                          (compileProgress.current
+                            ? compileProgress.current.parts_done /
+                              compileProgress.current.parts_total
+                            : 0)) /
+                          Math.max(1, compileProgress.total)) *
+                          100,
+                      ),
                     )}
                     className="h-1.5"
                   />
@@ -471,6 +507,25 @@ export function WikiWorkbenchDialog({
                     <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
                     <span>{compileResult.summary}</span>
                   </div>
+                  {(compileResult.skipped_titles.length > 0 || refusedSources.length > 0) && (
+                    <div className="space-y-1 text-[11.5px] leading-5 text-amber-700 dark:text-amber-300">
+                      {compileResult.skipped_titles.length > 0 && (
+                        <p>
+                          {t("wiki.compileSkipped", {
+                            titles: compileResult.skipped_titles.join("、"),
+                          })}
+                        </p>
+                      )}
+                      {refusedSources.map((source) => (
+                        <p key={source.id}>
+                          {t("wiki.compileRefused", {
+                            title: source.title,
+                            count: source.refused_parts,
+                          })}
+                        </p>
+                      ))}
+                    </div>
+                  )}
                   <div className="space-y-1.5">
                     {compileResult.notes.map((cn) => (
                       <button
@@ -562,6 +617,22 @@ export function WikiWorkbenchDialog({
                   <Sparkles className="size-3.5" />
                   {t("wiki.lintWithAi")}
                 </Button>
+                {lintProgress && (
+                  <>
+                    <span className="text-xs text-muted-foreground">
+                      {t("wiki.lintProgress", lintProgress)}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-8 rounded-xl px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      onClick={() => lintAbortRef.current?.abort()}
+                    >
+                      <Square className="size-3 fill-current" />
+                      {t("wiki.stopCompile")}
+                    </Button>
+                  </>
+                )}
               </div>
 
               {lintReport && (

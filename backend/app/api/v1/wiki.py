@@ -20,6 +20,7 @@ from app.schemas.wiki import (
     WikiCompileResultOut,
     WikiConfigOut,
     WikiConfigUpdate,
+    WikiHeldRequest,
     WikiLintOut,
     WikiLintRequest,
     WikiQueryOut,
@@ -31,7 +32,7 @@ from app.schemas.wiki import (
     WikiTopicsChangedOut,
     WikiTopicSuggestOut,
 )
-from app.services import wiki_ask, wiki_topics
+from app.services import wiki_ask, wiki_compile, wiki_topics, wiki_worker
 from app.services import wiki_engine as wiki_service
 from app.services.audit import ActorContext
 
@@ -91,7 +92,19 @@ async def compile_to_wiki(
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> WikiCompileResultOut:
-    return await wiki_service.compile_sources_to_wiki(db, actor, payload)
+    """One step. As long as `complete` is false in the answer, send the pending ids again."""
+    return await wiki_compile.compile_sources_to_wiki(db, actor, payload)
+
+
+@router.post("/compile/held", response_model=AutomationStatusOut)
+async def decide_held_sources(
+    payload: WikiHeldRequest,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> AutomationStatusOut:
+    """Start or skip sources that automatic compilation did not begin with, as they are very long."""
+    await wiki_worker.decide_held(db, actor.tenant_id, payload.ids, start=payload.action == "start")
+    return await wiki_service.get_automation_status(db, actor.tenant_id)
 
 
 @router.post("/query", response_model=WikiQueryOut)

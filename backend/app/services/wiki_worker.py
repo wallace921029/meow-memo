@@ -18,8 +18,8 @@ from app.models.models import EmbeddingModel, KnowledgeDocument, Note, WikiCompi
 from app.services import embedding as embedding_service
 from app.services import embedding_queue
 from app.services import llm as llm_service
+from app.services import wiki_compile, wiki_jobs
 from app.services import wiki_engine as wiki_engine_service
-from app.services import wiki_jobs
 from app.services import wiki_links as wiki_links_service
 from app.services import wiki_topics
 from app.schemas.wiki import WikiCompileRequest
@@ -35,6 +35,7 @@ PAUSE_SECONDS = 1.0
 ORGANIZE_EVERY = timedelta(days=1)
 ORGANIZE_RETRY = timedelta(hours=6)
 ORGANIZE_CHECK_SECONDS = 900.0
+ORGANIZE_NEXT_PART = timedelta(minutes=10)
 
 # Vectors that are missing, whatever the reason, are looked for this often. An account whose
 # provider fails is left alone for longer each time.
@@ -48,6 +49,8 @@ class _WikiWorkerState:
     task: asyncio.Task[None] | None = None
     running: bool = False
     current_item: str | None = None
+    # The part of a long item, and an estimate of how many there are.
+    current_part: tuple[int, int] | None = None
 
 
 @dataclass
@@ -86,6 +89,7 @@ def get_automation_runtime(tenant_id: str) -> dict[str, object]:
         "embedding_retry_at": embed.retry_at,
         "wiki_running": bool(st and st.running),
         "wiki_current_item": st.current_item if st else None,
+        "wiki_current_part": st.current_part if st else None,
     }
 
 
@@ -97,7 +101,7 @@ def stop_tenant_wiki_worker(tenant_id: str) -> None:
         st.task.cancel()
     st.task = None
     st.running = False
-    st.current_item = None
+    st.current_item = st.current_part = None
 
 
 def stop_tenant_embedding_worker(tenant_id: str) -> None:
@@ -140,6 +144,16 @@ async def resume_auto_wiki(db: AsyncSession, tenant_id: str) -> None:
     await wiki_jobs.retry_all(db, tenant_id)
     await db.commit()
     _wake_wiki_worker(tenant_id)
+
+
+async def decide_held(
+    db: AsyncSession, tenant_id: str, item_ids: list[str], *, start: bool
+) -> None:
+    """The user's answer for sources that are too long to be compiled without being asked."""
+    await wiki_jobs.decide_held(db, tenant_id, item_ids, start=start)
+    await db.commit()
+    if start and _WORKERS_ACTIVE:
+        _wake_wiki_worker(tenant_id)
 
 
 async def _catch_up_after_start() -> None:
@@ -291,9 +305,17 @@ async def _process_next(tenant_id: str, st: _WikiWorkerState) -> float | None:
             if not claimed:
                 return 0
             st.running = True
-            if not await _compile_job(db, job, st):
+            result = await _compile_job(db, job, st)
+            if result is None:
                 await wiki_jobs.drop(db, job)
-                await db.commit()
+            elif not result:
+                # The next part has its turn once the others that wait had theirs.
+                await wiki_jobs.release(db, job)
+            await db.commit()
+        except wiki_compile.TooLongForAutomatic as exc:
+            await db.rollback()
+            await wiki_jobs.hold(db, job, exc.progress)
+            await db.commit()
         except asyncio.CancelledError:
             # The server is stopping: let the next start take over at once.
             await asyncio.shield(_release(job))
@@ -314,7 +336,7 @@ async def _process_next(tenant_id: str, st: _WikiWorkerState) -> float | None:
             )
             await db.commit()
         finally:
-            st.current_item = None
+            st.current_item = st.current_part = None
         return 0
 
 
@@ -324,8 +346,10 @@ async def _release(job: WikiCompileJob) -> None:
         await db.commit()
 
 
-async def _compile_job(db: AsyncSession, job: WikiCompileJob, st: _WikiWorkerState) -> bool:
-    """False if there is nothing to compile. A successful compilation settles the job itself."""
+async def _compile_job(
+    db: AsyncSession, job: WikiCompileJob, st: _WikiWorkerState
+) -> bool | None:
+    """Whether the job is done, which a compilation notes itself. None if there is nothing to do."""
     actor = ActorContext(tenant_id=job.tenant_id, actor_type="user")
     if job.kind == "document":
         doc = await db.scalar(
@@ -337,7 +361,7 @@ async def _compile_job(db: AsyncSession, job: WikiCompileJob, st: _WikiWorkerSta
             )
         )
         if doc is None:
-            return False
+            return None
         st.current_item = doc.title
         request = WikiCompileRequest(document_ids=[doc.id])
     else:
@@ -349,7 +373,7 @@ async def _compile_job(db: AsyncSession, job: WikiCompileJob, st: _WikiWorkerSta
             )
         )
         if note is None or not embedding_service.note_has_embeddable_content(note.content):
-            return False
+            return None
         # Never auto-compile notes already living inside the Wiki folder tree!
         wiki_group_id = await db.scalar(
             select(WikiConfig.wiki_group_id).where(WikiConfig.tenant_id == job.tenant_id)
@@ -359,11 +383,14 @@ async def _compile_job(db: AsyncSession, job: WikiCompileJob, st: _WikiWorkerSta
                 db, job.tenant_id, wiki_group_id
             )
             if note.group_id in wiki_subtree:
-                return False
+                return None
         st.current_item = note.title
         request = WikiCompileRequest(note_ids=[note.id])
-    await wiki_engine_service.compile_sources_to_wiki(db, actor, request)
-    return True
+    progress = wiki_jobs.read_progress(job)
+    if progress.marks and progress.parts > len(progress.marks):
+        st.current_part = (len(progress.marks) + 1, progress.parts)
+    result = await wiki_compile.compile_sources_to_wiki(db, actor, request, automatic=True)
+    return result.complete
 
 
 def check_topics_soon() -> None:
@@ -426,10 +453,15 @@ async def _organize_account(tenant_id: str, next_at: datetime | None) -> None:
         if await wiki_topics.is_due(db, tenant_id):
             actor = ActorContext(tenant_id=tenant_id, actor_type="user")
             await wiki_engine_service.organize_topics(db, actor)
+        # The model could not see all entries of a large Wiki at once: it goes on soon.
+        left = await wiki_topics.is_unfinished(db, tenant_id)
         await db.execute(
             update(WikiConfig)
             .where(WikiConfig.tenant_id == tenant_id)
-            .values(topics_next_at=now + ORGANIZE_EVERY, updated_at=WikiConfig.updated_at)
+            .values(
+                topics_next_at=now + (ORGANIZE_NEXT_PART if left else ORGANIZE_EVERY),
+                updated_at=WikiConfig.updated_at,
+            )
             .execution_options(synchronize_session=False)
         )
         await db.commit()

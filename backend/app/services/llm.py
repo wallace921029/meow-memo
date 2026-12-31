@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -30,8 +31,10 @@ from app.schemas.wiki import (
     LlmRemoteModelsResponse,
     LlmTestResponse,
 )
-from app.services import llm_protocols
+from app.services import llm_limits, llm_protocols
 from app.services.audit import ActorContext, record_audit
+from app.services.llm_limits import Limits
+from app.services.model_catalog import MAX_ENTRIES, CatalogEntry, CatalogError, fetch_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +73,9 @@ class LlmTarget:
     model: str
     public_only: bool
     provider: str = "custom"
+    row_id: str | None = None
+    # Set by the user.
+    context_length: int | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +91,8 @@ class ChatReply:
     tool_calls: list[ToolCall] = field(default_factory=list)
     # What the next request has to contain so that the model knows its own calls.
     message: dict[str, Any] = field(default_factory=dict)
+    # The model had to stop before it was done.
+    cut: bool = False
 
 
 @dataclass(frozen=True)
@@ -97,9 +105,46 @@ class WebSource:
 class LlmRequestError(HTTPException):
     """The provider refused a request. `provider_status` is the status it answered with."""
 
-    def __init__(self, detail: str, provider_status: int) -> None:
+    def __init__(self, detail: str, provider_status: int, *, about_content: bool = False) -> None:
         super().__init__(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
         self.provider_status = provider_status
+        self.about_content = about_content
+
+
+class LlmContextOverflow(LlmRequestError):
+    """The request holds more than the model can take. `limit` is its context, if it is known."""
+
+    def __init__(self, detail: str, provider_status: int = 400, limit: int | None = None) -> None:
+        super().__init__(detail, provider_status)
+        self.limit = limit
+
+    def next_context(self, limits: Limits) -> int:
+        """What to assume for the next attempt. Raises itself if nothing useful would fit."""
+        smaller = int(limits.context * 0.7)
+        if self.limit is not None and self.limit < limits.context:
+            smaller = self.limit
+        if smaller < llm_limits.MIN_CONTEXT:
+            raise self
+        return smaller
+
+
+class LlmOutputCut(HTTPException):
+    """The model reached the longest output before it was done."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="大模型的输出达到长度上限，没有写完。请在「设置 → AI 配置」中调大最大输出长度",
+        )
+
+
+class LlmRefused(HTTPException):
+    """The model does not want to work with the text."""
+
+
+def is_about_content(exc: HTTPException) -> bool:
+    """Whether another attempt with the same text is pointless."""
+    return isinstance(exc, LlmRefused) or (isinstance(exc, LlmRequestError) and exc.about_content)
 
 
 def mask_key(raw: str | None) -> str | None:
@@ -141,6 +186,8 @@ def _to_out(row: LlmModel) -> LlmModelOut:
         top_p=row.top_p,
         max_tokens=row.max_tokens,
         timeout_seconds=row.timeout_seconds,
+        context_length=row.context_length,
+        detected_context_length=row.detected_context_length,
         is_active=row.is_active,
         last_tested_at=row.last_tested_at,
         created_at=row.created_at,
@@ -220,6 +267,7 @@ async def create_llm_model(
         top_p=payload.top_p,
         max_tokens=payload.max_tokens,
         timeout_seconds=payload.timeout_seconds,
+        context_length=payload.context_length,
         is_active=should_activate,
     )
     db.add(row)
@@ -250,6 +298,8 @@ async def update_llm_model(
     base_url = _resolve_base_url(payload.provider, payload.base_url)
     same_endpoint = row.provider == payload.provider and row.base_url == base_url
 
+    if not same_endpoint or row.model != payload.model.strip():
+        row.detected_context_length = None
     row.provider = payload.provider
     row.base_url = base_url
     row.model = payload.model.strip()
@@ -257,6 +307,7 @@ async def update_llm_model(
     row.top_p = payload.top_p
     row.max_tokens = payload.max_tokens
     row.timeout_seconds = payload.timeout_seconds
+    row.context_length = payload.context_length
 
     new_key = (payload.api_key or "").strip()
     if new_key:
@@ -369,17 +420,29 @@ async def _request_completion(
             headers.update(pin_kwargs.pop("headers"))
         extra_kwargs = pin_kwargs
 
+    output_key = next((key for key in _OUTPUT_KEYS if key in body), None)
     try:
         async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
-            resp = await client.post(req_url, headers=headers, json=body, **extra_kwargs)
-            # Some models reject the JSON mode; retry without it
-            if resp.status_code == 400 and json_mode:
-                body = llm_protocols.without_json_mode(body)
+            while True:
                 resp = await client.post(req_url, headers=headers, json=body, **extra_kwargs)
+                if resp.status_code != 400:
+                    break
+                _, problem = _read_error(resp)
+                if llm_limits.is_too_long(400, problem):
+                    break
+                # Both can only happen a few times: the output gets smaller, the mode is gone.
+                sent = body[output_key] if output_key else None
+                if allowed := llm_limits.read_allowed_output(problem, sent):
+                    body = body | {output_key: allowed}
+                elif json_mode:
+                    # Some models reject the JSON mode; retry without it
+                    body, json_mode = llm_protocols.without_json_mode(body), False
+                else:
+                    break
     except httpx.TimeoutException as exc:
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="大模型响应超时，请稍后重试或减少单次编译的资料数量",
+            detail="大模型响应超时，请稍后重试，或在「设置 → AI 配置」中调大超时时间",
         ) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
@@ -388,22 +451,20 @@ async def _request_completion(
         ) from exc
 
     if resp.status_code >= 400:
-        err_msg = resp.text[:300]
-        try:
-            err_json = resp.json()
-            if isinstance(err_json, dict):
-                err_obj = err_json.get("error")
-                if isinstance(err_obj, dict) and err_obj.get("message"):
-                    err_msg = str(err_obj["message"])[:300]
-                elif isinstance(err_obj, str):
-                    err_msg = err_obj[:300]
-        except Exception:
-            pass
-        raise LlmRequestError(f"大模型接口返回错误 ({resp.status_code})：{err_msg}", resp.status_code)
+        raise _refusal(resp.status_code, *_read_error(resp))
 
     try:
         data = resp.json()
+        if error := _error_in_answer(data):
+            code = error.get("code") if isinstance(error, dict) else None
+            raise _refusal(code if isinstance(code, int) else 502, *_describe_error(error, resp.text))
         return llm_protocols.read_message(target.provider, data), data
+    except HTTPException:
+        raise
+    except llm_protocols.RefusedError as exc:
+        raise LlmRefused(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=f"大模型没有完成回答：{exc}"
+        ) from exc
     except llm_protocols.ProtocolError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY, detail=f"大模型没有完成回答：{exc}"
@@ -413,6 +474,49 @@ async def _request_completion(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"大模型返回格式无法解析：{exc}",
         ) from exc
+
+
+_OUTPUT_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+
+
+def _read_error(resp: httpx.Response) -> tuple[str, str]:
+    """The message for the user, and all that was said. OpenRouter hides what the provider answered
+    in the details."""
+    try:
+        error = resp.json().get("error")
+    except (ValueError, AttributeError):
+        error = None
+    return _describe_error(error, resp.text)
+
+
+def _describe_error(error: Any, text: str) -> tuple[str, str]:
+    message = error.get("message") if isinstance(error, dict) else error
+    whole = json.dumps(error, ensure_ascii=False) if error else text
+    if not isinstance(message, str) or not message:
+        message = text
+    return message[:300], whole[:4000].replace("\\", "")
+
+
+def _error_in_answer(data: Any) -> Any:
+    """OpenRouter also reports problems with status 200, for the whole answer or for its only
+    choice."""
+    if not isinstance(data, dict):
+        return None
+    if data.get("error") and data.get("status") != "failed":
+        return data["error"]
+    choices = data.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices else None
+    if isinstance(choice, dict) and choice.get("finish_reason") == "error":
+        return choice.get("error") or "模型中断了回答"
+    return None
+
+
+def _refusal(provider_status: int, message: str, whole: str) -> LlmRequestError:
+    detail = f"大模型接口返回错误 ({provider_status})：{message}"
+    if llm_limits.is_too_long(provider_status, whole):
+        return LlmContextOverflow(detail, provider_status, llm_limits.read_context(whole))
+    about_content = llm_limits.is_about_content(provider_status, whole)
+    return LlmRequestError(detail, provider_status, about_content=about_content)
 
 
 def _message_text(message: dict[str, Any]) -> str:
@@ -510,6 +614,19 @@ _NON_CHAT_MODEL_HINTS = (
 )
 
 
+async def _list_models(
+    db: AsyncSession, tenant_id: str, provider: str, base_url: str, api_key: str | None
+) -> list[CatalogEntry]:
+    endpoint = f"{base_url.rstrip('/')}/models"
+    if provider == "anthropic":
+        endpoint += "?limit=1000"
+    return await fetch_catalog(
+        endpoint,
+        llm_protocols.auth_headers(provider, api_key),
+        public_only=provider == "custom" and not await _is_superadmin(db, tenant_id),
+    )
+
+
 async def fetch_remote_llm_models(
     db: AsyncSession, tenant_id: str, payload: LlmRemoteModelsRequest
 ) -> LlmRemoteModelsResponse:
@@ -535,103 +652,116 @@ async def fetch_remote_llm_models(
         ):
             api_key = decrypt_secret(saved_row.api_key_encrypted)
 
-    public_only = payload.provider == "custom" and not await _is_superadmin(db, tenant_id)
-    endpoint = f"{base_url.rstrip('/')}/models"
-    if payload.provider == "anthropic":
-        endpoint += "?limit=1000"
-    headers = {
-        "Accept": "application/json",
-        **llm_protocols.auth_headers(payload.provider, api_key),
-    }
-
-    req_url = endpoint
-    extra_kwargs: dict[str, Any] = {}
-    if public_only:
-        try:
-            pinned_url, pin_kwargs = await pin_public_address(endpoint)
-        except PrivateAddressError as exc:
-            return LlmRemoteModelsResponse(ok=False, error=str(exc))
-        req_url = pinned_url
-        if "headers" in pin_kwargs:
-            headers.update(pin_kwargs.pop("headers"))
-        extra_kwargs = pin_kwargs
-
     try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
-            resp = await client.get(req_url, headers=headers, **extra_kwargs)
-    except httpx.TimeoutException:
-        return LlmRemoteModelsResponse(ok=False, error="拉取模型列表超时，请稍后重试或手动输入模型 ID")
-    except httpx.HTTPError as exc:
-        return LlmRemoteModelsResponse(ok=False, error=f"无法连接到接口：{exc}")
-
-    if resp.status_code >= 400:
-        err_msg = resp.text[:240]
-        try:
-            err_json = resp.json()
-            if isinstance(err_json, dict):
-                err_obj = err_json.get("error")
-                if isinstance(err_obj, dict) and err_obj.get("message"):
-                    err_msg = str(err_obj["message"])[:240]
-                elif isinstance(err_obj, str):
-                    err_msg = err_obj[:240]
-        except Exception:
-            pass
-        return LlmRemoteModelsResponse(
-            ok=False, error=f"接口返回错误 ({resp.status_code})：{err_msg}"
+        entries = await _list_models(db, tenant_id, payload.provider, base_url, api_key)
+    except CatalogError as exc:
+        return LlmRemoteModelsResponse(ok=False, error=str(exc))
+    models = [
+        LlmRemoteModelItem(
+            id=entry.id,
+            name=entry.name,
+            owned_by=entry.owned_by,
+            context_length=entry.context_length,
         )
+        for entry in entries
+        if not any(hint in entry.id.lower() for hint in _NON_CHAT_MODEL_HINTS)
+    ]
+    return LlmRemoteModelsResponse(ok=True, models=models[:MAX_ENTRIES])
 
+
+# --- How much fits into a request ----------------------------------------------
+
+# When the provider was last asked for the size of a model that it did not tell.
+_ASKED_AT: dict[str, float] = {}
+_ASK_AGAIN_SECONDS = 3600.0
+_ASK_TIMEOUT_SECONDS = 8.0
+
+
+async def _ask_context_length(db: AsyncSession, row: LlmModel) -> int | None:
+    """What the provider says about the model in its list. Not every provider tells it."""
+    key = f"{row.id}:{row.model}"
+    if (asked_at := _ASKED_AT.get(key)) and time.monotonic() - asked_at < _ASK_AGAIN_SECONDS:
+        return None
+    _ASKED_AT[key] = time.monotonic()
+    api_key = decrypt_secret(row.api_key_encrypted) if row.api_key_encrypted else None
     try:
-        body = resp.json()
-    except Exception as exc:
-        return LlmRemoteModelsResponse(ok=False, error=f"无法解析模型列表 JSON：{exc}")
+        async with asyncio.timeout(_ASK_TIMEOUT_SECONDS):
+            entries = await _list_models(db, row.tenant_id, row.provider, row.base_url, api_key)
+    except (CatalogError, TimeoutError):
+        return None
+    return next((e.context_length for e in entries if e.id == row.model), None)
 
-    raw_items: list[Any]
-    if isinstance(body, dict) and isinstance(body.get("data"), list):
-        raw_items = body["data"]
-    elif isinstance(body, dict) and isinstance(body.get("models"), list):
-        raw_items = body["models"]
-    elif isinstance(body, list):
-        raw_items = body
+
+async def get_limits(
+    db: AsyncSession, tenant_id: str, *, output: int, context: int | None = None
+) -> Limits:
+    """What the model in use can take if it is to write up to `output` tokens.
+
+    `context` is what an earlier attempt has shown to be the most. Commits, so that no transaction
+    stays open while the provider is asked.
+    """
+    row = await get_active_llm_model(db, tenant_id)
+    if row is None:
+        total, wanted, share = llm_limits.DEFAULT_CONTEXT, output, 4
     else:
-        return LlmRemoteModelsResponse(ok=False, error="接口未返回标准的模型列表结构")
-
-    seen: set[str] = set()
-    parsed: list[tuple[int, LlmRemoteModelItem]] = []
-    for entry in raw_items:
-        if isinstance(entry, str):
-            mid = entry.strip()
-            name = None
-            owned_by = None
-            created = 0
-        elif isinstance(entry, dict):
-            mid = str(entry.get("id") or entry.get("name") or "").strip()
-            label = str(entry.get("name") or entry.get("display_name") or "").strip()
-            name = label if label and label != mid else None
-            owned_by = str(entry.get("owned_by")).strip() if entry.get("owned_by") else None
-            raw_created = entry.get("created")
-            created = int(raw_created) if isinstance(raw_created, (int, float)) else 0
+        known = row.context_length or row.detected_context_length
+        if known is None:
+            await db.commit()
+            known = await _ask_context_length(db, row)
+            if known is not None:
+                row.detected_context_length = known
+                await db.commit()
+        total = known or llm_limits.default_context(row.provider)
+        if row.max_tokens is not None:
+            wanted, share = row.max_tokens, 2
         else:
-            continue
+            # Their thoughts are part of the output.
+            wanted, share = max(output, 16_000) if row.provider in _OWN_DEFAULTS else output, 4
+    total = min(total, context or total)
+    return Limits(total, min(wanted, total // share))
 
-        if not mid or mid in seen:
-            continue
-        low = mid.lower()
-        if any(hint in low for hint in _NON_CHAT_MODEL_HINTS):
-            continue
-        seen.add(mid)
-        parsed.append((created, LlmRemoteModelItem(id=mid, name=name, owned_by=owned_by)))
 
-    # Sort newest first when `created` timestamps exist, then alphabetically by id
-    if any(ts > 0 for ts, _ in parsed):
-        parsed.sort(key=lambda pair: (-pair[0], pair[1].id.lower()))
-    else:
-        parsed.sort(key=lambda pair: pair[1].id.lower())
+async def _keep_learned_limit(
+    db: AsyncSession, target: LlmTarget, exc: LlmContextOverflow
+) -> None:
+    """Remember what the provider said, so that the next request fits at once."""
+    if exc.limit is None or exc.limit < llm_limits.MIN_CONTEXT or target.row_id is None:
+        return
+    row = await db.get(LlmModel, target.row_id)
+    if row is not None and row.model == target.model:
+        if exc.limit < (row.detected_context_length or llm_limits.default_context(row.provider)):
+            row.detected_context_length = exc.limit
+            await db.commit()
 
-    return LlmRemoteModelsResponse(ok=True, models=[item for _, item in parsed[:600]])
+
+def _check_all_was_read(
+    target: LlmTarget, messages: list[dict[str, Any]], response: dict[str, Any]
+) -> None:
+    """Local servers such as Ollama drop what does not fit without a word. The number of tokens
+    they have read gives it away."""
+    if target.provider != "custom" or target.context_length is not None:
+        return
+    usage = response.get("usage") if isinstance(response, dict) else None
+    read = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+    sent = sum(llm_limits.count_tokens(str(m.get("content") or "")) for m in messages)
+    if not isinstance(read, int) or read <= 0 or sent <= 2500:
+        return
+    # A cut goes exactly to the size of the context, which is a round number.
+    if read < sent * 0.4 or (read % 1024 == 0 and read < sent * 0.9):
+        raise LlmContextOverflow(
+            f"大模型只读取了约 {read} tokens，其余内容被服务端丢弃。请调大它的 context"
+            "（例如 Ollama 的 num_ctx），或在「设置 → AI 配置」中填写实际的上下文长度",
+            limit=read,
+        )
 
 
 async def _active_target(
-    db: AsyncSession, tenant_id: str, *, temperature: float, max_tokens: int
+    db: AsyncSession,
+    tenant_id: str,
+    *,
+    temperature: float,
+    max_tokens: int,
+    limits: Limits | None = None,
 ) -> tuple[LlmTarget, dict[str, Any]]:
     """The model in use, where to reach it, and its settings for a request."""
     row = await get_active_llm_model(db, tenant_id)
@@ -646,17 +776,36 @@ async def _active_target(
         model=row.model,
         public_only=row.provider == "custom" and not await _is_superadmin(db, tenant_id),
         provider=row.provider,
+        row_id=row.id,
+        context_length=row.context_length,
     )
     own_defaults = row.provider in _OWN_DEFAULTS
+    output = row.max_tokens if row.max_tokens is not None or own_defaults else max_tokens
+    if limits is not None and output is not None:
+        output = min(output, limits.output)
     options = {
         "temperature": row.temperature
         if row.temperature is not None or own_defaults
         else temperature,
         "top_p": row.top_p,
-        "max_tokens": row.max_tokens if row.max_tokens is not None or own_defaults else max_tokens,
+        "max_tokens": output,
         "timeout_seconds": float(row.timeout_seconds) if row.timeout_seconds is not None else 120.0,
     }
     return target, options
+
+
+async def _complete(
+    db: AsyncSession, target: LlmTarget, messages: list[dict[str, Any]], **options: Any
+) -> dict[str, Any]:
+    # Nothing was written. Ends the transaction, so that none stays open during the request.
+    await db.commit()
+    try:
+        message, response = await _request_completion(target, messages, **options)
+        _check_all_was_read(target, messages, response)
+    except LlmContextOverflow as exc:
+        await _keep_learned_limit(db, target, exc)
+        raise
+    return message
 
 
 async def chat_completion(
@@ -667,11 +816,20 @@ async def chat_completion(
     json_mode: bool = False,
     temperature: float = 0.2,
     max_tokens: int = 4096,
+    limits: Limits | None = None,
 ) -> str:
+    """The whole answer. One that was cut off is an error, see `LlmOutputCut`."""
     target, options = await _active_target(
-        db, tenant_id, temperature=temperature, max_tokens=max_tokens
+        db,
+        tenant_id,
+        temperature=temperature,
+        max_tokens=limits.output if limits else max_tokens,
+        limits=limits,
     )
-    return await _call_chat_completions(target, messages, json_mode=json_mode, **options)
+    message = await _complete(db, target, messages, json_mode=json_mode, **options)
+    if message.get("cut"):
+        raise LlmOutputCut()
+    return _message_text(message)
 
 
 # Models that reason expect to get their thoughts back together with their calls.
@@ -705,21 +863,24 @@ async def chat_with_tools(
     db: AsyncSession,
     tenant_id: str,
     messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
     *,
     tool_choice: str = "auto",
     temperature: float = 0.2,
     max_tokens: int = 4096,
+    limits: Limits | None = None,
 ) -> ChatReply:
     """One turn of the model, which either answers or asks for tools."""
     target, options = await _active_target(
-        db, tenant_id, temperature=temperature, max_tokens=max_tokens
+        db,
+        tenant_id,
+        temperature=temperature,
+        max_tokens=limits.output if limits else max_tokens,
+        limits=limits,
     )
-    # Nothing was written. Ends the transaction, so that none stays open during the request.
-    await db.commit()
-    message, _ = await _request_completion(
-        target, messages, tools=tools, tool_choice=tool_choice, **options
-    )
+    if tools:
+        options |= {"tools": tools, "tool_choice": tool_choice}
+    message = await _complete(db, target, messages, **options)
     calls = _read_tool_calls(message)
     sent_back: dict[str, Any] = {"role": "assistant", "content": message.get("content") or ""}
     sent_back |= {key: message[key] for key in _REPLY_FIELDS if message.get(key)}
@@ -735,7 +896,12 @@ async def chat_with_tools(
             }
             for call in calls
         ]
-    return ChatReply(text=_message_text(message), tool_calls=calls, message=sent_back)
+    return ChatReply(
+        text=_message_text(message),
+        tool_calls=calls,
+        message=sent_back,
+        cut=bool(message.get("cut")),
+    )
 
 
 # --- Web search --------------------------------------------------------------

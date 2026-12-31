@@ -28,7 +28,7 @@ EmbeddingProvider = Literal["openrouter", "bailian", "custom"]
 WebSearchProvider = Literal["tavily", "exa", "querit", "firecrawl"]
 
 
-class EmbeddingModelIn(BaseModel):
+class EmbeddingConnection(BaseModel):
     provider: EmbeddingProvider
     base_url: str | None = Field(
         default=None,
@@ -40,12 +40,32 @@ class EmbeddingModelIn(BaseModel):
         max_length=512,
         description="None keeps the stored key; an empty string means no key (custom only).",
     )
+
+
+class EmbeddingModelIn(EmbeddingConnection):
     model: str = Field(min_length=1, max_length=255)
     dimensions: int | None = Field(default=None, ge=1, le=8192)
 
 
 class EmbeddingModelTest(EmbeddingModelIn):
     model_id: str | None = Field(default=None, description="Saved model whose key may be reused.")
+
+
+class EmbeddingRemoteModelsRequest(EmbeddingConnection):
+    model_id: str | None = Field(default=None, description="Saved model whose key may be reused.")
+
+
+class EmbeddingRemoteModel(BaseModel):
+    id: str
+    name: str | None = None
+    # The longest input in tokens, if the provider tells it.
+    context_length: int | None = None
+
+
+class EmbeddingRemoteModelsResponse(BaseModel):
+    ok: bool
+    models: list[EmbeddingRemoteModel] = Field(default_factory=list)
+    error: str | None = None
 
 
 class EmbeddingModelOut(BaseModel):

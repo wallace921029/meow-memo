@@ -16,6 +16,13 @@ export interface WikiAskTurn {
 const MAX_HISTORY_TURNS = 6;
 const MAX_HISTORY_CHARS = 4000;
 
+/** With the end of a long answer, as the next question may be to go on from there. */
+function shorten(answer: string): string {
+  if (answer.length <= MAX_HISTORY_CHARS) return answer;
+  const half = MAX_HISTORY_CHARS / 2 - 20;
+  return `${answer.slice(0, half)}\n…（中间省略）…\n${answer.slice(-half)}`;
+}
+
 /**
  * A conversation with the Wiki. Belongs into the page, not into the panel that shows it, so that
  * the answer is still there after a look at one of its sources.
@@ -39,7 +46,7 @@ export function useWikiAsk() {
     const id = nextId.current++;
     const history = turns.slice(-MAX_HISTORY_TURNS).map((turn) => ({
       question: turn.question,
-      answer: (turn.result?.answer ?? "").slice(0, MAX_HISTORY_CHARS),
+      answer: shorten(turn.result?.answer ?? ""),
     }));
     const update = (change: (turn: WikiAskTurn) => WikiAskTurn) =>
       setTurns((prev) => prev.map((turn) => (turn.id === id ? change(turn) : turn)));

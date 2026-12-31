@@ -111,7 +111,8 @@ export function LlmSection({ onLoaded }: { onLoaded: () => void }) {
               {(item.temperature != null ||
                 item.top_p != null ||
                 item.max_tokens != null ||
-                item.timeout_seconds != null) && (
+                item.timeout_seconds != null ||
+                item.context_length != null) && (
                 <div className="flex flex-wrap gap-1.5 pt-0.5 font-mono text-[10.5px] text-muted-foreground">
                   {item.temperature != null && (
                     <span className="rounded bg-muted/70 px-1.5 py-0.5">
@@ -131,6 +132,11 @@ export function LlmSection({ onLoaded }: { onLoaded: () => void }) {
                   {item.timeout_seconds != null && (
                     <span className="rounded bg-muted/70 px-1.5 py-0.5">
                       timeout={item.timeout_seconds}s
+                    </span>
+                  )}
+                  {item.context_length != null && (
+                    <span className="rounded bg-muted/70 px-1.5 py-0.5">
+                      context={item.context_length}
                     </span>
                   )}
                 </div>
