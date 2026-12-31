@@ -238,5 +238,19 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
                     sync_conn.execute(
                         text("ALTER TABLE wiki_configs ADD COLUMN auto_wiki_compile BOOLEAN NOT NULL DEFAULT 0")
                     )
+                if "auto_wiki_organize" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE wiki_configs ADD COLUMN auto_wiki_organize BOOLEAN NOT NULL DEFAULT 0")
+                    )
+                    sync_conn.execute(
+                        text("UPDATE wiki_configs SET auto_wiki_organize = auto_wiki_compile")
+                    )
+                for name, kind in (
+                    ("topics_organized_at", "DATETIME"),
+                    ("topics_next_at", "DATETIME"),
+                    ("topic_pins", "JSON"),
+                ):
+                    if name not in cols:
+                        sync_conn.execute(text(f"ALTER TABLE wiki_configs ADD COLUMN {name} {kind}"))
 
         await conn.run_sync(_ensure_sqlite_compat_columns)

@@ -878,6 +878,16 @@ class WikiConfig(Base):
     auto_wiki_compile: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
+    auto_wiki_organize: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    # The last time the model went over the topics. None if it should, even without new entries.
+    topics_organized_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    topics_next_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Ids of the entries that the user put where they are.
+    topic_pins: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False

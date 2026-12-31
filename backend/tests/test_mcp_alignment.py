@@ -153,6 +153,7 @@ COVERED |= {
     "POST /wiki/save-answer": "manage_wiki:save_answer",
     "POST /wiki/topics/assign": "manage_note:update",
     "PATCH /wiki/topics/{group_id}": "manage_note_group:update",
+    "DELETE /wiki/topics/{group_id}": "manage_note_group:delete",
     "POST /mcp-keys": "manage_account:create_mcp_key",
     "DELETE /mcp-keys/{key_id}": "manage_account:delete_mcp_key",
     "POST /admin/invite-codes": "manage_account:create_invite_codes",

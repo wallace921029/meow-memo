@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
-import { AlertCircle, Bot, LoaderCircle, RefreshCw, Sparkles, Zap } from "lucide-react";
+import { AlertCircle, Bot, FolderTree, LoaderCircle, RefreshCw, Sparkles, Zap } from "lucide-react";
+import dayjs from "dayjs";
 import { api, getApiError } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -12,11 +13,17 @@ import { WikiWorkbenchDialog } from "@/components/wiki/wiki-workbench-dialog";
 import type { AutomationStatus } from "@/types/api";
 import { useSettingsData } from "./use-settings-data";
 
+const SAVING_KEYS = {
+  auto_embedding: "embedding",
+  auto_wiki_compile: "wiki",
+  auto_wiki_organize: "organize",
+} as const;
+
 export default function AutomationSettingsPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const [statusData, setStatusData] = useState<AutomationStatus | null>(null);
-  const [savingKey, setSavingKey] = useState<"embedding" | "wiki" | null>(null);
+  const [savingKey, setSavingKey] = useState<"embedding" | "wiki" | "organize" | null>(null);
   const [wikiOpen, setWikiOpen] = useState(false);
 
   const reload = useSettingsData("/wiki/automation", setStatusData);
@@ -39,8 +46,8 @@ export default function AutomationSettingsPage() {
     return () => window.clearInterval(timer);
   }, [activeRunning, refresh]);
 
-  const toggleSwitch = async (field: "auto_embedding" | "auto_wiki_compile", checked: boolean) => {
-    setSavingKey(field === "auto_embedding" ? "embedding" : "wiki");
+  const toggleSwitch = async (field: keyof typeof SAVING_KEYS, checked: boolean) => {
+    setSavingKey(SAVING_KEYS[field]);
     try {
       await api.put("/wiki/config", { [field]: checked });
       toast.add({
@@ -270,6 +277,39 @@ export default function AutomationSettingsPage() {
                 )}
               </div>
             )}
+          </section>
+
+          {/* Card 3: Daily topic sorting */}
+          <section className="space-y-3.5 rounded-2xl border border-border/70 bg-card/70 p-4 sm:p-5">
+            <div className="flex items-start justify-between gap-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <FolderTree className="size-4 text-emerald-600 dark:text-emerald-400" />
+                  <h3 className="text-sm font-semibold">{t("automation.organizeTitle")}</h3>
+                  {!statusData.has_active_llm && (
+                    <Badge variant="outline" className="rounded-md text-[10.5px] text-amber-600">
+                      {t("automation.modelMissing")}
+                    </Badge>
+                  )}
+                </div>
+                <p className="text-xs leading-5 text-muted-foreground">
+                  {t("automation.organizeDesc")}
+                </p>
+                <p className="text-[11.5px] text-muted-foreground/80">
+                  {statusData.wiki_organized_at
+                    ? t("automation.organizeLast", {
+                        time: dayjs(statusData.wiki_organized_at).format("YYYY-MM-DD HH:mm"),
+                      })
+                    : t("automation.organizeNever")}
+                </p>
+              </div>
+              <Switch
+                checked={statusData.auto_wiki_organize}
+                disabled={savingKey === "organize"}
+                onCheckedChange={(checked) => void toggleSwitch("auto_wiki_organize", checked)}
+                aria-label={t("automation.organizeTitle")}
+              />
+            </div>
           </section>
         </div>
       )}

@@ -1545,6 +1545,7 @@ async def manage_wiki(
     custom_schema: Annotated[str | None, Field(description="仅 update_config：追加的自定义 Wiki 编纂规范")] = None,
     auto_embedding: Annotated[bool | None, Field(description="仅 update_config：是否开启自动向量化")] = None,
     auto_wiki_compile: Annotated[bool | None, Field(description="仅 update_config：是否开启自动逐步编译 LLM Wiki")] = None,
+    auto_wiki_organize: Annotated[bool | None, Field(description="仅 update_config：是否每天自动整理 Wiki 主题")] = None,
     document_ids: Annotated[list[str] | None, Field(description="仅 compile：待编译的知识库文档 id 列表")] = None,
     note_ids: Annotated[list[str] | None, Field(description="仅 compile：待编译的原始笔记 id 列表")] = None,
     instruction: Annotated[str | None, Field(description="仅 compile：给大模型的额外整理要求")] = None,
@@ -1565,6 +1566,8 @@ async def manage_wiki(
                 fields["auto_embedding"] = auto_embedding
             if auto_wiki_compile is not None:
                 fields["auto_wiki_compile"] = auto_wiki_compile
+            if auto_wiki_organize is not None:
+                fields["auto_wiki_organize"] = auto_wiki_organize
             return _dump(
                 await wiki_engine_service.update_wiki_config(db, actor, WikiConfigUpdate(**fields))
             )

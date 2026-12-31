@@ -174,6 +174,7 @@ class WikiConfigOut(BaseModel):
     effective_schema: str
     auto_embedding: bool = True
     auto_wiki_compile: bool = False
+    auto_wiki_organize: bool = False
     has_active_llm: bool = False
     active_llm_model: str | None = None
 
@@ -183,6 +184,7 @@ class WikiConfigUpdate(BaseModel):
     custom_schema: str | None = Field(default=None, max_length=12000)
     auto_embedding: bool | None = None
     auto_wiki_compile: bool | None = None
+    auto_wiki_organize: bool | None = None
 
 
 class AutomationStatusOut(BaseModel):
@@ -204,16 +206,22 @@ class AutomationStatusOut(BaseModel):
     # Set if the item that failed last is tried again.
     wiki_retry_at: datetime | None = None
     wiki_failed_count: int = 0
+    auto_wiki_organize: bool = False
+    wiki_organized_at: datetime | None = None
 
 
 class WikiTopicAssignment(BaseModel):
     note_id: str
     # None takes the entry out of its topic. A topic that does not exist yet is created.
     topic: str | None = Field(default=None, max_length=60)
+    # Chosen by the user: the model does not move the entry elsewhere.
+    pinned: bool = False
 
 
 class WikiTopicAssignRequest(BaseModel):
-    assignments: list[WikiTopicAssignment] = Field(min_length=1, max_length=500)
+    assignments: list[WikiTopicAssignment] = Field(min_length=1, max_length=2000)
+    # Confirms a suggestion, so the topics need no other look until there are new entries.
+    reviewed: bool = False
 
 
 class WikiTopicRenameRequest(BaseModel):
@@ -227,6 +235,7 @@ class WikiTopicsChangedOut(BaseModel):
 class WikiTopicSuggestionOut(BaseModel):
     note_id: str
     title: str
+    current: str | None = None
     topic: str | None = None
 
 

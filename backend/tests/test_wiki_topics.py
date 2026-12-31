@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 
 import pytest
+from sqlalchemy import select, update
 
+from app.core import database
+from app.core.database import ensure_utc, utcnow
+from app.models.models import WikiConfig
 from app.services import llm as llm_service
+from app.services import wiki_worker
 from app.services.wiki_topics import IndexEntry, arrange_index
 from tests.conftest import register_and_headers
 
@@ -42,6 +48,12 @@ def test_text_and_sections_of_the_user_stay():
         "# 总目录\n\n我的说明\n\n## 必读\n\n- [[甲]] — 一\n\n"
         "## 编程\n\n关于代码。\n- [[戊]] — 五\n\n## 咖啡\n\n- [[乙]] — 二\n"
     )
+
+
+def test_the_last_topic_leaves_a_flat_index():
+    content = "# 总目录\n\n## 必读\n\n看这里\n\n## 编程\n\n- [[甲]] — 一\n- [[已删]] — 二\n"
+    arranged = arrange_index(content, [_entry("甲", None)], [], ["编程"])
+    assert arranged == "# 总目录\n\n- [[甲]] — 一\n- [[已删]] — 二\n\n## 必读\n\n看这里\n"
 
 
 def test_index_without_topics_stays_flat():
@@ -143,48 +155,218 @@ async def test_an_entry_sorted_by_hand_stays_there(client, model):
     assert topics == {"协程": "并发"}
 
 
+def _numbers(model) -> dict[str, int]:
+    """The numbers of the entries in the latest list for the model, by title."""
+    lines = [line for line in model["prompts"][-1].splitlines() if line[:1].isdigit()]
+    return {line.split(". ", 1)[1].split(" | ")[0]: int(line.split(". ")[0]) for line in lines}
+
+
+async def _suggest(client, headers, model, *, topics=(), moves=None) -> dict[str, tuple]:
+    """The current and proposed topics, for `moves` with titles by topic."""
+    url = "/api/v1/wiki/topics/suggest"
+    model["reply"] = {"topics": [], "moves": []}
+    assert (await client.post(url, headers=headers)).status_code == 200
+    numbers = _numbers(model)
+    model["reply"] = {
+        "topics": [{"from": old, "to": new} for old, new in topics],
+        "moves": [
+            {"topic": topic, "entries": [numbers.get(t, t) for t in titles]}
+            for topic, titles in (moves or {}).items()
+        ],
+    }
+    resp = await client.post(url, headers=headers)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    model["suggestions"] = body["suggestions"]
+    return {s["title"]: (s["current"], s["topic"]) for s in body["suggestions"]}
+
+
+async def _assign(client, headers, notes, *, pinned=True, **topic_by_title) -> dict:
+    assignments = [
+        {"note_id": notes[title]["id"], "topic": topic, "pinned": pinned}
+        for title, topic in topic_by_title.items()
+    ]
+    resp = await client.post(
+        "/api/v1/wiki/topics/assign", json={"assignments": assignments}, headers=headers
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
 @pytest.mark.asyncio
 async def test_suggested_topics_change_nothing_until_assigned(client, model):
     headers = await _account(client, "suggest")
     await _compile(client, headers, model, _create("协程", "编程"))
     await _compile(client, headers, model, _create("手冲"), _create("装饰器"), _create("杂记"))
-    _, notes = await _wiki(client, headers)
-    # The entries are numbered from the latest to the oldest.
-    listing = model_numbers = {}
-    model["reply"] = {"topics": [{"name": "x", "entries": [1]}]}
-    await client.post("/api/v1/wiki/topics/suggest", headers=headers)
-    for line in model["prompts"][-1].split("## 待归类词条\n")[1].splitlines():
-        number, rest = line.split(". ", 1)
-        listing[rest.split(" | ")[0]] = int(number)
-    assert set(listing) == {"手冲", "装饰器", "杂记"}
-    model["reply"] = {
-        "topics": [
-            {"name": "编程", "entries": [model_numbers["装饰器"], 99]},
-            {"name": "咖啡", "entries": [str(model_numbers["手冲"]), "x"]},
-            {"name": "未分类", "entries": [model_numbers["杂记"]]},
-        ]
-    }
-    resp = await client.post("/api/v1/wiki/topics/suggest", headers=headers)
-    body = resp.json()
-    assert body["remaining"] == 0
-    assert {s["title"]: s["topic"] for s in body["suggestions"]} == {
-        "手冲": "咖啡", "装饰器": "编程", "杂记": None,
-    }
+    suggested = await _suggest(
+        client, headers, model, moves={"编程": ["装饰器", 99, "x"], "咖啡": ["手冲"], "未分类": ["杂记"]}
+    )
+    assert suggested == {"手冲": (None, "咖啡"), "装饰器": (None, "编程"), "杂记": (None, None)}
     topics, _ = await _wiki(client, headers)
     assert topics["手冲"] is None
 
+    assignments = [{"note_id": s["note_id"], "topic": s["topic"]} for s in model["suggestions"]]
     resp = await client.post(
         "/api/v1/wiki/topics/assign",
-        json={
-            "assignments": [
-                {"note_id": s["note_id"], "topic": s["topic"]} for s in body["suggestions"]
-            ]
-        },
+        json={"assignments": assignments, "reviewed": True},
         headers=headers,
     )
     assert resp.json() == {"changed": 2}
     topics, _ = await _wiki(client, headers)
     assert topics == {"协程": "编程", "装饰器": "编程", "手冲": "咖啡", "杂记": None}
+
+
+@pytest.mark.asyncio
+async def test_topics_can_be_merged_renamed_and_split(client, model):
+    headers = await _account(client, "dynamic")
+    await _compile(
+        client, headers, model,
+        _create("协程", "Python"), _create("生命周期", "Rust"), _create("手冲", "生活"),
+        _create("跑步", "生活"), _create("随想", "杂项"),
+    )
+    suggested = await _suggest(
+        client, headers, model,
+        topics=[("Python", "编程"), ("rust", "编程"), ("没有的", "x"), ("杂项", "")],
+        moves={"咖啡": ["手冲"]},
+    )
+    assert suggested == {
+        "协程": ("Python", "编程"), "生命周期": ("Rust", "编程"), "手冲": ("生活", "咖啡"),
+    }
+    _, notes = await _wiki(client, headers)
+    await _assign(client, headers, notes, pinned=False, 协程="编程", 生命周期="编程", 手冲="咖啡")
+    topics, _ = await _wiki(client, headers)
+    assert topics == {
+        "协程": "编程", "生命周期": "编程", "手冲": "咖啡", "跑步": "生活", "随想": "杂项",
+    }
+    # The topics without entries are gone, from the table of contents as well.
+    groups = await client.get("/api/v1/note-groups", params={"wiki_only": True}, headers=headers)
+    names = {g["name"] for g in groups.json()[0]["children"]}
+    assert names == {"编程", "咖啡", "生活", "杂项"}
+    index = await _index(client, headers)
+    assert {line for line in index.splitlines() if line.startswith("## ")} == {
+        "## 编程", "## 咖啡", "## 生活", "## 杂项",
+    }
+
+
+@pytest.mark.asyncio
+async def test_entries_placed_by_hand_only_move_with_their_topic(client, model):
+    headers = await _account(client, "pins")
+    await _compile(client, headers, model, _create("协程", "编程"), _create("手冲", "编程"), _create("草稿"))
+    _, notes = await _wiki(client, headers)
+    await _assign(client, headers, notes, 协程="并发", 草稿=None)
+    suggested = await _suggest(client, headers, model, moves={"编程": ["协程"], "咖啡": ["手冲"]})
+    assert suggested == {"手冲": ("编程", "咖啡")}
+    assert "协程 | 标签: 无 | 手动" in model["prompts"][-1]
+    assert "草稿" not in model["prompts"][-1]
+    assert await _suggest(client, headers, model, topics=[("并发", "编程")]) == {
+        "协程": ("并发", "编程")
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_answer_is_an_error(client, model):
+    headers = await _account(client, "broken")
+    await _compile(client, headers, model, _create("协程"))
+    model["reply"] = {"answer": "?"}
+    resp = await client.post("/api/v1/wiki/topics/suggest", headers=headers)
+    assert resp.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_delete_topic(client, model):
+    headers = await _account(client, "delete")
+    await _compile(client, headers, model, _create("协程", "编程"), _create("旧文", "编程"))
+    _, notes = await _wiki(client, headers)
+    await _assign(client, headers, notes, 协程="编程")
+    await client.delete(f"/api/v1/notes/{notes['旧文']['id']}", headers=headers)
+    url = f"/api/v1/wiki/topics/{notes['协程']['group_id']}"
+    assert (await client.delete(url, headers=headers)).json() == {"changed": 1}
+    assert (await client.delete(url, headers=headers)).status_code == 404
+    topics, notes = await _wiki(client, headers)
+    assert topics == {"协程": None}
+    assert "编程" not in await _index(client, headers)
+    # It can be sorted again, and what was in the trash comes back to the Wiki.
+    assert await _suggest(client, headers, model, moves={"开发": ["协程"]}) == {"协程": (None, "开发")}
+    trash = (await client.get("/api/v1/trash", headers=headers)).json()
+    items = trash["items"] if isinstance(trash, dict) else trash
+    assert [i["title"] for i in items] == ["旧文"]
+    resp = await client.post(f"/api/v1/trash/note/{items[0]['id']}/restore", headers=headers)
+    assert resp.status_code in (200, 204), resp.text
+    assert (await _wiki(client, headers))[0] == {"协程": None, "旧文": None}
+
+
+async def _next_run(value) -> None:
+    async with database.AsyncSessionLocal() as db:
+        await db.execute(update(WikiConfig).values(topics_next_at=value))
+        await db.commit()
+
+
+async def _config() -> WikiConfig:
+    async with database.AsyncSessionLocal() as db:
+        return await db.scalar(select(WikiConfig))
+
+
+@pytest.mark.asyncio
+async def test_topics_are_organized_every_day_if_there_is_something_new(client, model):
+    headers = await _account(client, "daily")
+    await _compile(client, headers, model, _create("协程", "编程"), _create("手冲"))
+    run = wiki_worker._organize_due_accounts
+    past = utcnow() - timedelta(minutes=1)
+    count = len(model["prompts"])
+    model["reply"] = {"topics": [{"from": "编程", "to": "软件"}], "moves": [{"topic": "咖啡", "entries": [1]}]}
+    await _next_run(past)
+    await run()
+    assert len(model["prompts"]) == count, "it is switched off"
+
+    config = {"auto_wiki_organize": True}
+    out = await client.put("/api/v1/wiki/config", json=config, headers=headers)
+    assert out.json()["auto_wiki_organize"] is True
+    await run()
+    assert len(model["prompts"]) == count + 1
+    topics, notes = await _wiki(client, headers)
+    assert topics == {"协程": "软件", "手冲": "咖啡"}
+    log = await client.get(f"/api/v1/notes/{notes['log']['id']}", headers=headers)
+    assert "[[手冲]] → 咖啡" in log.json()["content"]
+    assert ensure_utc((await _config()).topics_next_at) > utcnow() + timedelta(hours=23)
+    status = await client.get("/api/v1/wiki/automation", headers=headers)
+    assert status.json()["wiki_organized_at"]
+
+    await run()
+    await _next_run(past)
+    await run()
+    assert len(model["prompts"]) == count + 1, "nothing is new"
+
+    await _compile(client, headers, model, _create("跑步"))
+    count = len(model["prompts"])
+    model["reply"] = {"oops": 1}
+    await _next_run(past)
+    await run()
+    await run()
+    assert len(model["prompts"]) == count + 1, "a failure is not tried again at once"
+    assert ensure_utc((await _config()).topics_next_at) < utcnow() + timedelta(hours=7)
+
+    # An account from before this feature starts a day later.
+    await _next_run(None)
+    await run()
+    assert len(model["prompts"]) == count + 1
+    assert ensure_utc((await _config()).topics_next_at) > utcnow() + timedelta(hours=23)
+
+
+@pytest.mark.asyncio
+async def test_a_move_of_the_user_during_the_daily_run_wins(client, model, monkeypatch):
+    headers = await _account(client, "race")
+    await _compile(client, headers, model, _create("协程", "编程"), _create("手冲", "编程"))
+    _, notes = await _wiki(client, headers)
+
+    async def move_meanwhile(db, tenant_id, messages, **kwargs):
+        await _assign(client, headers, notes, 协程="并发")
+        return json.dumps({"topics": [{"from": "编程", "to": "软件"}], "moves": []})
+
+    monkeypatch.setattr(llm_service, "chat_completion", move_meanwhile)
+    await client.put("/api/v1/wiki/config", json={"auto_wiki_organize": True}, headers=headers)
+    await wiki_worker._organize_due_accounts()
+    topics, _ = await _wiki(client, headers)
+    assert topics == {"协程": "并发", "手冲": "软件"}
 
 
 @pytest.mark.asyncio

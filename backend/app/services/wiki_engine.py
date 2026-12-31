@@ -12,7 +12,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import asc, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import utcnow
+from app.core.database import ensure_utc, utcnow
 from app.core.wiki_pages import WIKI_LOG_TAG, is_wiki_system_title
 from app.models.models import KnowledgeChunk, KnowledgeDocument, Note, NoteGroup, WikiConfig
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteOut, NoteUpdate
@@ -46,6 +46,8 @@ from app.services.audit import ActorContext, record_audit
 from app.services.frontmatter import parse_frontmatter
 
 logger = logging.getLogger(__name__)
+
+_MAX_LOGGED_MOVES = 20
 
 DEFAULT_WIKI_SCHEMA = """# Meow Memo LLM Wiki 编纂规范（Schema）
 
@@ -128,6 +130,7 @@ async def get_wiki_config(db: AsyncSession, tenant_id: str) -> WikiConfigOut:
         effective_schema=_build_effective_schema(custom_schema),
         auto_embedding=bool(cfg.auto_embedding) if cfg is not None else True,
         auto_wiki_compile=bool(cfg.auto_wiki_compile) if cfg is not None else False,
+        auto_wiki_organize=bool(cfg.auto_wiki_organize) if cfg is not None else False,
         has_active_llm=(active_llm is not None),
         active_llm_model=active_llm.model if active_llm else None,
     )
@@ -137,6 +140,7 @@ async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationS
     from app.services.wiki_worker import get_automation_runtime
 
     cfg = await get_wiki_config(db, tenant_id)
+    row = await _get_or_init_config_row(db, tenant_id)
     emb_overview = await embedding_service.get_embedding_overview(db, tenant_id)
     active_emb = next((m for m in emb_overview.models if m.is_active), None)
     lint = await wiki_links_service.lint_wiki_graph(db, tenant_id, group_id=cfg.wiki_group_id)
@@ -161,6 +165,8 @@ async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationS
         wiki_last_error=jobs.last_error,
         wiki_retry_at=jobs.retry_at,
         wiki_failed_count=jobs.failed,
+        auto_wiki_organize=cfg.auto_wiki_organize,
+        wiki_organized_at=ensure_utc(row.topics_organized_at) if row else None,
     )
 
 
@@ -168,6 +174,7 @@ async def update_wiki_config(
     db: AsyncSession, actor: ActorContext, payload: WikiConfigUpdate
 ) -> WikiConfigOut:
     from app.services.wiki_worker import (
+        check_topics_soon,
         resume_auto_wiki,
         stop_tenant_embedding_worker,
         stop_tenant_wiki_worker,
@@ -209,10 +216,18 @@ async def update_wiki_config(
         cfg.auto_embedding = payload.auto_embedding
     if "auto_wiki_compile" in fields and payload.auto_wiki_compile is not None:
         cfg.auto_wiki_compile = payload.auto_wiki_compile
+    organize_now = bool(payload.auto_wiki_organize) and not cfg.auto_wiki_organize
+    if "auto_wiki_organize" in fields and payload.auto_wiki_organize is not None:
+        cfg.auto_wiki_organize = payload.auto_wiki_organize
+        if organize_now:
+            cfg.topics_next_at = utcnow()
 
     cfg.updated_at = utcnow()
     await record_audit(db, actor, "update_wiki_config", "wiki", cfg.id, "更新 LLM Wiki 与自动化配置")
     await db.commit()
+
+    if organize_now:
+        check_topics_soon()
 
     if "auto_embedding" in fields and payload.auto_embedding is not None:
         if payload.auto_embedding and not prev_auto_embed:
@@ -505,7 +520,12 @@ async def _upsert_index_and_log(
         cn.title: entry_map.get(cn.title) or cn.summary or "Wiki 词条" for cn in compiled_notes
     }
     index_id = await wiki_topics.update_index(db, actor, wiki_group_id, summaries)
+    return index_id, await _append_log(db, actor, wiki_group_id, log_line)
 
+
+async def _append_log(
+    db: AsyncSession, actor: ActorContext, wiki_group_id: str, log_line: str
+) -> str:
     pages = await db.scalars(
         select(Note).where(
             Note.tenant_id == actor.tenant_id,
@@ -535,20 +555,29 @@ async def _upsert_index_and_log(
                 tags=[WIKI_LOG_TAG],
             ),
         )
-        log_id = created_log.id
-    else:
-        await notes_service.update_note(
-            db,
-            actor,
-            log_note.id,
-            _tag_update(log_note, WIKI_LOG_TAG),
-            append_content=formatted_log,
-            change_source="llm_wiki",
-            change_summary="LLM Wiki 追加变更日志",
-        )
-        log_id = log_note.id
+        return created_log.id
+    await notes_service.update_note(
+        db,
+        actor,
+        log_note.id,
+        _tag_update(log_note, WIKI_LOG_TAG),
+        append_content=formatted_log,
+        change_source="llm_wiki",
+        change_summary="LLM Wiki 追加变更日志",
+    )
+    return log_note.id
 
-    return index_id, log_id
+
+async def organize_topics(db: AsyncSession, actor: ActorContext) -> int:
+    """Let the model go over the topics and apply what it changes. The log tells the user."""
+    moved = await wiki_topics.organize(db, actor)
+    if moved:
+        root_id = await wiki_topics.get_root_id(db, actor.tenant_id)
+        shown = "；".join(f"[[{title}]] → {topic}" for title, topic in moved[:_MAX_LOGGED_MOVES])
+        more = f" 等 {len(moved)} 篇" if len(moved) > _MAX_LOGGED_MOVES else ""
+        if root_id is not None:
+            await _append_log(db, actor, root_id, f"**organize** 自动归类：{shown}{more}")
+    return len(moved)
 
 
 @dataclass

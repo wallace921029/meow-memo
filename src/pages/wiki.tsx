@@ -159,6 +159,7 @@ export default function WikiPage() {
   const [shareTarget, setShareTarget] = useState<WikiPageRef | null>(null);
   const [moveTarget, setMoveTarget] = useState<WikiPageRef | null>(null);
   const [renameTarget, setRenameTarget] = useState<WikiTopic | null>(null);
+  const [deleteTopicTarget, setDeleteTopicTarget] = useState<WikiTopic | null>(null);
   const [organizeOpen, setOrganizeOpen] = useState(false);
 
   const openWorkbench = (nextTab: WorkbenchTab) => {
@@ -280,6 +281,14 @@ export default function WikiPage() {
   const usedTopics = useMemo(() => {
     const used = new Set(entries.map((p) => topicOf(topics, p)?.id));
     return topics.list.filter((topic) => used.has(topic.id));
+  }, [entries, topics]);
+  const topicCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const page of entries) {
+      const name = topicOf(topics, page)?.name;
+      if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return counts;
   }, [entries, topics]);
 
   // The titles match at once, the server adds the entries with a match in their text or tags.
@@ -522,6 +531,17 @@ export default function WikiPage() {
     if (indexPage && selectedId === indexPage.id && !dirty) void loadNoteDetail(indexPage.id);
   };
 
+  const handleDeleteTopic = async () => {
+    if (!deleteTopicTarget) return;
+    try {
+      await api.delete(`/wiki/topics/${deleteTopicTarget.id}`);
+      setDeleteTopicTarget(null);
+      handleTopicsChanged();
+    } catch (err) {
+      toast.add({ title: getApiError(err), type: "error" });
+    }
+  };
+
   /** The same for a row of the list and for the open entry. */
   const pageMenuItems = (page: WikiPageRef) => (
     <>
@@ -689,6 +709,10 @@ export default function WikiPage() {
           onRenameTopic={(topic) => {
             setDrawerOpen(false);
             setRenameTarget(topic);
+          }}
+          onDeleteTopic={(topic) => {
+            setDrawerOpen(false);
+            setDeleteTopicTarget(topic);
           }}
           onOrganize={
             config?.has_active_llm
@@ -1259,12 +1283,22 @@ export default function WikiPage() {
 
       <OrganizeTopicsDialog
         open={organizeOpen}
-        topics={usedTopics}
+        counts={topicCounts}
         onClose={() => setOrganizeOpen(false)}
         onChanged={handleTopicsChanged}
       />
 
       {unsavedChanges.dialog}
+
+      <ConfirmDialog
+        open={Boolean(deleteTopicTarget)}
+        onOpenChange={(open) => !open && setDeleteTopicTarget(null)}
+        title={t("wiki.deleteTopicTitle")}
+        description={t("wiki.deleteTopicDesc", { topic: deleteTopicTarget?.name ?? "" })}
+        confirmLabel={t("common.delete")}
+        destructive
+        onConfirm={() => void handleDeleteTopic()}
+      />
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}

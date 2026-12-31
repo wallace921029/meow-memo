@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
-import { ChevronRight, FileText, Globe, MoreHorizontal, PenLine, Sparkles } from "lucide-react";
+import { ChevronRight, FileText, Globe, MoreHorizontal, PenLine, Sparkles, Trash2 } from "lucide-react";
 import { groupByTopic, topicOf, type WikiTopic, type WikiTopics } from "@/lib/wiki-topics";
 import {
   DropdownMenu,
@@ -27,6 +27,7 @@ interface WikiPageListProps {
   onSelect: (id: string) => void;
   renderMenu: (page: NoteSummary) => ReactNode;
   onRenameTopic: (topic: WikiTopic) => void;
+  onDeleteTopic: (topic: WikiTopic) => void;
   /** Left out if no model is set up. */
   onOrganize?: () => void;
 }
@@ -40,6 +41,7 @@ export function WikiPageList({
   onSelect,
   renderMenu,
   onRenameTopic,
+  onDeleteTopic,
   onOrganize,
 }: WikiPageListProps) {
   const { t } = useTranslation();
@@ -137,7 +139,7 @@ export function WikiPageList({
         </div>
       )}
       <div className="space-y-1">
-        {heading(t("wiki.topics"), pages.length)}
+        {heading(t("wiki.topics"), pages.length, organizeButton)}
         {sections.map(({ topic, pages: rows }) => {
           const key = topic?.id ?? UNSORTED;
           const open = openKeys.has(key);
@@ -163,13 +165,18 @@ export function WikiPageList({
                     {topic?.name ?? t("wiki.noTopic")}
                   </span>
                 </button>
-                {!topic && organizeButton}
                 <RowEnd label={String(rows.length)}>
                   {topic && (
-                    <DropdownMenuItem onClick={() => onRenameTopic(topic)}>
-                      <PenLine className="size-3.5" />
-                      {t("wiki.renameTopic")}
-                    </DropdownMenuItem>
+                    <>
+                      <DropdownMenuItem onClick={() => onRenameTopic(topic)}>
+                        <PenLine className="size-3.5" />
+                        {t("wiki.renameTopic")}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem variant="destructive" onClick={() => onDeleteTopic(topic)}>
+                        <Trash2 className="size-3.5" />
+                        {t("wiki.deleteTopic")}
+                      </DropdownMenuItem>
+                    </>
                   )}
                 </RowEnd>
               </div>

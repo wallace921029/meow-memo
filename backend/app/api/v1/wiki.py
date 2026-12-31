@@ -115,7 +115,9 @@ async def assign_topics(
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> WikiTopicsChangedOut:
-    return await wiki_topics.assign_topics(db, actor, payload.assignments)
+    return await wiki_topics.assign_topics(
+        db, actor, payload.assignments, reviewed=payload.reviewed
+    )
 
 
 @router.patch("/topics/{group_id}", response_model=WikiTopicsChangedOut)
@@ -126,3 +128,12 @@ async def rename_topic(
     db: AsyncSession = Depends(get_db),
 ) -> WikiTopicsChangedOut:
     return await wiki_topics.rename_topic(db, actor, group_id, payload.name)
+
+
+@router.delete("/topics/{group_id}", response_model=WikiTopicsChangedOut)
+async def delete_topic(
+    group_id: str,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> WikiTopicsChangedOut:
+    return await wiki_topics.delete_topic(db, actor, group_id)

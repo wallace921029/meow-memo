@@ -2,6 +2,9 @@
 
 The table of contents has one section per topic. Only the lines of entries are moved between
 these sections, everything else on the page may have been written by the user and stays.
+
+Topics are not fixed: the model may rename, merge and split them as the Wiki grows, and a topic
+without entries is removed. Entries that the user has put somewhere only move with their topic.
 """
 
 from __future__ import annotations
@@ -12,11 +15,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from fastapi import HTTPException
-from sqlalchemy import asc, desc, select, update
+from sqlalchemy import asc, delete, desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.database import ensure_utc, utcnow
 from app.core.wiki_pages import WIKI_INDEX_TAG, is_wiki_system_title
-from app.models.models import Note, NoteGroup, WikiConfig
+from app.models.models import Note, NoteGroup, ResourceCollaborator, WikiConfig
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteGroupUpdate, NoteUpdate
 from app.schemas.wiki import (
     WikiTopicAssignment,
@@ -32,8 +36,8 @@ UNSORTED = "未分类"
 MAX_NAME_CHARS = 30
 # The model does not add topics beyond that, as many small ones are no help.
 MAX_AUTO_TOPICS = 40
-# Entries sorted by the model in one request.
-MAX_SUGGESTED_ENTRIES = 150
+# Entries shown to the model in one request, those without a topic first.
+MAX_SHOWN_ENTRIES = 300
 
 _ENTRY_LINE_RE = re.compile(r"^[-*] \[\[([^\]|]+)(?:\|[^\]]*)?\]\]")
 _NEW_INDEX = "---\ntags:\n  - wiki-index\nstatus: wiki\n---\n\n# Wiki 总目录\n"
@@ -52,6 +56,8 @@ class WikiTopics:
     groups: list[NoteGroup] = field(default_factory=list)
     # Also has the groups below a topic, whose entries belong to that topic.
     name_by_group: dict[str, str] = field(default_factory=dict)
+    # The topic and the groups below it, by the id of the topic.
+    members: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def names(self) -> list[str]:
@@ -77,6 +83,7 @@ class WikiTopics:
             assert group is not None
             self.groups.append(group)
             self.name_by_group[group.id] = group.name
+            self.members[group.id] = [group.id]
         return group.id
 
 
@@ -98,6 +105,7 @@ async def load_topics(db: AsyncSession, tenant_id: str, root_id: str) -> WikiTop
             select(NoteGroup)
             .where(NoteGroup.tenant_id == tenant_id, NoteGroup.deleted_at.is_(None))
             .order_by(asc(NoteGroup.sort_order), asc(NoteGroup.created_at), NoteGroup.id)
+            .execution_options(populate_existing=True)
         )
     )
     children: dict[str | None, list[NoteGroup]] = {}
@@ -110,6 +118,7 @@ async def load_topics(db: AsyncSession, tenant_id: str, root_id: str) -> WikiTop
             group = stack.pop()
             if group.id not in topics.name_by_group:
                 topics.name_by_group[group.id] = topic.name
+                topics.members.setdefault(topic.id, []).append(group.id)
                 stack.extend(children.get(group.id, []))
     return topics
 
@@ -123,6 +132,8 @@ async def _load_entries(db: AsyncSession, topics: WikiTopics) -> list[Note]:
             Note.deleted_at.is_(None),
         )
         .order_by(desc(Note.updated_at), Note.id)
+        # The user may have moved an entry while the model was answering.
+        .execution_options(populate_existing=True)
     )
     return [note for note in rows if not is_wiki_system_title(note.title)]
 
@@ -188,8 +199,17 @@ def _put_entry(lines: list[str], section: str | None, entry: list[str]) -> None:
     while lines and not lines[-1].strip():
         lines.pop()
     if section is None:
-        follows_entry = bool(lines) and bool(_ENTRY_LINE_RE.match(lines[-1]))
-        lines.extend(entry if follows_entry or not lines else ["", *entry])
+        # Above the first section.
+        start = next((i for i, line in enumerate(lines) if line.startswith("## ")), len(lines))
+        end = start
+        while end > 0 and not lines[end - 1].strip():
+            end -= 1
+        follows_entry = end > 0 and bool(_ENTRY_LINE_RE.match(lines[end - 1]))
+        lines[end:start] = [
+            *([] if follows_entry or end == 0 else [""]),
+            *entry,
+            *([""] if start < len(lines) else []),
+        ]
         return
     key = section.casefold()
     for i, line in enumerate(lines):
@@ -204,10 +224,15 @@ def _put_entry(lines: list[str], section: str | None, entry: list[str]) -> None:
     lines.extend(["", f"## {section}", "", *entry])
 
 
-def arrange_index(content: str, entries: Iterable[IndexEntry], topics: list[str]) -> str:
-    """Put each entry into the section of its topic. Sections made by the user are left alone."""
-    lines = content.rstrip("\n").split("\n")
-    managed = {name.casefold() for name in (*topics, UNSORTED)}
+def arrange_index(
+    content: str, entries: Iterable[IndexEntry], topics: list[str], removed: Iterable[str] = ()
+) -> str:
+    """Put each entry into the section of its topic. Sections made by the user are left alone.
+
+    Those of topics that were `removed` just now are not among them.
+    """
+    lines, removed = content.rstrip("\n").split("\n"), list(removed)
+    managed = {name.casefold() for name in (*topics, *removed, UNSORTED)}
     sections: dict[str, str | None] = {}
     section: str | None = None
     for line in lines:
@@ -215,12 +240,21 @@ def arrange_index(content: str, entries: Iterable[IndexEntry], topics: list[str]
             section = line[3:].strip() if line.startswith("## ") else None
         elif match := _ENTRY_LINE_RE.match(line):
             sections.setdefault(match.group(1).strip().casefold(), section)
+    entries = list(entries)
+    # Lines of deleted entries would keep the heading of a removed topic.
+    gone = {name.casefold() for name in removed} - {name.casefold() for name in topics}
+    known = {entry.title.strip().casefold() for entry in entries}
+    entries += [
+        IndexEntry(title, None)
+        for title, section in sections.items()
+        if section is not None and section.casefold() in gone and title not in known
+    ]
     for entry in entries:
         key = entry.title.strip().casefold()
         wanted = entry.topic or (UNSORTED if topics else None)
         if key in sections:
             current = sections[key]
-            if wanted is None or (current or "").casefold() == wanted.casefold():
+            if (current or "").casefold() == (wanted or "").casefold():
                 continue
             if current is None and entry.topic is None:
                 continue
@@ -244,6 +278,7 @@ async def update_index(
     summaries: dict[str, str] | None = None,
     *,
     renamed: tuple[str, str] | None = None,
+    removed: Iterable[str] = (),
 ) -> str | None:
     """Bring the table of contents in line with the topics, and add the entries with a summary."""
     summaries = summaries or {}
@@ -279,7 +314,7 @@ async def update_index(
     # New entries are listed in the order in which they were written.
     order = {title: i for i, title in enumerate(summaries)}
     entries.sort(key=lambda entry: order.get(entry.title, -1))
-    arranged = arrange_index(content, entries, topics.names)
+    arranged = arrange_index(content, entries, topics.names, removed)
 
     if index is None:
         created = await notes_service.create_note(
@@ -318,83 +353,255 @@ async def _need_topics(db: AsyncSession, tenant_id: str) -> WikiTopics:
     return await load_topics(db, tenant_id, root_id)
 
 
-async def suggest_topics(db: AsyncSession, actor: ActorContext) -> WikiTopicSuggestOut:
-    """Ask the model for topics of the entries that have none. Nothing is changed."""
+async def _load_config(db: AsyncSession, tenant_id: str) -> WikiConfig:
+    config = await db.scalar(
+        select(WikiConfig)
+        .where(WikiConfig.tenant_id == tenant_id)
+        .execution_options(populate_existing=True)
+    )
+    assert config is not None
+    return config
+
+
+@dataclass
+class _Proposal:
+    entries: list[Note]
+    current: dict[str, str | None]
+    # The topics of all entries after the changes.
+    wanted: dict[str, str | None]
+    pinned: set[str]
+    # Entries without a topic that did not fit into the request.
+    remaining: int
+
+    @property
+    def changed(self) -> list[Note]:
+        return [n for n in self.entries if self.wanted[n.id] != self.current[n.id]]
+
+
+_ORGANIZE_PROMPT = (
+    "你在维护一个个人 Wiki 的主题。下面按现有主题列出了带编号的词条，请检查并给出需要的调整。\n"
+    "请严格返回单个 JSON 对象（不要输出 JSON 以外的解释文字），只写有变化的部分，格式如下：\n"
+    "{\n"
+    '  "topics": [{"from": "现有主题", "to": "新名称或要并入的主题"}],\n'
+    '  "moves": [{"topic": "目标主题", "entries": [1, 2]}]\n'
+    "}\n"
+    "约束：\n"
+    "1. 为「未分类」的词条选主题：优先用现有主题，名称逐字照抄；都不合适时才新建。\n"
+    "2. 主题不是固定的：重复或过细的主题用 topics 合并，名不副实的用 topics 改名，"
+    "太杂的用 moves 拆分；没有词条的主题会自动删除。\n"
+    "3. 只在确实更合理时才调整已有主题；已经合适的不要为了换个说法而改动。\n"
+    "4. 主题是能容纳多篇词条的大类，名称 2~8 个字，不要直接用词条标题；尽量避免只有一篇词条的主题。\n"
+    "5. 标有「手动」的词条由用户放入，不要用 moves 移动它们。\n"
+    "6. 每个编号最多出现一次，实在无法归类的不要返回；无需调整时返回两个空数组。"
+)
+
+
+def _list_entries(
+    notes: list[Note], current: dict[str, str | None], names: list[str], pinned: set[str]
+) -> str:
+    numbers = {note.id: i for i, note in enumerate(notes, start=1)}
+    blocks = []
+    for topic in [*dict.fromkeys(names), None]:
+        lines = []
+        for note in notes:
+            if current[note.id] != topic:
+                continue
+            line = f"{numbers[note.id]}. {note.title} | 标签: {'、'.join(note.tags or []) or '无'}"
+            if topic is None:
+                line += f" | 摘要: {notes_service.make_excerpt(note.content or '', 120)}"
+            lines.append(line + (" | 手动" if note.id in pinned else ""))
+        if lines:
+            blocks.append(f"## {topic or UNSORTED}\n" + "\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+async def _propose(db: AsyncSession, tenant_id: str) -> _Proposal:
     from app.services.wiki_engine import extract_json_object
 
-    topics = await _need_topics(db, actor.tenant_id)
-    unsorted = [
-        note
-        for note in await _load_entries(db, topics)
-        if (note.group_id or "") not in topics.name_by_group
-    ]
-    notes = unsorted[:MAX_SUGGESTED_ENTRIES]
-    if not notes:
-        return WikiTopicSuggestOut()
-    system_prompt = (
-        "你在整理一个个人 Wiki，请把下面编号列出的词条归入主题。\n"
-        "请严格返回单个 JSON 对象（不要输出 JSON 以外的解释文字），格式如下：\n"
-        '{"topics": [{"name": "主题名称", "entries": [1, 2]}]}\n'
-        "约束：\n"
-        "1. 优先使用现有主题，名称逐字照抄；都不合适时才新建。\n"
-        "2. 新主题是能容纳多篇词条的大类，名称 2~8 个字，不要直接用词条标题。\n"
-        "3. 主题数量宜少，尽量避免只有一篇词条的主题。\n"
-        "4. 每个编号只能出现一次；实在无法归类的编号不要返回。"
+    topics = await _need_topics(db, tenant_id)
+    entries = await _load_entries(db, topics)
+    current = {n.id: topics.name_by_group.get(n.group_id or "") for n in entries}
+    pinned = set((await _load_config(db, tenant_id)).topic_pins or [])
+    # What the user keeps out of all topics is none of the model's business.
+    unsorted = [n for n in entries if current[n.id] is None and n.id not in pinned]
+    shown = [*unsorted, *(n for n in entries if current[n.id] is not None)][:MAX_SHOWN_ENTRIES]
+    proposal = _Proposal(
+        entries, current, dict(current), pinned, max(0, len(unsorted) - MAX_SHOWN_ENTRIES)
     )
-    listing = "\n".join(
-        f"{i}. {note.title} | 标签: {'、'.join(note.tags or []) or '无'} | "
-        f"摘要: {notes_service.make_excerpt(note.content or '', 120)}"
-        for i, note in enumerate(notes, start=1)
-    )
-    existing = await describe_topics(db, topics)
+    if not shown:
+        return proposal
+    listing = _list_entries(shown, current, topics.names, pinned)
     # Do not keep a database transaction open while the model answers.
     await db.commit()
     raw_reply = await llm_service.chat_completion(
         db,
-        actor.tenant_id,
+        tenant_id,
         [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"## 现有主题\n{existing}\n\n## 待归类词条\n{listing}"},
+            {"role": "system", "content": _ORGANIZE_PROMPT},
+            {"role": "user", "content": listing},
         ],
         json_mode=True,
         temperature=0.2,
         max_tokens=4000,
     )
-    proposed = extract_json_object(raw_reply).get("topics")
-    topic_by_number: dict[int, str] = {}
-    for item in proposed if isinstance(proposed, list) else []:
-        name = clean_topic_name(item.get("name")) if isinstance(item, dict) else None
+    reply = extract_json_object(raw_reply)
+    renames, moves = reply.get("topics"), reply.get("moves")
+    if not isinstance(renames, list) and not isinstance(moves, list):
+        raise HTTPException(status_code=502, detail="大模型没有给出可用的归类结果，请重试")
+
+    # The same name in another spelling is the same topic.
+    spelling = {name.casefold(): name for name in reversed(topics.names)}
+
+    def read_name(value: object) -> str | None:
+        name = clean_topic_name(value)
+        return name and spelling.setdefault(name.casefold(), name)
+
+    renamed: dict[str, str] = {}
+    for item in renames if isinstance(renames, list) else []:
+        if isinstance(item, dict):
+            old, new = clean_topic_name(item.get("from")), read_name(item.get("to"))
+            known = topics.find(old) if old else None
+            if known is not None and new is not None:
+                renamed.setdefault(known.name, new)
+    for note in entries:
+        if (topic := current[note.id]) is not None:
+            proposal.wanted[note.id] = renamed.get(topic, topic)
+
+    seen: set[int] = set()
+    for item in moves if isinstance(moves, list) else []:
+        name = read_name(item.get("topic")) if isinstance(item, dict) else None
         numbers = item.get("entries") if isinstance(item, dict) else None
         if name is None or not isinstance(numbers, list):
             continue
-        known = topics.find(name)
         for number in numbers:
-            if str(number).isdigit():
-                topic_by_number.setdefault(int(number), known.name if known else name)
-    if not topic_by_number:
-        raise HTTPException(status_code=502, detail="大模型没有给出可用的归类结果，请重试")
+            i = int(number) if str(number).isdecimal() else 0
+            if 1 <= i <= len(shown) and i not in seen:
+                seen.add(i)
+                if shown[i - 1].id not in pinned:
+                    proposal.wanted[shown[i - 1].id] = name
+    return proposal
+
+
+async def suggest_topics(db: AsyncSession, actor: ActorContext) -> WikiTopicSuggestOut:
+    """What the model would change, and the entries that stay without a topic. Changes nothing."""
+    proposal = await _propose(db, actor.tenant_id)
     return WikiTopicSuggestOut(
         suggestions=[
-            WikiTopicSuggestionOut(note_id=note.id, title=note.title, topic=topic_by_number.get(i))
-            for i, note in enumerate(notes, start=1)
+            WikiTopicSuggestionOut(
+                note_id=note.id,
+                title=note.title,
+                current=proposal.current[note.id],
+                topic=proposal.wanted[note.id],
+            )
+            for note in proposal.entries
+            if proposal.wanted[note.id] != proposal.current[note.id]
+            or (proposal.wanted[note.id] is None and note.id not in proposal.pinned)
         ],
-        remaining=len(unsorted) - len(notes),
+        remaining=proposal.remaining,
     )
 
 
-async def assign_topics(
-    db: AsyncSession, actor: ActorContext, assignments: list[WikiTopicAssignment]
-) -> WikiTopicsChangedOut:
-    topics = await _need_topics(db, actor.tenant_id)
-    entries = {note.id: note for note in await _load_entries(db, topics)}
-    wanted = {a.note_id: clean_topic_name(a.topic) for a in assignments if a.note_id in entries}
-    if not wanted:
-        raise HTTPException(status_code=404, detail="词条不存在或已被删除")
-    changed = 0
-    for note_id, name in wanted.items():
-        if topics.name_by_group.get(entries[note_id].group_id or "") == name:
+async def is_due(db: AsyncSession, tenant_id: str) -> bool:
+    """Whether there is something new since the model went over the topics."""
+    root_id = await get_root_id(db, tenant_id)
+    if root_id is None:
+        return False
+    entries = await _load_entries(db, await load_topics(db, tenant_id, root_id))
+    organized_at = ensure_utc((await _load_config(db, tenant_id)).topics_organized_at)
+    if organized_at is None:
+        return bool(entries)
+    return any((ensure_utc(n.created_at) or organized_at) > organized_at for n in entries)
+
+
+async def organize(db: AsyncSession, actor: ActorContext) -> list[tuple[str, str]]:
+    """Apply what the model proposes. Returns the titles and topics of the moved entries."""
+    started_at = utcnow()
+    proposal = await _propose(db, actor.tenant_id)
+    changed = proposal.changed
+    titles = {note.id: note.title for note in changed}
+    moved: list[tuple[str, str]] = []
+    if changed:
+        result = await _move_entries(
+            db,
+            actor,
+            {note_id: proposal.wanted[note_id] for note_id in titles},
+            expected=proposal.current,
+            limit=MAX_AUTO_TOPICS,
+        )
+        moved = [(titles[note_id], topic or UNSORTED) for note_id, topic in result.items()]
+    config = await _load_config(db, actor.tenant_id)
+    # The rest of a large Wiki follows the next time.
+    config.topics_organized_at = None if proposal.remaining and moved else started_at
+    await db.commit()
+    return moved
+
+
+async def _remove_empty_topics(
+    db: AsyncSession, topics: WikiTopics, topic_ids: Iterable[str]
+) -> list[str]:
+    """Remove those of the topics that have no entries. Returns their names."""
+    names = []
+    for topic_id in topic_ids:
+        group_ids = topics.members[topic_id]
+        entries = await db.scalar(
+            select(func.count())
+            .select_from(Note)
+            .where(Note.group_id.in_(group_ids), Note.deleted_at.is_(None))
+        )
+        shares = await db.scalar(
+            select(func.count())
+            .select_from(ResourceCollaborator)
+            .where(
+                ResourceCollaborator.resource_type == "note_group",
+                ResourceCollaborator.resource_id.in_(group_ids),
+            )
+        )
+        if entries or shares:
             continue
-        group_id = await topics.group_id_for(db, actor, name)
+        # Entries in the trash come back to the Wiki, not among the ordinary notes.
+        await db.execute(
+            update(Note)
+            .where(Note.group_id.in_(group_ids))
+            .values(group_id=topics.root_id, updated_at=Note.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        names.append(topics.name_by_group[topic_id])
+        await db.execute(
+            delete(NoteGroup)
+            .where(NoteGroup.id.in_(group_ids))
+            .execution_options(synchronize_session=False)
+        )
+    await db.commit()
+    db.expire_all()
+    return names
+
+
+async def _move_entries(
+    db: AsyncSession,
+    actor: ActorContext,
+    wanted: dict[str, str | None],
+    *,
+    expected: dict[str, str | None] | None = None,
+    limit: int | None = None,
+) -> dict[str, str | None]:
+    """Returns the new topics of the entries that were moved.
+
+    Those that are not in the `expected` topic anymore were moved by the user and stay.
+    """
+    topics = await _need_topics(db, actor.tenant_id)
+    topic_of = {gid: topic_id for topic_id, ids in topics.members.items() for gid in ids}
+    group_of = {note.id: note.group_id or "" for note in await _load_entries(db, topics)}
+    moved: dict[str, str | None] = {}
+    left: set[str] = set()
+    for note_id, name in wanted.items():
+        if note_id not in group_of:
+            continue
+        current = topics.name_by_group.get(group_of[note_id])
+        if current == name or (expected is not None and expected[note_id] != current):
+            continue
+        group_id = await topics.group_id_for(db, actor, name, limit=limit)
+        if group_id == topics.root_id and name is not None:
+            continue
         # Sorting is no edit: the date and version of the entry stay as they are.
         await db.execute(
             update(Note)
@@ -402,33 +609,86 @@ async def assign_topics(
             .values(group_id=group_id, updated_at=Note.updated_at)
             .execution_options(synchronize_session=False)
         )
-        changed += 1
-    if changed:
+        moved[note_id] = name
+        if group_of[note_id] in topic_of:
+            left.add(topic_of[group_of[note_id]])
+    if moved:
         await record_audit(
-            db, actor, "assign_wiki_topics", "wiki", topics.root_id, f"调整 {changed} 篇词条的主题"
+            db,
+            actor,
+            "assign_wiki_topics",
+            "wiki",
+            topics.root_id,
+            f"调整 {len(moved)} 篇词条的主题",
         )
-        await db.commit()
-        db.expire_all()
-        await update_index(db, actor, topics.root_id)
-    return WikiTopicsChangedOut(changed=changed)
+        removed = await _remove_empty_topics(db, topics, left)
+        await update_index(db, actor, topics.root_id, removed=removed)
+    return moved
+
+
+async def assign_topics(
+    db: AsyncSession,
+    actor: ActorContext,
+    assignments: list[WikiTopicAssignment],
+    *,
+    reviewed: bool = False,
+) -> WikiTopicsChangedOut:
+    entries = {n.id for n in await _load_entries(db, await _need_topics(db, actor.tenant_id))}
+    wanted = {a.note_id: clean_topic_name(a.topic) for a in assignments if a.note_id in entries}
+    if not wanted:
+        raise HTTPException(status_code=404, detail="词条不存在或已被删除")
+    moved = await _move_entries(db, actor, wanted)
+    config = await _load_config(db, actor.tenant_id)
+    pins = {*(config.topic_pins or []), *(a.note_id for a in assignments if a.pinned)}
+    config.topic_pins = sorted(pins & entries)
+    if reviewed:
+        config.topics_organized_at = utcnow()
+    await db.commit()
+    return WikiTopicsChangedOut(changed=len(moved))
+
+
+def _need_topic(topics: WikiTopics, group_id: str) -> NoteGroup:
+    topic = next((group for group in topics.groups if group.id == group_id), None)
+    if topic is None:
+        raise HTTPException(status_code=404, detail="主题不存在")
+    return topic
 
 
 async def rename_topic(
     db: AsyncSession, actor: ActorContext, group_id: str, name: str
 ) -> WikiTopicsChangedOut:
     topics = await _need_topics(db, actor.tenant_id)
-    topic = next((group for group in topics.groups if group.id == group_id), None)
-    if topic is None:
-        raise HTTPException(status_code=404, detail="主题不存在")
+    old_name = _need_topic(topics, group_id).name
     new_name = clean_topic_name(name)
     if new_name is None:
         raise HTTPException(status_code=400, detail="请填写主题名称")
     same = topics.find(new_name)
     if same is not None and same.id != group_id:
-        raise HTTPException(status_code=409, detail=f"已有主题「{same.name}」")
-    old_name = topic.name
+        same_name = same.name
+        # One without entries is not shown anywhere, so it must not be in the way.
+        if not await _remove_empty_topics(db, topics, [same.id]):
+            raise HTTPException(status_code=409, detail=f"已有主题「{same_name}」")
     if new_name == old_name:
         return WikiTopicsChangedOut(changed=0)
     await notes_service.update_group(db, actor, group_id, NoteGroupUpdate(name=new_name))
     await update_index(db, actor, topics.root_id, renamed=(old_name, new_name))
     return WikiTopicsChangedOut(changed=1)
+
+
+async def delete_topic(
+    db: AsyncSession, actor: ActorContext, group_id: str
+) -> WikiTopicsChangedOut:
+    """Remove the topic. Its entries stay in the Wiki and are up for sorting again."""
+    topics = await _need_topics(db, actor.tenant_id)
+    _need_topic(topics, group_id)
+    members = set(topics.members[group_id])
+    ids = [n.id for n in await _load_entries(db, topics) if n.group_id in members]
+    if ids:
+        await _move_entries(db, actor, dict.fromkeys(ids))
+    else:
+        await _remove_empty_topics(db, topics, [group_id])
+    config = await _load_config(db, actor.tenant_id)
+    config.topic_pins = [i for i in config.topic_pins or [] if i not in ids]
+    config.topics_organized_at = None
+    await db.commit()
+    return WikiTopicsChangedOut(changed=len(ids))

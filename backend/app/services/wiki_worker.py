@@ -6,9 +6,10 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import database
@@ -19,6 +20,7 @@ from app.services import llm as llm_service
 from app.services import wiki_engine as wiki_engine_service
 from app.services import wiki_jobs
 from app.services import wiki_links as wiki_links_service
+from app.services import wiki_topics
 from app.schemas.wiki import WikiCompileRequest
 from app.services.audit import ActorContext
 
@@ -27,6 +29,11 @@ logger = logging.getLogger(__name__)
 # How often to look for work of another process, or whether a model has been set up.
 POLL_SECONDS = 300.0
 PAUSE_SECONDS = 1.0
+
+# The model goes over the topics once a day, if there are new entries.
+ORGANIZE_EVERY = timedelta(days=1)
+ORGANIZE_RETRY = timedelta(hours=6)
+ORGANIZE_CHECK_SECONDS = 900.0
 
 
 @dataclass
@@ -41,6 +48,7 @@ _WORKERS_ACTIVE = False
 _WIKI_STATES: dict[str, _WikiWorkerState] = {}
 _EMBED_TASKS: dict[str, asyncio.Task[None]] = {}
 _CATCHUP_TASK: asyncio.Task[None] | None = None
+_ORGANIZE_WAKE: asyncio.Event | None = None
 
 
 def _get_wiki_state(tenant_id: str) -> _WikiWorkerState:
@@ -295,21 +303,92 @@ async def _compile_job(db: AsyncSession, job: WikiCompileJob, st: _WikiWorkerSta
     return True
 
 
+def check_topics_soon() -> None:
+    if _ORGANIZE_WAKE is not None:
+        _ORGANIZE_WAKE.set()
+
+
+async def _organize_regularly(wake: asyncio.Event) -> None:
+    while True:
+        wake.clear()
+        try:
+            await _organize_due_accounts()
+        except Exception:
+            logger.exception("Looking for Wikis to organize failed")
+        try:
+            async with asyncio.timeout(ORGANIZE_CHECK_SECONDS):
+                await wake.wait()
+        except TimeoutError:
+            pass
+
+
+async def _organize_due_accounts() -> None:
+    async with database.AsyncSessionLocal() as db:
+        accounts = (
+            await db.execute(
+                select(WikiConfig.tenant_id, WikiConfig.topics_next_at).where(
+                    WikiConfig.auto_wiki_organize.is_(True)
+                )
+            )
+        ).all()
+    for tenant_id, next_at in accounts:
+        try:
+            await _organize_account(tenant_id, next_at)
+        except Exception as exc:
+            logger.warning("Organizing the Wiki of tenant %s failed: %s", tenant_id, exc)
+
+
+async def _organize_account(tenant_id: str, next_at: datetime | None) -> None:
+    now = utcnow()
+    if next_at is not None and ensure_utc(next_at) > now:
+        return
+    # New entries are still being written, the next check is soon enough.
+    if (state := _WIKI_STATES.get(tenant_id)) is not None and state.running:
+        return
+    async with database.AsyncSessionLocal() as db:
+        # Taken before the work, so that neither another process nor an early retry repeats it.
+        # An account that is new to this starts a day later.
+        delay = ORGANIZE_EVERY if next_at is None else ORGANIZE_RETRY
+        claimed = await db.execute(
+            update(WikiConfig)
+            .where(WikiConfig.tenant_id == tenant_id, WikiConfig.topics_next_at == next_at)
+            .values(topics_next_at=now + delay, updated_at=WikiConfig.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        if next_at is None or not claimed.rowcount:
+            return
+        if await llm_service.get_active_llm_model(db, tenant_id) is None:
+            return
+        if await wiki_topics.is_due(db, tenant_id):
+            actor = ActorContext(tenant_id=tenant_id, actor_type="user")
+            await wiki_engine_service.organize_topics(db, actor)
+        await db.execute(
+            update(WikiConfig)
+            .where(WikiConfig.tenant_id == tenant_id)
+            .values(topics_next_at=now + ORGANIZE_EVERY, updated_at=WikiConfig.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+
+
 @asynccontextmanager
 async def run_automation_workers():
     """Enable gradual per-tenant background automation workers during app lifespan."""
-    global _WORKERS_ACTIVE, _CATCHUP_TASK
+    global _WORKERS_ACTIVE, _CATCHUP_TASK, _ORGANIZE_WAKE
     _WORKERS_ACTIVE = True
+    _ORGANIZE_WAKE = asyncio.Event()
     _CATCHUP_TASK = asyncio.create_task(_catch_up_after_start())
+    organize_task = asyncio.create_task(_organize_regularly(_ORGANIZE_WAKE))
     try:
         yield
     finally:
         _WORKERS_ACTIVE = False
-        tasks = [_CATCHUP_TASK, *(st.task for st in _WIKI_STATES.values() if st.task is not None)]
+        tasks = [_CATCHUP_TASK, organize_task, *(st.task for st in _WIKI_STATES.values() if st.task is not None)]
         for task in tasks:
             task.cancel()
         for tid in list(_EMBED_TASKS.keys()):
             stop_tenant_embedding_worker(tid)
         await asyncio.gather(*tasks, return_exceptions=True)
         _WIKI_STATES.clear()
-        _CATCHUP_TASK = None
+        _CATCHUP_TASK = _ORGANIZE_WAKE = None

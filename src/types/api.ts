@@ -930,10 +930,17 @@ export interface AutomationStatus {
   wiki_last_error: string | null;
   wiki_retry_at: string | null;
   wiki_failed_count: number;
+  auto_wiki_organize: boolean;
+  wiki_organized_at: string | null;
 }
 
 export interface WikiTopicSuggestions {
-  suggestions: { note_id: string; title: string; topic: string | null }[];
+  suggestions: {
+    note_id: string;
+    title: string;
+    current: string | null;
+    topic: string | null;
+  }[];
   /** Entries without a topic that did not fit into one request. */
   remaining: number;
 }

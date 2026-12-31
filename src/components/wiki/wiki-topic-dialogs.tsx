@@ -20,6 +20,9 @@ import type { WikiTopicSuggestions } from "@/types/api";
 
 const MAX_NAME_LENGTH = 30;
 
+/** The number of entries by the name of the topic. */
+export type TopicCounts = ReadonlyMap<string, number>;
+
 interface DialogProps {
   onClose: () => void;
   onChanged: () => void;
@@ -66,7 +69,9 @@ function MoveToTopicForm({
     if (saving) return;
     setSaving(true);
     try {
-      await api.post("/wiki/topics/assign", { assignments: [{ note_id: target.id, topic }] });
+      await api.post("/wiki/topics/assign", {
+        assignments: [{ note_id: target.id, topic, pinned: true }],
+      });
       toast.add({
         title: topic ? t("wiki.movedToTopic", { topic }) : t("wiki.movedOutOfTopic"),
         type: "success",
@@ -203,25 +208,25 @@ function RenameTopicForm({ topic, onClose, onChanged }: DialogProps & { topic: W
   );
 }
 
-/** Lets the model propose topics. Entries are moved only once the user has confirmed. */
+/** Lets the model go over the topics. Entries are moved only once the user has confirmed. */
 export function OrganizeTopicsDialog({
   open,
-  topics,
+  counts,
   onClose,
   onChanged,
-}: DialogProps & { open: boolean; topics: WikiTopic[] }) {
+}: DialogProps & { open: boolean; counts: TopicCounts }) {
   return (
     <ResponsiveModal
       open={open}
       onOpenChange={(next) => !next && onClose()}
       desktopClassName="sm:max-w-xl"
     >
-      {open && <OrganizeTopicsForm topics={topics} onClose={onClose} onChanged={onChanged} />}
+      {open && <OrganizeTopicsForm counts={counts} onClose={onClose} onChanged={onChanged} />}
     </ResponsiveModal>
   );
 }
 
-function OrganizeTopicsForm({ topics, onClose, onChanged }: DialogProps & { topics: WikiTopic[] }) {
+function OrganizeTopicsForm({ counts, onClose, onChanged }: DialogProps & { counts: TopicCounts }) {
   const { t } = useTranslation();
   const [proposal, setProposal] = useState<WikiTopicSuggestions | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -251,28 +256,43 @@ function OrganizeTopicsForm({ topics, onClose, onChanged }: DialogProps & { topi
 
   const suggestions = useMemo(
     () =>
-      // Entries of one topic next to each other, those without a proposal at the end.
+      // Entries for one topic next to each other, those without a proposal at the end.
       [...(proposal?.suggestions ?? [])].sort((a, b) =>
         a.topic && b.topic ? a.topic.localeCompare(b.topic) : Number(!a.topic) - Number(!b.topic),
       ),
     [proposal],
   );
-  const known = useMemo(() => new Set(topics.map((topic) => topic.name)), [topics]);
   const names = useMemo(
-    () => [...new Set([...known, ...suggestions.flatMap((s) => (s.topic ? [s.topic] : []))])],
-    [known, suggestions],
+    () => [...new Set([...counts.keys(), ...suggestions.flatMap((s) => (s.topic ? [s.topic] : []))])],
+    [counts, suggestions],
   );
 
-  const assignments = suggestions.flatMap((s) => {
-    const topic = choices[s.note_id] ?? s.topic;
-    return topic ? [{ note_id: s.note_id, topic }] : [];
-  });
+  const rows = suggestions.map((s) => ({
+    ...s,
+    chosen: (choices[s.note_id] ?? s.topic) || null,
+    pinned: s.note_id in choices,
+  }));
+  const moves = rows.filter((row) => row.chosen !== row.current);
+  // A row that the user put back is sent too, so that it is not proposed again.
+  const assignments = rows
+    .filter((row) => row.pinned || row.chosen !== row.current)
+    .map(({ note_id, chosen, pinned }) => ({ note_id, topic: chosen, pinned }));
+
+  const removed = [...counts].flatMap(([name, count]) =>
+    moves.filter((row) => row.current === name).length === count &&
+    !moves.some((row) => row.chosen === name)
+      ? [name]
+      : [],
+  );
 
   const apply = async () => {
     if (saving || assignments.length === 0) return;
     setSaving(true);
     try {
-      const { data } = await api.post<{ changed: number }>("/wiki/topics/assign", { assignments });
+      const { data } = await api.post<{ changed: number }>("/wiki/topics/assign", {
+        assignments,
+        reviewed: true,
+      });
       toast.add({ title: t("wiki.organized", { count: data.changed }), type: "success" });
       onChanged();
       onClose();
@@ -315,27 +335,37 @@ function OrganizeTopicsForm({ topics, onClose, onChanged }: DialogProps & { topi
           </p>
         ) : (
           <>
-            {suggestions.map((s) => (
+            {rows.map((s) => (
               <div key={s.note_id} className="flex items-center gap-3 py-0.5">
                 <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{s.title}</span>
+                {s.current && (
+                  <span className="max-w-28 shrink-0 truncate text-[11px] text-muted-foreground">
+                    {s.current} →
+                  </span>
+                )}
                 <NativeSelect
                   size="sm"
                   aria-label={s.title}
                   className="w-44 shrink-0"
-                  value={choices[s.note_id] ?? s.topic ?? ""}
+                  value={s.chosen ?? ""}
                   onChange={(e) =>
                     setChoices((prev) => ({ ...prev, [s.note_id]: e.target.value }))
                   }
                 >
                   {names.map((name) => (
                     <NativeSelectOption key={name} value={name}>
-                      {known.has(name) ? name : t("wiki.newTopicOption", { topic: name })}
+                      {counts.has(name) ? name : t("wiki.newTopicOption", { topic: name })}
                     </NativeSelectOption>
                   ))}
                   <NativeSelectOption value="">{t("wiki.noTopic")}</NativeSelectOption>
                 </NativeSelect>
               </div>
             ))}
+            {removed.length > 0 && (
+              <p className="pt-2 text-[11px] text-muted-foreground">
+                {t("wiki.organizeRemoved", { topics: removed.join("、") })}
+              </p>
+            )}
             {proposal.remaining > 0 && (
               <p className="pt-2 text-[11px] text-muted-foreground">
                 {t("wiki.organizeRemaining", { count: proposal.remaining })}
@@ -354,7 +384,7 @@ function OrganizeTopicsForm({ topics, onClose, onChanged }: DialogProps & { topi
           disabled={saving || assignments.length === 0}
           onClick={() => void apply()}
         >
-          {saving ? t("common.saving") : t("wiki.organizeApply", { count: assignments.length })}
+          {saving ? t("common.saving") : t("wiki.organizeApply", { count: moves.length })}
         </Button>
       </ResponsiveModalFooter>
     </>
