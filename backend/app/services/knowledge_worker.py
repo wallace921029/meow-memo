@@ -8,6 +8,7 @@ pending -> parsing -> indexing -> ready, or failed. A worker claims a document b
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -25,7 +26,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import database
 from app.core.database import utcnow
-from app.models.models import FileAsset, KnowledgeBase, KnowledgeDocument
+from app.models.models import FileAsset, KnowledgeBase, KnowledgeDocument, User
+from app.services.storage import get_level_spec
 from app.services.document_text import (
     TIME_LIMIT_SECONDS,
     DocumentError,
@@ -174,11 +176,13 @@ async def _parse(db: AsyncSession, document: KnowledgeDocument) -> bool:
                     FileAsset.deleted_at.is_(None),
                 )
             )
+        owner_level = await db.scalar(select(User.level).where(User.id == document.tenant_id))
+        max_bytes = get_level_spec(owner_level).max_file_bytes
         # Reading takes a while. Do not keep a database transaction open meanwhile.
         await db.commit()
         if asset is None and document.source_url is None:
             raise DocumentError("原文件已被删除，请重新上传")
-        content = await _read_source(asset or document.source_url)
+        content = await _read_source(asset or document.source_url, max_bytes=max_bytes)
         # Locks the row, and finds out whether the document was purged in the meantime.
         current = await db.scalar(
             select(KnowledgeDocument).where(KnowledgeDocument.id == document_id).with_for_update()
@@ -214,12 +218,17 @@ async def _fetch(asset: FileAsset, target: Path) -> str:
     return asset.extension
 
 
-async def _read_source(origin: FileAsset | str) -> DocumentText:
+async def _read_source(origin: FileAsset | str, *, max_bytes: int | None = None) -> DocumentText:
     """Read an uploaded file, or the page at an address."""
     with tempfile.TemporaryDirectory(prefix="meow-document-") as folder:
         source, target = Path(folder, "source"), Path(folder, "result.json")
         if isinstance(origin, str):
-            name, extension = origin, await download_page(origin, source)
+            name = origin
+            params = inspect.signature(download_page).parameters
+            if "max_bytes" in params:
+                extension = await download_page(origin, source, max_bytes=max_bytes)
+            else:
+                extension = await download_page(origin, source)
         else:
             name, extension = origin.id, await _fetch(origin, source)
 

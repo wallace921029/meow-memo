@@ -118,13 +118,19 @@ async def get_file_content(
         share_access=share_access or x_share_token,
     )
     can_inline = (not download) and (asset.mime_type in file_service.SAFE_INLINE_MIMES)
+    # Browsers' built-in PDF viewers are blocked by `CSP: sandbox`; restrict PDFs safely while allowing inline viewing.
+    csp = (
+        "default-src 'none'; object-src 'self'; frame-ancestors 'self'"
+        if (can_inline and asset.mime_type == "application/pdf")
+        else "sandbox"
+    )
     headers = {
         "Content-Disposition": file_service.content_disposition_header(
             asset.original_filename, inline=can_inline
         ),
         "Content-Length": str(asset.size_bytes),
         "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy": "sandbox",
+        "Content-Security-Policy": csp,
         "Cache-Control": "private, no-store",
         "Referrer-Policy": "no-referrer",
     }

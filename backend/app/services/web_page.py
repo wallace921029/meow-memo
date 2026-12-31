@@ -29,7 +29,7 @@ _EXTENSIONS = {
     "text/markdown": ".md",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
 }
-PASTE_INSTEAD = "可以复制正文，用「粘贴文本」添加"
+PASTE_INSTEAD = "可以复制正文，用「新建文档」保存"
 
 
 def normalize_url(value: str) -> str:
@@ -84,7 +84,8 @@ def _explain_status(code: int) -> str:
     return f"网站返回错误（{code}），请稍后重试"
 
 
-async def _download(url: str, target: Path) -> str:
+async def _download(url: str, target: Path, *, max_bytes: int | None = None) -> str:
+    limit = max_bytes if max_bytes is not None else MAX_BYTES
     current = httpx.URL(url)
     # Connect directly: a proxy from the environment would get the checked IP, not the name.
     async with httpx.AsyncClient(timeout=15, trust_env=False, headers=HEADERS) as client:
@@ -105,9 +106,9 @@ async def _download(url: str, target: Path) -> str:
                 with target.open("wb") as out:
                     async for part in response.aiter_bytes():
                         size += len(part)
-                        if size > MAX_BYTES:
+                        if size > limit:
                             raise DocumentError(
-                                f"内容过大（超过 {MAX_BYTES // 1024 // 1024} MB），请下载后上传"
+                                f"内容过大（超过当前等级单文件上限 {max(1, limit // 1024 // 1024)} MB）"
                             )
                         out.write(part)
             charset = _charset(content_type)
@@ -119,11 +120,11 @@ async def _download(url: str, target: Path) -> str:
     raise DocumentError("网页跳转次数过多，无法打开")
 
 
-async def download_page(url: str, target: Path) -> str:
+async def download_page(url: str, target: Path, *, max_bytes: int | None = None) -> str:
     """Save what is at `url` and return the extension that says how to read it."""
     try:
         async with asyncio.timeout(TIME_LIMIT_SECONDS):
-            return await _download(url, target)
+            return await _download(url, target, max_bytes=max_bytes)
     except FakeAddressError as exc:
         raise DocumentError(
             "服务器的 DNS 返回了代理软件的虚拟地址（198.18.x.x）。"

@@ -1,12 +1,25 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { ChevronLeft, FilePenLine, Quote } from "lucide-react";
+import {
+  AlertCircle,
+  ChevronLeft,
+  Download,
+  ExternalLink,
+  FileCode2,
+  FilePenLine,
+  FileText,
+  Globe,
+  Quote,
+  RotateCw,
+} from "lucide-react";
+import { motion } from "motion/react";
 import ReactMarkdown from "react-markdown";
 import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import { api, getApiError } from "@/lib/api";
 import { findPassage } from "@/lib/excerpt";
+import { SPRING_SNAPPY } from "@/lib/motion";
 import type {
   KnowledgeBase,
   KnowledgeDocument,
@@ -15,11 +28,16 @@ import type {
   KnowledgePassagePage,
 } from "@/types/api";
 import { ExcerptDialog } from "@/components/knowledge/excerpt-dialog";
+import { getKnowledgeDocKind, KnowledgeDocIcon } from "@/components/knowledge/document-icon";
 import { PageJump } from "@/components/knowledge/page-jump";
 import { DocumentMenu } from "@/components/knowledge/document-menu";
 import { DocumentStatus, isProcessing } from "@/components/knowledge/document-status";
+import { FailedReasonModal } from "@/components/knowledge/failed-reason-modal";
+import { SourceFileViewer } from "@/components/knowledge/source-file-viewer";
+import { SourceWebViewer } from "@/components/knowledge/source-web-viewer";
 import { SidebarExpandLogoButton } from "@/components/layout/app-shell";
 import { Button } from "@/components/ui/button";
+import { SimpleTooltip } from "@/components/ui/simple-tooltip";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 
@@ -162,6 +180,10 @@ function Reader({
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState(startPage ?? 1);
+  const [viewMode, setViewMode] = useState<"text" | "source">("text");
+  const [viewChosen, setViewChosen] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [failedSheetOpen, setFailedSheetOpen] = useState(false);
   const [selection, setSelection] = useState<Excerpt | null>(null);
   const [excerpt, setExcerpt] = useState<Excerpt | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
@@ -182,10 +204,30 @@ function Reader({
       setDocument(own.data);
       setBases(baseList.data);
       setSemantic(anyDocument.data.semantic);
+      if (
+        !viewChosen &&
+        own.data.passage_count === 0 &&
+        (own.data.file || own.data.source_url)
+      ) {
+        setViewMode("source");
+      }
     } catch (err) {
       setFailed(getApiError(err));
     }
-  }, [url]);
+  }, [url, viewChosen]);
+
+  const handleRetry = async () => {
+    if (!document || retrying) return;
+    setRetrying(true);
+    try {
+      await api.post(`/knowledge/documents/${document.id}/retry`);
+      await loadDocument();
+    } catch (err) {
+      toast.add({ title: getApiError(err), type: "error" });
+    } finally {
+      setRetrying(false);
+    }
+  };
 
   const loadPassages = useCallback(
     async (start: number, limit: number, page?: number) => {
@@ -308,19 +350,123 @@ function Reader({
         >
           <ChevronLeft className="size-5" />
         </button>
+        {document && (
+          <KnowledgeDocIcon
+            kind={getKnowledgeDocKind(document)}
+            size="sm"
+            className="hidden sm:inline-flex"
+          />
+        )}
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <h1 className="truncate text-sm font-bold tracking-tight">{document?.title}</h1>
-            {document && <DocumentStatus document={document} semantic={semantic} />}
+            {document && (
+              <DocumentStatus
+                document={document}
+                semantic={semantic}
+                onFailedClick={() => setFailedSheetOpen(true)}
+              />
+            )}
           </div>
           <p className="truncate text-[11px] text-muted-foreground">{document?.base_name}</p>
         </div>
-        {document?.page_count && document.page_count > 1 && (
+        {viewMode === "text" && document?.page_count && document.page_count > 1 && (
           <PageJump
             page={Math.min(currentPage, document.page_count)}
             total={document.page_count}
             onJump={(page) => void navigate(`/knowledge/${documentId}?page=${page}`, { replace: true })}
           />
+        )}
+        {document && (document.file || document.source_url) && (
+          <div className="glass-pill flex shrink-0 rounded-[10px] p-0.5">
+            {(
+              [
+                {
+                  id: "text",
+                  label: t("knowledge.viewExtracted"),
+                  icon: FileText,
+                  disabled: document.passage_count === 0,
+                },
+                {
+                  id: "source",
+                  label: t(document.file ? "knowledge.viewSource" : "knowledge.viewWebPage"),
+                  icon: document.file ? FileCode2 : Globe,
+                  disabled: false,
+                },
+              ] as const
+            ).map(({ id, label, icon: Icon, disabled }) => {
+              const active = viewMode === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => {
+                    setViewChosen(true);
+                    setViewMode(id);
+                  }}
+                  className={`relative inline-flex items-center gap-1 rounded-[7px] px-2 py-1 text-[11.5px] font-medium transition-colors disabled:opacity-40 sm:px-2.5 ${
+                    active ? "text-foreground" : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="knowledge-doc-view-pill"
+                      transition={SPRING_SNAPPY}
+                      className="glass-active-row absolute inset-0 rounded-[7px]"
+                    />
+                  )}
+                  <Icon className="relative z-10 size-3" />
+                  <span className="relative z-10">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {document?.source_url && (
+          <SimpleTooltip content={t("knowledge.openSource")} side="bottom">
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label={t("knowledge.openSource")}
+              className="size-8 shrink-0 rounded-[10px] p-0 text-xs text-muted-foreground hover:text-foreground sm:w-auto sm:px-2.5"
+              onClick={() => window.open(document.source_url!, "_blank", "noopener,noreferrer")}
+            >
+              <ExternalLink className="size-4 sm:size-3.5" />
+              <span className="hidden lg:inline">{t("knowledge.openSource")}</span>
+            </Button>
+          </SimpleTooltip>
+        )}
+        {document?.file && viewMode === "source" && (
+          <>
+            {(document.file.mime_type === "application/pdf" ||
+              document.file.filename.toLowerCase().endsWith(".pdf")) && (
+              <SimpleTooltip content={t("knowledge.openInNewTab")} side="bottom">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={t("knowledge.openInNewTab")}
+                  className="size-8 shrink-0 rounded-[10px] text-muted-foreground hover:text-foreground"
+                  onClick={() =>
+                    window.open(document.file!.signed_url, "_blank", "noopener,noreferrer")
+                  }
+                >
+                  <ExternalLink className="size-3.5" />
+                </Button>
+              </SimpleTooltip>
+            )}
+            <SimpleTooltip content={t("knowledge.download")} side="bottom">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t("knowledge.download")}
+                className="size-8 shrink-0 rounded-[10px] text-muted-foreground hover:text-foreground"
+                onClick={() => window.location.assign(document.file!.download_url)}
+              >
+                <Download className="size-3.5" />
+              </Button>
+            </SimpleTooltip>
+          </>
         )}
         {document?.kind === "text" && (
           <Button
@@ -345,109 +491,152 @@ function Reader({
         )}
       </div>
 
-      <div
-        ref={scrollRef}
-        onScroll={document?.page_count ? followPage : undefined}
-        className="flex-1 overflow-y-auto px-5 py-6 sm:px-8"
-      >
-        {failed || document?.error ? (
-          <p className="py-20 text-center text-xs text-destructive">{failed ?? document?.error}</p>
-        ) : (
-          <article
-            ref={articleRef}
-            className="markdown-body mx-auto max-w-3xl pb-24 wrap-anywhere"
-          >
-            {first > 0 && (
-              <div className="mb-4 flex justify-center gap-2">
+      {viewMode === "source" && document?.file ? (
+        <SourceFileViewer
+          file={document.file}
+          page={currentPage}
+          hasExtractedText={document.passage_count > 0}
+          onSwitchToText={() => {
+            setViewChosen(true);
+            setViewMode("text");
+          }}
+        />
+      ) : viewMode === "source" && document?.source_url ? (
+        <SourceWebViewer url={document.source_url} title={document.title} />
+      ) : (
+        <div
+          ref={scrollRef}
+          onScroll={document?.page_count ? followPage : undefined}
+          className="flex-1 overflow-y-auto px-5 py-6 sm:px-8"
+        >
+          {failed ? (
+            <p className="py-20 text-center text-xs text-destructive">{failed}</p>
+          ) : document?.error && document.passage_count === 0 ? (
+            <div className="mx-auto mt-12 flex max-w-md flex-col items-center rounded-3xl border border-dashed border-border bg-secondary/40 px-6 py-10 text-center">
+              <AlertCircle className="mb-3 size-8 text-destructive/80" />
+              <p className="text-xs leading-5 text-muted-foreground">{document.error}</p>
+              <div className="mt-5 flex flex-wrap justify-center gap-2">
                 <Button
-                  variant="outline"
                   size="sm"
-                  className="rounded-xl text-xs"
-                  disabled={loading}
-                  onClick={() => {
-                    const start = Math.max(0, first - STEP);
-                    void loadPassages(start, first - start);
-                  }}
+                  className="rounded-xl"
+                  disabled={retrying}
+                  onClick={() => void handleRetry()}
                 >
-                  {t("knowledge.loadEarlier")}
+                  <RotateCw className={`size-3.5 ${retrying ? "animate-spin" : ""}`} />
+                  {t("knowledge.retry")}
                 </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="rounded-xl text-xs"
-                  onClick={() => void navigate(`/knowledge/${documentId}`, { replace: true })}
-                >
-                  {t("knowledge.fromStart")}
-                </Button>
-              </div>
-            )}
-            {blocks.map((block) => (
-              <div key={block.key} data-passage={block.passage} data-on-page={block.page}>
-                {block.pages.map((page, index) => (
-                  <div
-                    key={page}
-                    data-page={page}
-                    className="my-4 flex scroll-mt-2 items-center gap-3 text-[11px] text-muted-foreground select-none"
+                {document.source_url && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="rounded-xl"
+                    onClick={() =>
+                      window.open(document.source_url!, "_blank", "noopener,noreferrer")
+                    }
                   >
-                    <span className="h-px flex-1 bg-border/70" />
-                    {t("knowledge.page", { page })}
-                    {(index < block.pages.length - 1 || !block.text.trim()) &&
-                      ` · ${t("knowledge.pageWithoutText")}`}
-                    <span className="h-px flex-1 bg-border/70" />
-                  </div>
-                ))}
-                <div
-                  ref={isFirstOfTarget(block) ? targetRef : undefined}
-                  className={
-                    block.isTarget
-                      ? "my-3 scroll-mt-20 rounded-2xl bg-primary/[0.07] px-4 py-1 ring-1 ring-primary/25"
-                      : undefined
-                  }
-                >
-                  {isFirstOfTarget(block) && (
-                    <div className="flex items-center justify-between pt-1.5 text-[11px] font-semibold text-primary select-none">
-                      {t("knowledge.matched")}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const matched = passages?.find((p) => p.index === target);
-                          if (matched) {
-                            const { index, page, text } = matched;
-                            setExcerpt({ passage: index, page, text });
-                          }
-                        }}
-                        className="-mr-1.5 flex items-center gap-1 rounded-md px-1.5 py-1 hover:bg-primary/10"
-                      >
-                        <Quote className="size-3" />
-                        {t("knowledge.excerpt")}
-                      </button>
-                    </div>
-                  )}
-                  <BlockText text={block.text} isMarkdown={content?.is_markdown ?? false} />
-                </div>
+                    <ExternalLink className="size-3.5" />
+                    {t("knowledge.openSource")}
+                  </Button>
+                )}
               </div>
-            ))}
-            <div ref={moreRef} className="flex min-h-12 items-center justify-center text-xs text-muted-foreground">
-              {loading ? (
-                <Spinner className="size-4" />
-              ) : hasMore ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="rounded-xl text-xs"
-                  onClick={() => void loadPassages(next, STEP)}
-                >
-                  {t("knowledge.loadMore")}
-                </Button>
-              ) : content?.total ? (
-                t("knowledge.endOfDocument")
-              ) : document && isProcessing(document) ? (
-                t("knowledge.notReady")
-              ) : null}
             </div>
-          </article>
-        )}
-      </div>
+          ) : (
+            <article
+              ref={articleRef}
+              className="markdown-body mx-auto max-w-3xl pb-24 wrap-anywhere"
+            >
+              {first > 0 && (
+                <div className="mb-4 flex justify-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="rounded-xl text-xs"
+                    disabled={loading}
+                    onClick={() => {
+                      const start = Math.max(0, first - STEP);
+                      void loadPassages(start, first - start);
+                    }}
+                  >
+                    {t("knowledge.loadEarlier")}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="rounded-xl text-xs"
+                    onClick={() => void navigate(`/knowledge/${documentId}`, { replace: true })}
+                  >
+                    {t("knowledge.fromStart")}
+                  </Button>
+                </div>
+              )}
+              {blocks.map((block) => (
+                <div key={block.key} data-passage={block.passage} data-on-page={block.page}>
+                  {block.pages.map((page, index) => (
+                    <div
+                      key={page}
+                      data-page={page}
+                      className="my-4 flex scroll-mt-2 items-center gap-3 text-[11px] text-muted-foreground select-none"
+                    >
+                      <span className="h-px flex-1 bg-border/70" />
+                      {t("knowledge.page", { page })}
+                      {(index < block.pages.length - 1 || !block.text.trim()) &&
+                        ` · ${t("knowledge.pageWithoutText")}`}
+                      <span className="h-px flex-1 bg-border/70" />
+                    </div>
+                  ))}
+                  <div
+                    ref={isFirstOfTarget(block) ? targetRef : undefined}
+                    className={
+                      block.isTarget
+                        ? "my-3 scroll-mt-20 rounded-2xl bg-primary/[0.07] px-4 py-1 ring-1 ring-primary/25"
+                        : undefined
+                    }
+                  >
+                    {isFirstOfTarget(block) && (
+                      <div className="flex items-center justify-between pt-1.5 text-[11px] font-semibold text-primary select-none">
+                        {t("knowledge.matched")}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const matched = passages?.find((p) => p.index === target);
+                            if (matched) {
+                              const { index, page, text } = matched;
+                              setExcerpt({ passage: index, page, text });
+                            }
+                          }}
+                          className="-mr-1.5 flex items-center gap-1 rounded-md px-1.5 py-1 hover:bg-primary/10"
+                        >
+                          <Quote className="size-3" />
+                          {t("knowledge.excerpt")}
+                        </button>
+                      </div>
+                    )}
+                    <BlockText text={block.text} isMarkdown={content?.is_markdown ?? false} />
+                  </div>
+                </div>
+              ))}
+              <div ref={moreRef} className="flex min-h-12 items-center justify-center text-xs text-muted-foreground">
+                {loading ? (
+                  <Spinner className="size-4" />
+                ) : hasMore ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="rounded-xl text-xs"
+                    onClick={() => void loadPassages(next, STEP)}
+                  >
+                    {t("knowledge.loadMore")}
+                  </Button>
+                ) : content?.total ? (
+                  t("knowledge.endOfDocument")
+                ) : document && isProcessing(document) ? (
+                  t("knowledge.notReady")
+                ) : null}
+              </div>
+            </article>
+          )}
+        </div>
+      )}
 
       {selection && !excerpt && (
         <div className="pointer-events-none absolute inset-x-0 bottom-6 z-20 flex justify-center">
@@ -476,6 +665,15 @@ function Reader({
           onClose={() => setExcerpt(null)}
         />
       )}
+      <FailedReasonModal
+        document={failedSheetOpen ? document : null}
+        retrying={retrying}
+        onClose={() => setFailedSheetOpen(false)}
+        onRetry={() => {
+          setFailedSheetOpen(false);
+          void handleRetry();
+        }}
+      />
     </div>
   );
 }

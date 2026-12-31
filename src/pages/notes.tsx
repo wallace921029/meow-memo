@@ -42,8 +42,10 @@ import {
   X,
 } from "lucide-react";
 import axios from "axios";
+import { useAuth } from "@/context/auth-context";
 import { SPRING_BOUNCY, SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import { api, getApiError } from "@/lib/api";
+import { getUserLevelMeta, MIB } from "@/lib/user-levels";
 import {
   coerceMetaInputValue,
   parseFrontmatter,
@@ -57,6 +59,7 @@ import { CatAvatar } from "@/components/ui/cat-avatar";
 import { CollaboratorsDialog } from "@/components/collaboration/collaborators-dialog";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { EmbeddingBadge } from "@/components/ui/embedding-badge";
 import { GroupTree } from "@/components/ui/group-tree";
 import { Input } from "@/components/ui/input";
 import { MeowEmptyCat } from "@/components/ui/meow-logo";
@@ -214,6 +217,7 @@ function countSubtreeNotes(group: NoteGroup, notesByGroup: Map<string | null, No
 
 export default function NotesPage() {
   const { t } = useTranslation();
+  const { user, refreshMe } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedNoteId = searchParams.get("id");
 
@@ -1069,10 +1073,38 @@ export default function NotesPage() {
   const handleImportFiles = async (e: ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
     if (!fileList || fileList.length === 0) return;
+    const maxFileBytes = user?.max_file_bytes ?? getUserLevelMeta(user?.level).maxFileBytes;
+    const maxMb = Math.round(maxFileBytes / MIB);
+    const targetGroupId = importTargetGroupRef.current;
+    const findGroup = (list: NoteGroup[], id: string): NoteGroup | undefined => {
+      for (const item of list) {
+        if (item.id === id) return item;
+        const found = findGroup(item.children ?? [], id);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    const targetGroup = targetGroupId ? findGroup(groups, targetGroupId) : undefined;
+    const checkOwnLimit = !targetGroup?.is_shared_with_me;
+    const validFiles = Array.from(fileList).filter((f) => {
+      if (checkOwnLimit && f.size > maxFileBytes) {
+        toast.add({
+          title: t("files.tooLargeError", { name: f.name, maxMb }),
+          type: "error",
+        });
+        return false;
+      }
+      return true;
+    });
+    if (validFiles.length === 0) {
+      importTargetGroupRef.current = null;
+      e.target.value = "";
+      return;
+    }
     const formData = new FormData();
-    Array.from(fileList).forEach((f) => formData.append("files", f));
-    if (importTargetGroupRef.current) {
-      formData.append("group_id", importTargetGroupRef.current);
+    validFiles.forEach((f) => formData.append("files", f));
+    if (targetGroupId) {
+      formData.append("group_id", targetGroupId);
     }
     try {
       const res = await api.post<Note[]>("/notes/import", formData, {
@@ -1084,6 +1116,7 @@ export default function NotesPage() {
         setSearchParams({ id: res.data[0].id });
       }
       await Promise.all([loadNotes(), loadGroups()]);
+      void refreshMe();
     } catch (err) {
       setStatusMsg(getApiError(err, t("notes.importFailed")));
     } finally {
@@ -1244,6 +1277,7 @@ export default function NotesPage() {
               </span>
             </SimpleTooltip>
           )}
+          <EmbeddingBadge status={n.embedding_status} side="right" />
           {n.source_type === "mcp" && (
             <SimpleTooltip
               content={t("notes.aiTooltip", { label: n.source_label || "MCP" })}
@@ -1975,6 +2009,7 @@ export default function NotesPage() {
                     placeholder={deriveTitleFromContent(content) || t("notes.untitledPlaceholder")}
                     className="min-w-0 flex-1 rounded-lg bg-transparent py-0.5 text-[15px] leading-snug font-semibold text-foreground transition-colors outline-none placeholder:font-normal placeholder:text-muted-foreground/55 focus:bg-secondary/80 focus:px-2"
                   />
+                  <EmbeddingBadge status={activeNote?.embedding_status} side="bottom" />
                   {isMobile && attachmentButton}
                 </div>
               </div>
@@ -2116,6 +2151,8 @@ export default function NotesPage() {
                     </Button>
                   </SimpleTooltip>
                 )}
+
+                <EmbeddingBadge status={activeNote?.embedding_status} side="bottom" />
 
                 <SimpleTooltip
                   content={metaExpanded ? t("notes.metaHide") : t("notes.metaShow")}

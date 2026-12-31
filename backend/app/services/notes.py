@@ -26,7 +26,13 @@ from app.schemas.notes import (
     NoteUpdate,
 )
 from app.services.audit import ActorContext, record_audit
-from app.services.embedding import build_note_texts, sync_item_embedding
+from typing import Literal
+
+from app.services.embedding import (
+    build_note_texts,
+    get_vectorized_target_ids,
+    sync_item_embedding,
+)
 from app.services.friends import (
     get_direct_shared_note_roles,
     get_shared_note_group_scope,
@@ -105,6 +111,7 @@ def to_note_summary(
     is_shared_with_me: bool = False,
     collaborator_count: int = 0,
     last_edited_by: UserBriefOut | None = None,
+    embedding_status: Literal["indexed", "pending", "disabled"] = "disabled",
 ) -> NoteSummaryOut:
     resolved_group_id = note.group_id if group_id_override is ... else group_id_override
     return NoteSummaryOut(
@@ -122,6 +129,7 @@ def to_note_summary(
         is_shared_with_me=is_shared_with_me,
         collaborator_count=collaborator_count,
         last_edited_by=last_edited_by,
+        embedding_status=embedding_status,
         source_type=note.source_type,
         source_label=note.source_label,
         created_at=note.created_at,
@@ -139,6 +147,7 @@ def to_note_out(
     is_shared_with_me: bool = False,
     collaborator_count: int = 0,
     last_edited_by: UserBriefOut | None = None,
+    embedding_status: Literal["indexed", "pending", "disabled"] = "disabled",
 ) -> NoteOut:
     resolved_group_id = note.group_id if group_id_override is ... else group_id_override
     return NoteOut(
@@ -156,6 +165,7 @@ def to_note_out(
         is_shared_with_me=is_shared_with_me,
         collaborator_count=collaborator_count,
         last_edited_by=last_edited_by,
+        embedding_status=embedding_status,
         source_type=note.source_type,
         source_label=note.source_label,
         created_at=note.created_at,
@@ -578,6 +588,10 @@ async def list_notes_page(
     public_ids, collab_counts, briefs, roles_map, vis_group_map = await _enrich_notes_meta(
         db, tenant_id, sliced_rows, direct_roles, scope.group_roles
     )
+    own_note_ids = [n.id for n in sliced_rows if n.tenant_id == tenant_id]
+    semantic_enabled, vectorized_ids = await get_vectorized_target_ids(
+        db, tenant_id, "note", own_note_ids
+    )
     items = [
         to_note_summary(
             n,
@@ -588,6 +602,11 @@ async def list_notes_page(
             is_shared_with_me=(n.tenant_id != tenant_id),
             collaborator_count=collab_counts.get(n.id, 0),
             last_edited_by=briefs.get(n.updated_by_user_id or n.tenant_id),
+            embedding_status=(
+                "disabled"
+                if (not semantic_enabled or n.tenant_id != tenant_id)
+                else ("indexed" if n.id in vectorized_ids else "pending")
+            ),
         )
         for n in sliced_rows
     ]
@@ -638,6 +657,13 @@ async def _build_single_note_out(
         scope = await get_shared_note_group_scope(db, viewer_id)
         if note.group_id not in scope.group_roles:
             visible_gid = None
+    embedding_status: Literal["indexed", "pending", "disabled"] = "disabled"
+    if note.tenant_id == viewer_id:
+        semantic_enabled, vectorized_ids = await get_vectorized_target_ids(
+            db, viewer_id, "note", [note.id]
+        )
+        if semantic_enabled:
+            embedding_status = "indexed" if note.id in vectorized_ids else "pending"
     return to_note_out(
         note,
         is_shared=(note.id in public_ids),
@@ -647,6 +673,7 @@ async def _build_single_note_out(
         is_shared_with_me=(note.tenant_id != viewer_id),
         collaborator_count=collab_counts.get(note.id, 0),
         last_edited_by=briefs.get(note.updated_by_user_id or note.tenant_id),
+        embedding_status=embedding_status,
     )
 
 

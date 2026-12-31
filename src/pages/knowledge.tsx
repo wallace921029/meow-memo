@@ -4,23 +4,24 @@ import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { motion } from "motion/react";
 import {
+  AlertCircle,
   BookOpen,
   CheckCircle2,
   FilePenLine,
-  FileText,
   Globe,
   Layers,
-  Library,
   MoreHorizontal,
   PanelLeft,
   Pencil,
   Plus,
   RotateCw,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
+import { useAuth } from "@/context/auth-context";
 import { api, getApiError } from "@/lib/api";
 import {
   ACCEPTED_KNOWLEDGE_EXTENSIONS,
@@ -30,7 +31,7 @@ import {
   setLastKnowledgeBaseId,
 } from "@/lib/knowledge";
 import { SPRING_SNAPPY } from "@/lib/motion";
-import { formatBytes } from "@/lib/user-levels";
+import { formatBytes, getUserLevelMeta, MIB } from "@/lib/user-levels";
 import type {
   KnowledgeBase,
   KnowledgeDocument,
@@ -39,9 +40,16 @@ import type {
 } from "@/types/api";
 import { BaseDialog } from "@/components/knowledge/base-dialog";
 import { BaseSelect } from "@/components/knowledge/base-select";
+import {
+  detectKnowledgeFileKind,
+  getKnowledgeDocKind,
+  KnowledgeDocIcon,
+} from "@/components/knowledge/document-icon";
 import { DocumentMenu } from "@/components/knowledge/document-menu";
 import { DocumentStatus, isProcessing } from "@/components/knowledge/document-status";
+import { FailedReasonModal } from "@/components/knowledge/failed-reason-modal";
 import { ImportUrlSheet } from "@/components/knowledge/import-url-sheet";
+import { getListDotClass, getListDotStyle } from "@/components/todos/todo-editor";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
 import { SettingsPagination } from "@/components/settings/settings-pagination";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -85,12 +93,16 @@ interface UploadQueueItem {
 
 export default function KnowledgePage() {
   const { t } = useTranslation();
+  const { user, refreshMe } = useAuth();
   const navigate = useNavigate();
   const reader = useOutlet();
   const reading = Boolean(reader);
+  const maxFileBytes = user?.max_file_bytes ?? getUserLevelMeta(user?.level).maxFileBytes;
+  const maxFileMb = Math.round(maxFileBytes / MIB);
 
   const [bases, setBases] = useState<KnowledgeBase[] | null>(null);
   const [baseId, setBaseId] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<"all" | "failed" | "unindexed">("all");
   const [documents, setDocuments] = useState<KnowledgeDocumentPage | null>(null);
   const [page, setPage] = useState(1);
   const [query, setQuery] = useState("");
@@ -102,6 +114,8 @@ export default function KnowledgePage() {
   const [dialog, setDialog] = useState<DialogState>(null);
   const [dialogKey, setDialogKey] = useState(0);
   const [deleteTarget, setDeleteTarget] = useState<KnowledgeBase | null>(null);
+  const [failedDetailDoc, setFailedDetailDoc] = useState<KnowledgeDocument | null>(null);
+  const [retryingFailedId, setRetryingFailedId] = useState<string | null>(null);
   const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
   const [draggingFiles, setDraggingFiles] = useState(false);
 
@@ -127,6 +141,7 @@ export default function KnowledgePage() {
           api.get<KnowledgeDocumentPage>("/knowledge/documents", {
             params: {
               base_id: baseId ?? undefined,
+              status: statusFilter === "all" ? undefined : statusFilter,
               limit: PAGE_SIZE,
               offset: (page - 1) * PAGE_SIZE,
             },
@@ -142,7 +157,7 @@ export default function KnowledgePage() {
         }
       }
     },
-    [baseId, page, t],
+    [baseId, page, statusFilter, t],
   );
 
   useEffect(() => {
@@ -204,6 +219,7 @@ export default function KnowledgePage() {
     if (reading) void navigate("/knowledge");
     if (id === baseId) return;
     setBaseId(id);
+    setStatusFilter("all");
     setPage(1);
     setDocuments(null);
   };
@@ -227,7 +243,7 @@ export default function KnowledgePage() {
 
   const uploadBatch = async (picked: File[], overrideBaseId?: string | null) => {
     if (!picked.length) return;
-    const accepted = picked.filter(isSupportedKnowledgeFile);
+    const supported = picked.filter(isSupportedKnowledgeFile);
     const rejected = picked.filter((f) => !isSupportedKnowledgeFile(f));
     if (rejected.length > 0) {
       toast.add({
@@ -235,6 +251,20 @@ export default function KnowledgePage() {
         type: "error",
       });
     }
+    const accepted = supported.filter((file) => {
+      if (file.size === 0) {
+        toast.add({ title: t("files.emptyFileError"), type: "error" });
+        return false;
+      }
+      if (file.size > maxFileBytes) {
+        toast.add({
+          title: t("files.tooLargeError", { name: file.name, maxMb: maxFileMb }),
+          type: "error",
+        });
+        return false;
+      }
+      return true;
+    });
     if (!accepted.length) return;
 
     let targetBase: KnowledgeBase;
@@ -292,6 +322,7 @@ export default function KnowledgePage() {
 
     if (succeeded > 0) {
       handleDocumentsAdded(targetBase.id);
+      void refreshMe();
       if (failed === 0) {
         toast.add({
           title: t("knowledge.uploadedTo", { count: succeeded, name: targetBase.name }),
@@ -359,6 +390,19 @@ export default function KnowledgePage() {
     }
   };
 
+  const retryFailedDoc = async (doc: KnowledgeDocument) => {
+    setRetryingFailedId(doc.id);
+    try {
+      await api.post(`/knowledge/documents/${doc.id}/retry`);
+      setFailedDetailDoc(null);
+      await load();
+    } catch (err) {
+      toast.add({ title: getApiError(err), type: "error" });
+    } finally {
+      setRetryingFailedId(null);
+    }
+  };
+
   const describe = (document: KnowledgeDocument) =>
     [
       baseId ? null : document.base_name,
@@ -380,7 +424,6 @@ export default function KnowledgePage() {
     <div className="space-y-0.5">
       {[null, ...(bases ?? [])].map((base) => {
         const active = (base?.id ?? null) === baseId;
-        const Icon = base ? Library : Layers;
         return (
           <div
             key={base?.id ?? "all"}
@@ -404,7 +447,16 @@ export default function KnowledgePage() {
               onClick={() => selectBase(base?.id ?? null)}
               className="relative z-10 flex h-full min-w-0 flex-1 items-center gap-2.5 text-left"
             >
-              <Icon className={`size-3.5 shrink-0 ${active ? "text-primary" : ""}`} />
+              <span className="flex size-3.5 shrink-0 items-center justify-center">
+                {base ? (
+                  <span
+                    className={`size-2.5 rounded-full ${getListDotClass(base.color || "cyan")}`}
+                    style={getListDotStyle(base.color)}
+                  />
+                ) : (
+                  <Layers className={`size-3.5 ${active ? "text-primary" : ""}`} />
+                )}
+              </span>
               <TruncatedText
                 text={base?.name ?? t("knowledge.all")}
                 side="right"
@@ -536,6 +588,12 @@ export default function KnowledgePage() {
             className="-ml-1 flex min-w-0 items-center gap-2 rounded-xl px-2 py-1.5 text-left transition-colors active:bg-foreground/[0.06] md:hidden"
           >
             <PanelLeft className="size-4 shrink-0 text-muted-foreground" />
+            {selected && (
+              <span
+                className={`size-2.5 shrink-0 rounded-full ${getListDotClass(selected.color || "cyan")}`}
+                style={getListDotStyle(selected.color)}
+              />
+            )}
             <span className="truncate text-[15px] font-bold tracking-tight">{title}</span>
             {documents && (
               <span className="shrink-0 rounded-full bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
@@ -545,6 +603,12 @@ export default function KnowledgePage() {
           </button>
           <div className="hidden min-w-0 items-center gap-2 md:flex">
             <SidebarExpandLogoButton />
+            {selected && (
+              <span
+                className={`size-2.5 shrink-0 rounded-full ${getListDotClass(selected.color || "cyan")}`}
+                style={getListDotStyle(selected.color)}
+              />
+            )}
             <h1 className="shrink-0 truncate text-sm font-bold tracking-tight">{title}</h1>
             {documents && (
               <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
@@ -648,7 +712,10 @@ export default function KnowledgePage() {
               <div className="glass-card mb-4 divide-y divide-border/50 rounded-2xl">
                 {uploadQueue.map((item) => (
                   <div key={item.id} className="flex items-center gap-3 px-3.5 py-2.5">
-                    <FileText className="size-4 shrink-0 text-primary/80" />
+                    <KnowledgeDocIcon
+                      kind={detectKnowledgeFileKind(item.file.name, item.file.type)}
+                      size="sm"
+                    />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <span className="truncate text-xs font-medium">{item.file.name}</span>
@@ -707,26 +774,105 @@ export default function KnowledgePage() {
               </div>
             )}
 
-            {(documents?.total || query) && (
-              <div className="glass-pill mb-4 flex h-11 items-center gap-2.5 rounded-2xl px-3.5 transition-colors focus-within:border-primary/60">
-                <Search className="size-4 shrink-0 text-muted-foreground/75" />
-                <input
-                  aria-label={t("knowledge.search")}
-                  placeholder={t("knowledge.search")}
-                  value={query}
-                  maxLength={500}
-                  onChange={(e) => setQuery(e.target.value)}
-                  className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground/70"
-                />
-                {query && (
-                  <button
-                    type="button"
-                    aria-label={t("knowledge.clearSearch")}
-                    onClick={() => setQuery("")}
-                    className="grid size-6 shrink-0 place-items-center text-muted-foreground hover:text-foreground"
-                  >
-                    <X className="size-4" />
-                  </button>
+            {(documents?.total || query || statusFilter !== "all" || (documents?.failed_count ?? 0) > 0) && (
+              <div className="mb-4 space-y-2.5">
+                <div className="glass-pill flex h-11 items-center gap-2.5 rounded-2xl px-3.5 transition-colors focus-within:border-primary/60">
+                  <Search className="size-4 shrink-0 text-muted-foreground/75" />
+                  <input
+                    aria-label={t("knowledge.search")}
+                    placeholder={t("knowledge.search")}
+                    value={query}
+                    maxLength={500}
+                    onChange={(e) => setQuery(e.target.value)}
+                    className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground/70"
+                  />
+                  {query && (
+                    <button
+                      type="button"
+                      aria-label={t("knowledge.clearSearch")}
+                      onClick={() => setQuery("")}
+                      className="grid size-6 shrink-0 place-items-center text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  )}
+                </div>
+
+                {!trimmedQuery && (
+                  <div className="flex flex-wrap items-center gap-1.5 px-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStatusFilter("all");
+                        setPage(1);
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                        statusFilter === "all"
+                          ? "bg-primary text-primary-foreground shadow-2xs"
+                          : "bg-secondary/75 text-muted-foreground hover:bg-secondary hover:text-foreground"
+                      }`}
+                    >
+                      <span>{t("knowledge.filterAll")}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStatusFilter(statusFilter === "failed" ? "all" : "failed");
+                        setPage(1);
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                        statusFilter === "failed"
+                          ? "bg-destructive text-white shadow-2xs"
+                          : (documents?.failed_count ?? 0) > 0
+                            ? "bg-destructive/10 text-destructive hover:bg-destructive/15"
+                            : "bg-secondary/75 text-muted-foreground hover:bg-secondary hover:text-foreground"
+                      }`}
+                    >
+                      <AlertCircle className="size-3.5" />
+                      <span>{t("knowledge.filterFailed")}</span>
+                      {(documents?.failed_count ?? 0) > 0 && (
+                        <span
+                          className={`rounded-full px-1.5 py-0.25 text-[10.5px] tabular-nums ${
+                            statusFilter === "failed"
+                              ? "bg-white/20 text-white"
+                              : "bg-destructive/15 text-destructive"
+                          }`}
+                        >
+                          {documents?.failed_count}
+                        </span>
+                      )}
+                    </button>
+
+                    {semantic && ((documents?.unindexed_count ?? 0) > 0 || statusFilter === "unindexed") && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStatusFilter(statusFilter === "unindexed" ? "all" : "unindexed");
+                          setPage(1);
+                        }}
+                        className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                          statusFilter === "unindexed"
+                            ? "bg-amber-600 text-white shadow-2xs dark:bg-amber-500"
+                            : "bg-amber-500/12 text-amber-700 hover:bg-amber-500/18 dark:text-amber-300"
+                        }`}
+                      >
+                        <Sparkles className="size-3.5" />
+                        <span>{t("knowledge.filterUnindexed")}</span>
+                        {(documents?.unindexed_count ?? 0) > 0 && (
+                          <span
+                            className={`rounded-full px-1.5 py-0.25 text-[10.5px] tabular-nums ${
+                              statusFilter === "unindexed"
+                                ? "bg-white/20 text-white"
+                                : "bg-amber-500/20 text-amber-800 dark:text-amber-200"
+                            }`}
+                          >
+                            {documents?.unindexed_count}
+                          </span>
+                        )}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -741,6 +887,28 @@ export default function KnowledgePage() {
             ) : !documents ? (
               <div className="py-20 text-center text-xs text-muted-foreground">
                 {t("common.loading")}
+              </div>
+            ) : documents.total === 0 && statusFilter !== "all" ? (
+              <div className="mx-auto mt-8 flex max-w-sm flex-col items-center rounded-3xl border border-dashed border-border bg-secondary/40 px-6 py-10 text-center">
+                <MeowEmptyCat variant="sleeping" size={62} className="mb-3" />
+                <div className="text-sm font-semibold">
+                  {t(
+                    statusFilter === "failed"
+                      ? "knowledge.noFailedTitle"
+                      : "knowledge.noUnindexedTitle",
+                  )}
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="mt-4 rounded-xl text-xs"
+                  onClick={() => {
+                    setStatusFilter("all");
+                    setPage(1);
+                  }}
+                >
+                  {t("knowledge.showAllDocs")}
+                </Button>
               </div>
             ) : documents.total === 0 ? (
               <div className="mx-auto mt-8 flex max-w-md flex-col items-center rounded-3xl border border-dashed border-border bg-secondary/40 px-6 py-11 text-center">
@@ -784,35 +952,48 @@ export default function KnowledgePage() {
               <>
                 <ul className="glass-card divide-y divide-border/50 rounded-[18px]">
                   {documents.items.map((document) => {
-                    const Icon =
-                      document.kind === "web"
-                        ? Globe
-                        : document.kind === "text"
-                          ? FilePenLine
-                          : FileText;
-                    const readable = document.passage_count > 0;
+                    const iconKind = getKnowledgeDocKind(document);
+                    const readable =
+                      document.passage_count > 0 ||
+                      Boolean(document.file) ||
+                      Boolean(document.source_url);
                     return (
                       <li key={document.id} className="flex items-center gap-1 pr-2">
-                        <button
-                          type="button"
-                          disabled={!readable}
-                          onClick={() => void navigate(`/knowledge/${document.id}`)}
-                          className="group flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left"
+                        <div
+                          role="button"
+                          tabIndex={readable ? 0 : -1}
+                          aria-disabled={!readable}
+                          onClick={() => {
+                            if (readable) void navigate(`/knowledge/${document.id}`);
+                          }}
+                          onKeyDown={(e) => {
+                            if (readable && (e.key === "Enter" || e.key === " ")) {
+                              e.preventDefault();
+                              void navigate(`/knowledge/${document.id}`);
+                            }
+                          }}
+                          className={`group flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                            readable ? "cursor-pointer" : "cursor-default opacity-75"
+                          }`}
                         >
-                          <Icon className="size-4.5 shrink-0 text-primary/80" />
+                          <KnowledgeDocIcon kind={iconKind} />
                           <span className="min-w-0 flex-1">
-                            <span className="flex items-center gap-2">
-                              <span className="truncate text-[13.5px] font-medium group-enabled:group-hover:text-primary">
+                            <span className="flex items-center gap-1.5">
+                              <span
+                                className={`truncate text-[13.5px] font-medium ${
+                                  readable ? "group-hover:text-primary" : ""
+                                }`}
+                              >
                                 {document.title}
                               </span>
-                              <DocumentStatus document={document} semantic={semantic} />
+                              <DocumentStatus
+                                document={document}
+                                semantic={semantic}
+                                onFailedClick={() => setFailedDetailDoc(document)}
+                              />
                             </span>
-                            <span
-                              className={`mt-0.5 block text-[11px] leading-4 ${
-                                document.error ? "text-destructive" : "truncate text-muted-foreground"
-                              }`}
-                            >
-                              {document.error ?? describe(document)}
+                            <span className="mt-0.5 block truncate text-[11px] leading-4 text-muted-foreground">
+                              {describe(document)}
                             </span>
                             {document.tags.length > 0 && (
                               <span className="mt-1.5 flex flex-wrap gap-1">
@@ -827,7 +1008,7 @@ export default function KnowledgePage() {
                               </span>
                             )}
                           </span>
-                        </button>
+                        </div>
                         <DocumentMenu
                           document={document}
                           semantic={semantic}
@@ -968,6 +1149,17 @@ export default function KnowledgePage() {
           </div>
         </SheetContent>
       </Sheet>
+
+      <FailedReasonModal
+        document={failedDetailDoc}
+        retrying={Boolean(failedDetailDoc && retryingFailedId === failedDetailDoc.id)}
+        onClose={() => setFailedDetailDoc(null)}
+        onRetry={(doc) => void retryFailedDoc(doc)}
+        onOpenSource={(doc) => {
+          setFailedDetailDoc(null);
+          void navigate(`/knowledge/${doc.id}`);
+        }}
+      />
 
       <BaseDialog
         key={`base-${dialogKey}`}

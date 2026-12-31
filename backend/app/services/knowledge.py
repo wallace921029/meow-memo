@@ -12,6 +12,7 @@ import re
 from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from fastapi import HTTPException, UploadFile
 from sqlalchemy import and_, case, delete, desc, func, insert, or_, select, update
@@ -97,6 +98,7 @@ def _base_out(base: KnowledgeBase, document_count: int) -> KnowledgeBaseOut:
         id=base.id,
         name=base.name,
         description=base.description,
+        color=base.color,
         document_count=document_count,
         created_at=ensure_utc(base.created_at),
         updated_at=ensure_utc(base.updated_at),
@@ -135,7 +137,11 @@ async def create_base(
     db: AsyncSession, actor: ActorContext, data: KnowledgeBaseCreate
 ) -> KnowledgeBaseOut:
     base = KnowledgeBase(
-        id=new_uuid(), tenant_id=actor.tenant_id, name=data.name, description=data.description
+        id=new_uuid(),
+        tenant_id=actor.tenant_id,
+        name=data.name,
+        description=data.description,
+        color=data.color,
     )
     db.add(base)
     await record_audit(
@@ -153,6 +159,8 @@ async def update_base(
         base.name = data.name
     if data.description is not None:
         base.description = data.description
+    if "color" in data.model_fields_set:
+        base.color = data.color
     await record_audit(
         db, actor, "update_knowledge_base", "knowledge_base", base.id, f"更新知识库「{base.name}」"
     )
@@ -268,21 +276,22 @@ async def list_documents(
     base_id: str | None = None,
     q: str | None = None,
     tag: str | None = None,
+    status_filter: Literal["failed", "unindexed"] | None = None,
     limit: int = 20,
     offset: int = 0,
 ) -> KnowledgeDocumentPage:
     if base_id:
         await get_base(db, tenant_id, base_id)
-    stmt = (
+    base_stmt = (
         select(KnowledgeDocument, KnowledgeBase.name)
         .join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.base_id)
         .where(_live(tenant_id))
         .order_by(desc(KnowledgeDocument.created_at), KnowledgeDocument.id)
     )
     if base_id:
-        stmt = stmt.where(KnowledgeDocument.base_id == base_id)
+        base_stmt = base_stmt.where(KnowledgeDocument.base_id == base_id)
     if q and q.strip():
-        stmt = stmt.where(
+        base_stmt = base_stmt.where(
             func.lower(KnowledgeDocument.title).contains(q.strip().lower(), autoescape=True)
         )
     if tag and tag.strip():
@@ -300,7 +309,55 @@ async def list_documents(
             ).all()
             if any(t.lower() == wanted for t in tags or [])
         ]
-        stmt = stmt.where(KnowledgeDocument.id.in_(matching))
+        base_stmt = base_stmt.where(KnowledgeDocument.id.in_(matching))
+
+    failed_count = (
+        await db.scalar(
+            select(func.count()).select_from(
+                base_stmt.where(KnowledgeDocument.status == "failed").order_by(None).subquery()
+            )
+        )
+        or 0
+    )
+
+    target = await get_active_target(db, tenant_id)
+    unindexed_ids: list[str] = []
+    if target is not None:
+        ready_rows = (
+            await db.execute(
+                select(KnowledgeDocument.id, KnowledgeDocument.passage_count).where(
+                    KnowledgeDocument.id.in_(
+                        select(base_stmt.order_by(None).subquery().c.id)
+                    ),
+                    KnowledgeDocument.status == "ready",
+                    KnowledgeDocument.passage_count > 0,
+                )
+            )
+        ).all()
+        if ready_rows:
+            ready_ids = [row[0] for row in ready_rows]
+            indexed_rows = (
+                await db.execute(
+                    select(KnowledgeChunk.document_id, func.count())
+                    .where(
+                        KnowledgeChunk.document_id.in_(ready_ids),
+                        KnowledgeChunk.model_signature == target.signature,
+                        KnowledgeChunk.vector_bytes.is_not(None),
+                    )
+                    .group_by(KnowledgeChunk.document_id)
+                )
+            ).all()
+            indexed_map = {doc_id: count for doc_id, count in indexed_rows}
+            unindexed_ids = [
+                doc_id for doc_id, passage_count in ready_rows if indexed_map.get(doc_id, 0) < passage_count
+            ]
+
+    stmt = base_stmt
+    if status_filter == "failed":
+        stmt = stmt.where(KnowledgeDocument.status == "failed")
+    elif status_filter == "unindexed":
+        stmt = stmt.where(KnowledgeDocument.id.in_(unindexed_ids)) if unindexed_ids else stmt.where(KnowledgeDocument.id == "")
+
     total = await db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
     rows = (await db.execute(stmt.limit(limit).offset(offset))).all()
     items, semantic = await _documents_out(db, tenant_id, [(d, name) for d, name in rows])
@@ -311,6 +368,8 @@ async def list_documents(
         offset=offset,
         has_more=offset + len(items) < total,
         semantic=semantic,
+        failed_count=failed_count,
+        unindexed_count=len(unindexed_ids),
     )
 
 

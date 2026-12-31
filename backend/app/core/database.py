@@ -168,6 +168,12 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
                     sync_conn.execute(
                         text("ALTER TABLE notes ADD COLUMN updated_by_user_id VARCHAR(36)")
                     )
+            if "knowledge_bases" in tables:
+                cols = {c["name"] for c in inspector.get_columns("knowledge_bases")}
+                if "color" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE knowledge_bases ADD COLUMN color VARCHAR(24)")
+                    )
             if "knowledge_documents" in tables:
                 cols = {c["name"] for c in inspector.get_columns("knowledge_documents")}
                 if "source_url" not in cols:

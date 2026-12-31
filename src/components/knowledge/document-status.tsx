@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { AlertCircle } from "lucide-react";
 import type { KnowledgeDocument } from "@/types/api";
+import { EmbeddingBadge } from "@/components/ui/embedding-badge";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
 import { Spinner } from "@/components/ui/spinner";
 
@@ -14,13 +15,15 @@ export function missingVectors(document: KnowledgeDocument, semantic: boolean): 
   return document.passage_count - document.indexed_count;
 }
 
-/** Says what is unusual about a document, and nothing when it is ready. */
+/** Inline title-row status indicator: spinner while processing, unified 14px icon for failed / vectorized. */
 export function DocumentStatus({
   document,
   semantic,
+  onFailedClick,
 }: {
   document: KnowledgeDocument;
   semantic: boolean;
+  onFailedClick?: () => void;
 }) {
   const { t } = useTranslation();
   if (isProcessing(document)) {
@@ -41,23 +44,46 @@ export function DocumentStatus({
     );
   }
   if (document.status === "failed") {
+    const reason = document.error || t("knowledge.statusFailed");
+    if (onFailedClick) {
+      return (
+        <SimpleTooltip content={reason} side="top">
+          <button
+            type="button"
+            aria-label={t("knowledge.failedReasonLabel")}
+            onClick={(e) => {
+              e.stopPropagation();
+              onFailedClick();
+            }}
+            className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-destructive transition-transform hover:scale-110 active:scale-95"
+          >
+            <AlertCircle className="size-3.5" strokeWidth={2.1} />
+          </button>
+        </SimpleTooltip>
+      );
+    }
     return (
-      <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-destructive">
-        <AlertCircle className="size-3" />
-        {t("knowledge.statusFailed")}
-      </span>
+      <SimpleTooltip content={reason} side="top">
+        <span
+          role="img"
+          aria-label={t("knowledge.statusFailed")}
+          className="inline-flex size-4 shrink-0 items-center justify-center text-destructive"
+        >
+          <AlertCircle className="size-3.5" strokeWidth={2.1} />
+        </span>
+      </SimpleTooltip>
     );
   }
+  if (!semantic || document.passage_count === 0) return null;
   const missing = missingVectors(document, semantic);
-  if (missing === 0) return null;
   return (
-    <SimpleTooltip
-      content={document.index_error ?? t("knowledge.keywordsOnlyHint", { count: missing })}
-    >
-      <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
-        <AlertCircle className="size-3" />
-        {t("knowledge.keywordsOnly")}
-      </span>
-    </SimpleTooltip>
+    <EmbeddingBadge
+      status={missing === 0 ? "indexed" : "pending"}
+      hint={
+        missing === 0
+          ? t("knowledge.vectorizedHint", { count: document.indexed_count })
+          : (document.index_error ?? t("knowledge.keywordsOnlyHint", { count: missing }))
+      }
+    />
   );
 }

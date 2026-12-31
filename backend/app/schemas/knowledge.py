@@ -3,7 +3,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, field_validator
+
+from app.schemas.todos import _validate_list_color
 
 DocumentStatus = Literal["pending", "parsing", "indexing", "ready", "failed"]
 
@@ -15,17 +17,30 @@ Description = Annotated[str, StringConstraints(strip_whitespace=True, max_length
 class KnowledgeBaseCreate(BaseModel):
     name: Name
     description: Description = ""
+    color: str | None = Field(default=None, max_length=24)
+
+    @field_validator("color")
+    @classmethod
+    def _v_color(cls, v: str | None) -> str | None:
+        return _validate_list_color(v)
 
 
 class KnowledgeBaseUpdate(BaseModel):
     name: Name | None = None
     description: Description | None = None
+    color: str | None = Field(default=None, max_length=24)
+
+    @field_validator("color")
+    @classmethod
+    def _v_color(cls, v: str | None) -> str | None:
+        return _validate_list_color(v)
 
 
 class KnowledgeBaseOut(BaseModel):
     id: str
     name: str
     description: str
+    color: str | None = None
     document_count: int = 0
     created_at: datetime
     updated_at: datetime
@@ -105,6 +120,10 @@ class KnowledgeDocumentPage(BaseModel):
     offset: int
     has_more: bool
     semantic: bool = Field(description="Whether an embedding model is in use.")
+    failed_count: int = Field(default=0, description="Failed documents in the current scope.")
+    unindexed_count: int = Field(
+        default=0, description="Ready documents missing vectors for the active embedding model."
+    )
 
 
 class KnowledgePageBreak(BaseModel):

@@ -871,7 +871,7 @@ export function AppShell() {
                                 : hit.resource_type === "task"
                                   ? "bg-teal-500/12 text-teal-700 dark:text-teal-300"
                                   : hit.resource_type === "knowledge"
-                                  ? "bg-rose-500/12 text-rose-700 dark:text-rose-300"
+                                  ? "bg-cyan-500/12 text-cyan-700 dark:text-cyan-300"
                                   : hit.tier === "long"
                                     ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
                                     : hit.tier === "mid"

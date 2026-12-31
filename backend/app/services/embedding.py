@@ -15,6 +15,7 @@ import struct
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 import httpx
 from fastapi import HTTPException, status
@@ -655,6 +656,30 @@ async def delete_item_embedding(
             EmbeddingChunk.target_id == target_id,
         )
     )
+
+
+async def get_vectorized_target_ids(
+    db: AsyncSession,
+    tenant_id: str,
+    target_type: Literal["note", "memory"],
+    target_ids: list[str],
+) -> tuple[bool, set[str]]:
+    """Return `(semantic_enabled, vectorized_ids)` for the currently active embedding model."""
+    target = await get_active_target(db, tenant_id)
+    if target is None:
+        return False, set()
+    if not target_ids:
+        return True, set()
+    rows = await db.scalars(
+        select(func.distinct(EmbeddingChunk.target_id)).where(
+            EmbeddingChunk.tenant_id == tenant_id,
+            EmbeddingChunk.target_type == target_type,
+            EmbeddingChunk.target_id.in_(target_ids),
+            EmbeddingChunk.model_signature == target.signature,
+            EmbeddingChunk.source_hash != "",
+        )
+    )
+    return True, set(rows.all())
 
 
 async def _next_items(

@@ -323,7 +323,8 @@ ProjectRef = Annotated[str | None, Field(description="项目 UUID 或 Key，如 
 TaskRef = Annotated[str | None, Field(description="任务 UUID 或编号，如 MEOW-3")]
 
 
-INLINE_UPLOAD_HINT = "小文件可直接传 text 或 base64；约 3 MB 以上或本地已有的文件用 create_upload_url"
+MAX_INLINE_UPLOAD_BYTES = 10 * 1024 * 1024
+INLINE_UPLOAD_HINT = "小文件（≤ 10 MB）可直接传 text 或 base64；更大文件（按用户等级上限）或本地已有文件请用 create_upload_url"
 UPLOAD_URL_TTL = timedelta(minutes=15)
 
 
@@ -1211,10 +1212,14 @@ async def query_knowledge(
     query: Annotated[str | None, Field(description="仅 search：关键词或自然语言问题")] = None,
     base_id: Annotated[str | None, Field(description="仅该知识库（search / documents）")] = None,
     document_id: Annotated[
-        str | None, Field(description="search 时仅搜索该文档；documents 时只返回该文档；read 时必填")
+        str | None, Field(description="search 时仅搜索该文档；documents 时只返回该文档；read / text 时必填")
     ] = None,
     q: Annotated[str | None, Field(description="仅 documents：标题包含的文字")] = None,
     tag: Tag = None,
+    status: Annotated[
+        Literal["failed", "unindexed"] | None,
+        Field(description="仅 documents：按状态筛选（failed 解析失败 / unindexed 缺少向量）"),
+    ] = None,
     start: Annotated[
         int, Field(description="仅 read：从第几个片段开始，可传搜索结果的 passage_index")
     ] = 0,
@@ -1243,6 +1248,7 @@ async def query_knowledge(
                 base_id=_clean(base_id),
                 q=q,
                 tag=tag,
+                status_filter=status,
                 limit=max(1, min(limit, 100)),
                 offset=max(0, offset),
             )
@@ -1319,6 +1325,10 @@ async def manage_knowledge(
     document_id: Annotated[str | None, Field(description="文档 id，*_document 操作必填")] = None,
     name: Annotated[str | None, Field(description="知识库名称")] = None,
     description: Annotated[str | None, Field(description="知识库说明；\"\" 清空")] = None,
+    color: Annotated[
+        str | None,
+        Field(description="知识库标记颜色（create_base / update_base）：预设色名或 #RRGGBB；\"\" 清空"),
+    ] = None,
     title: Annotated[str | None, Field(description="文档标题；add_text 必填")] = None,
     tags: Tags = None,
     url: Annotated[str | None, Field(description="仅 add_url：网址")] = None,
@@ -1337,13 +1347,14 @@ async def manage_knowledge(
             data = KnowledgeBaseCreate(
                 name=_need(name, "action='create_base' 必须提供 name"),
                 description=description or "",
+                color=color,
             )
             return _dump(await knowledge_service.create_base(db, actor, data))
 
         if action in ("add_text", "add_url", "upload", "create_upload_url", "update_base", "delete_base", "restore_base"):
             base_ref = _need(base_id, f"action='{action}' 必须提供 base_id")
             if action == "update_base":
-                changes = KnowledgeBaseUpdate(**_given(name=name, description=description))
+                changes = KnowledgeBaseUpdate(**_given(name=name, description=description, color=color))
                 return _dump(await knowledge_service.update_base(db, actor, base_ref, changes))
             if action == "delete_base":
                 await knowledge_service.delete_base(db, actor, base_ref)
@@ -1707,14 +1718,24 @@ def _decode_upload(text: str | None, base64: str | None) -> bytes:
     if (text is None) == (base64 is None):
         raise ToolError("text 与 base64 必须且只能提供一个")
     if text is not None:
-        return text.encode("utf-8")
-    encoded = "".join((base64 or "").split())
-    if encoded.startswith("data:"):
-        encoded = encoded.partition(",")[2]
-    try:
-        return b64decode(encoded, validate=True)
-    except ValueError as exc:
-        raise ToolError("base64 内容无效") from exc
+        raw = text.encode("utf-8")
+    else:
+        encoded = "".join((base64 or "").split())
+        if encoded.startswith("data:"):
+            encoded = encoded.partition(",")[2]
+        if len(encoded) > (MAX_INLINE_UPLOAD_BYTES * 4 // 3) + 16:
+            raise ToolError(
+                f"内联上传单次不能超过 {MAX_INLINE_UPLOAD_BYTES // 1024 // 1024} MB，更大文件（按账户等级上限）请改用 create_upload_url 获取直传链接"
+            )
+        try:
+            raw = b64decode(encoded, validate=True)
+        except ValueError as exc:
+            raise ToolError("base64 内容无效") from exc
+    if len(raw) > MAX_INLINE_UPLOAD_BYTES:
+        raise ToolError(
+            f"内联上传单次不能超过 {MAX_INLINE_UPLOAD_BYTES // 1024 // 1024} MB，更大文件（按账户等级上限）请改用 create_upload_url 获取直传链接"
+        )
+    return raw
 
 
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)

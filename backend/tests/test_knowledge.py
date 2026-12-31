@@ -654,3 +654,112 @@ async def test_text_documents_can_be_read_and_edited(client):
         )
     ).status_code == 400
 
+
+async def test_knowledge_status_filter_and_item_embedding_status(client, monkeypatch):
+    headers, _ = await register_and_headers(client, "admin", "admin@example.com")
+    base_id = await _base(client, headers, "状态筛选测试")
+
+    # Before enabling an embedding model: notes and memories report embedding_status="disabled"
+    note_resp = await client.post(
+        f"{V1}/notes", json={"title": "未开向量笔记", "content": "内容正文"}, headers=headers
+    )
+    assert note_resp.status_code == 201 and note_resp.json()["embedding_status"] == "disabled"
+    mem_resp = await client.post(
+        f"{V1}/memories", json={"tier": "short", "content": "一条测试记忆"}, headers=headers
+    )
+    assert mem_resp.status_code == 201 and mem_resp.json()["embedding_status"] == "disabled"
+
+    # Enable embedding model
+    await _use_model(client, headers, monkeypatch)
+
+    # Existing note/memory without vectors report "pending"; newly created ones report "indexed"
+    assert (
+        await client.get(f"{V1}/notes/{note_resp.json()['id']}", headers=headers)
+    ).json()["embedding_status"] == "pending"
+    assert (
+        await client.get(f"{V1}/memories/{mem_resp.json()['id']}", headers=headers)
+    ).json()["embedding_status"] == "pending"
+
+    new_note = await client.post(
+        f"{V1}/notes", json={"title": "已向量化笔记", "content": "新写的内容"}, headers=headers
+    )
+    assert new_note.status_code == 201 and new_note.json()["embedding_status"] == "indexed"
+    new_mem = await client.post(
+        f"{V1}/memories", json={"tier": "long", "content": "新的长期记忆"}, headers=headers
+    )
+    assert new_mem.status_code == 201 and new_mem.json()["embedding_status"] == "indexed"
+
+    # Knowledge documents: one readable, one failed (blank PDF)
+    await _text(client, headers, base_id, "正常文档", "这是一段正常文本")
+    bad_upload = await _upload(client, headers, base_id, "empty.txt", b"   ")
+    assert bad_upload.status_code == 201
+    await _work()
+
+    all_page = (await client.get(f"{URL}/documents", headers=headers)).json()
+    assert all_page["total"] == 2
+    assert all_page["failed_count"] == 1
+    assert all_page["unindexed_count"] == 0
+
+    failed_page = (
+        await client.get(f"{URL}/documents", params={"status": "failed"}, headers=headers)
+    ).json()
+    assert failed_page["total"] == 1
+    assert failed_page["failed_count"] == 1
+    assert failed_page["items"][0]["status"] == "failed"
+
+
+async def test_knowledge_base_color_rest_and_mcp(client):
+    headers, _ = await register_and_headers(client, "admin", "admin@example.com")
+
+    # REST create with preset color, update to custom hex, clear color, reject invalid color
+    created = await client.post(
+        f"{URL}/bases",
+        json={"name": "研发手册", "description": "技术文档", "color": "cyan"},
+        headers=headers,
+    )
+    assert created.status_code == 201, created.text
+    base_id = created.json()["id"]
+    assert created.json()["color"] == "cyan"
+
+    updated = await client.patch(
+        f"{URL}/bases/{base_id}", json={"color": "#14B8A6"}, headers=headers
+    )
+    assert updated.status_code == 200 and updated.json()["color"] == "#14b8a6"
+
+    cleared = await client.patch(f"{URL}/bases/{base_id}", json={"color": ""}, headers=headers)
+    assert cleared.status_code == 200 and cleared.json()["color"] is None
+
+    invalid = await client.post(
+        f"{URL}/bases", json={"name": "坏颜色", "color": "rainbow"}, headers=headers
+    )
+    assert invalid.status_code == 422
+
+    # MCP create_base / update_base / query_knowledge(view="bases") with color
+    key = await _key(client, headers, ["knowledge:read", "knowledge:write"])
+    mcp_base = await _ok(
+        client,
+        key,
+        "manage_knowledge",
+        action="create_base",
+        name="MCP 资料库",
+        description="由 AI 创建",
+        color="indigo",
+    )
+    assert mcp_base["color"] == "indigo"
+
+    mcp_updated = await _ok(
+        client,
+        key,
+        "manage_knowledge",
+        action="update_base",
+        base_id=mcp_base["id"],
+        color="#3b82f6",
+    )
+    assert mcp_updated["color"] == "#3b82f6"
+
+    listed = await _ok(client, key, "query_knowledge", view="bases")
+    by_id = {b["id"]: b for b in listed["items"]}
+    assert by_id[mcp_base["id"]]["color"] == "#3b82f6"
+
+
+

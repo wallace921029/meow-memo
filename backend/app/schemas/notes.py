@@ -80,6 +80,7 @@ class NoteSummaryOut(BaseModel):
     is_shared_with_me: bool = False
     collaborator_count: int = 0
     last_edited_by: UserBriefOut | None = None
+    embedding_status: Literal["indexed", "pending", "disabled"] = "disabled"
     source_type: str
     source_label: str | None
     created_at: datetime
@@ -101,6 +102,7 @@ class NoteOut(BaseModel):
     is_shared_with_me: bool = False
     collaborator_count: int = 0
     last_edited_by: UserBriefOut | None = None
+    embedding_status: Literal["indexed", "pending", "disabled"] = "disabled"
     source_type: str
     source_label: str | None
     created_at: datetime

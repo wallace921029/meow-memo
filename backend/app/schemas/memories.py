@@ -63,6 +63,7 @@ class MemoryOut(BaseModel):
     expires_at: datetime | None
     linked_note_id: str | None
     promoted_from_ids: list[str]
+    embedding_status: Literal["indexed", "pending", "disabled"] = "disabled"
     source_type: str
     source_label: str | None
     access_count: int

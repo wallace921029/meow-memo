@@ -5,15 +5,22 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_actor
 from app.core.database import get_db
+from app.models.models import User
 from app.schemas.notes import NoteCreate, NoteOut, NoteSummaryOut, NoteTreeOut, NoteUpdate
 from app.services import notes as notes_service
 from app.services.audit import ActorContext
+from app.services.friends import resolve_note_group_access
+from app.services.storage import get_level_spec
 
 router = APIRouter(prefix="/notes", tags=["notes"])
+
+MAX_IMPORT_FILES_PER_BATCH = 50
+_IMPORT_CHUNK_SIZE = 64 * 1024
 
 
 @router.get("", response_model=list[NoteSummaryOut])
@@ -57,6 +64,20 @@ async def import_notes(
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> list[NoteOut]:
+    if len(files) > MAX_IMPORT_FILES_PER_BATCH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"单次最多导入 {MAX_IMPORT_FILES_PER_BATCH} 个文件",
+        )
+    owner_tenant_id = actor.tenant_id
+    if group_id:
+        group, _, _ = await resolve_note_group_access(db, actor.tenant_id, group_id)
+        owner_tenant_id = group.tenant_id
+    owner_level = (
+        await db.execute(select(User.level).where(User.id == owner_tenant_id))
+    ).scalar_one_or_none()
+    owner_spec = get_level_spec(owner_level)
+
     created: list[NoteOut] = []
     for upload in files:
         filename = upload.filename or "untitled.md"
@@ -65,7 +86,25 @@ async def import_notes(
             raise HTTPException(
                 status_code=400, detail=f"仅支持导入 .md 或 .txt 文件（不支持 {filename}）"
             )
-        raw = await upload.read()
+        if upload.size is not None and upload.size > owner_spec.max_file_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"单个文件超过当前等级上限（Lv.{owner_spec.level} {owner_spec.name_zh} 单文件上限 {owner_spec.max_file_mb} MB）",
+            )
+        chunks: list[bytes] = []
+        total_size = 0
+        while True:
+            chunk = await upload.read(_IMPORT_CHUNK_SIZE)
+            if not chunk:
+                break
+            total_size += len(chunk)
+            if total_size > owner_spec.max_file_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"单个文件超过当前等级上限（Lv.{owner_spec.level} {owner_spec.name_zh} 单文件上限 {owner_spec.max_file_mb} MB）",
+                )
+            chunks.append(chunk)
+        raw = b"".join(chunks)
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:

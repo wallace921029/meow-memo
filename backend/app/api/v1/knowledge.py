@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -77,11 +77,22 @@ async def list_documents(
     base_id: str | None = None,
     q: str | None = None,
     tag: str | None = None,
+    status_filter: Annotated[
+        Literal["failed", "unindexed"] | None,
+        Query(alias="status"),
+    ] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> KnowledgeDocumentPage:
     return await knowledge_service.list_documents(
-        db, actor.tenant_id, base_id=base_id, q=q, tag=tag, limit=limit, offset=offset
+        db,
+        actor.tenant_id,
+        base_id=base_id,
+        q=q,
+        tag=tag,
+        status_filter=status_filter,
+        limit=limit,
+        offset=offset,
     )
 
 

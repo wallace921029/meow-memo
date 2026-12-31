@@ -217,6 +217,8 @@ export interface NoteGroup {
 
 export type NoteType = "md" | "txt";
 
+export type EmbeddingItemStatus = "indexed" | "pending" | "disabled";
+
 export interface NoteSummary {
   id: string;
   group_id: string | null;
@@ -232,6 +234,7 @@ export interface NoteSummary {
   is_shared_with_me?: boolean;
   collaborator_count?: number;
   last_edited_by?: UserBrief | null;
+  embedding_status?: EmbeddingItemStatus;
   source_type: string;
   source_label: string | null;
   created_at: string;
@@ -344,6 +347,7 @@ export interface Memory {
   expires_at: string | null;
   linked_note_id: string | null;
   promoted_from_ids: string[];
+  embedding_status?: EmbeddingItemStatus;
   source_type: string;
   source_label: string | null;
   access_count: number;
@@ -694,6 +698,7 @@ export interface KnowledgeBase {
   id: string;
   name: string;
   description: string;
+  color?: string | null;
   document_count: number;
   created_at: string;
   updated_at: string;
@@ -745,6 +750,8 @@ export interface KnowledgeDocumentPage {
   offset: number;
   has_more: boolean;
   semantic: boolean;
+  failed_count?: number;
+  unindexed_count?: number;
 }
 
 export interface KnowledgePassage {

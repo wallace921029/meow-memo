@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from typing import Literal
 
 from fastapi import HTTPException, status
 from sqlalchemy import desc, func, or_, select
@@ -18,7 +19,11 @@ from app.schemas.memories import (
     MemoryUpdate,
 )
 from app.services.audit import ActorContext, record_audit
-from app.services.embedding import build_memory_texts, sync_item_embedding
+from app.services.embedding import (
+    build_memory_texts,
+    get_vectorized_target_ids,
+    sync_item_embedding,
+)
 from app.services.notes import normalize_tags
 from app.services.storage import check_storage_quota, text_bytes
 
@@ -31,7 +36,24 @@ def is_memory_expired(memory: Memory, now: datetime | None = None) -> bool:
     return exp <= ref
 
 
-def to_memory_out(memory: Memory, now: datetime | None = None) -> MemoryOut:
+def _resolve_memory_embedding_status(
+    memory: Memory,
+    semantic_enabled: bool,
+    vectorized_ids: set[str],
+) -> Literal["indexed", "pending", "disabled"]:
+    if not semantic_enabled:
+        return "disabled"
+    if memory.id in vectorized_ids:
+        return "indexed"
+    return "pending" if memory.status == "active" else "disabled"
+
+
+def to_memory_out(
+    memory: Memory,
+    now: datetime | None = None,
+    *,
+    embedding_status: Literal["indexed", "pending", "disabled"] = "disabled",
+) -> MemoryOut:
     return MemoryOut(
         id=memory.id,
         tier=memory.tier,  # type: ignore[arg-type]
@@ -44,6 +66,7 @@ def to_memory_out(memory: Memory, now: datetime | None = None) -> MemoryOut:
         expires_at=ensure_utc(memory.expires_at),
         linked_note_id=memory.linked_note_id,
         promoted_from_ids=list(memory.promoted_from_ids or []),
+        embedding_status=embedding_status,
         source_type=memory.source_type,
         source_label=memory.source_label,
         access_count=memory.access_count,
@@ -130,7 +153,19 @@ async def list_memories_page(
             select(Memory).where(*conditions).order_by(*order_by).limit(limit).offset(offset)
         )
         sliced = list(rows_res.scalars().all())
-        items = [to_memory_out(m, now) for m in sliced]
+        semantic_enabled, vectorized_ids = await get_vectorized_target_ids(
+            db, tenant_id, "memory", [m.id for m in sliced]
+        )
+        items = [
+            to_memory_out(
+                m,
+                now,
+                embedding_status=_resolve_memory_embedding_status(
+                    m, semantic_enabled, vectorized_ids
+                ),
+            )
+            for m in sliced
+        ]
         return MemoryPageOut(
             items=items,
             total=total,
@@ -158,7 +193,17 @@ async def list_memories_page(
 
     total = len(filtered)
     sliced = filtered[offset : offset + limit]
-    items = [to_memory_out(m, now) for m in sliced]
+    semantic_enabled, vectorized_ids = await get_vectorized_target_ids(
+        db, tenant_id, "memory", [m.id for m in sliced]
+    )
+    items = [
+        to_memory_out(
+            m,
+            now,
+            embedding_status=_resolve_memory_embedding_status(m, semantic_enabled, vectorized_ids),
+        )
+        for m in sliced
+    ]
     return MemoryPageOut(
         items=items,
         total=total,
@@ -206,7 +251,13 @@ async def get_memory(db: AsyncSession, tenant_id: str, memory_id: str) -> Memory
     mem = res.scalar_one_or_none()
     if mem is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="记忆不存在")
-    return to_memory_out(mem)
+    semantic_enabled, vectorized_ids = await get_vectorized_target_ids(
+        db, tenant_id, "memory", [mem.id]
+    )
+    return to_memory_out(
+        mem,
+        embedding_status=_resolve_memory_embedding_status(mem, semantic_enabled, vectorized_ids),
+    )
 
 
 async def create_memory(db: AsyncSession, actor: ActorContext, data: MemoryCreate) -> MemoryOut:
@@ -243,7 +294,13 @@ async def create_memory(db: AsyncSession, actor: ActorContext, data: MemoryCreat
     await db.refresh(mem)
 
     await sync_item_embedding(db, actor.tenant_id, "memory", mem.id, build_memory_texts(mem))
-    return to_memory_out(mem)
+    semantic_enabled, vectorized_ids = await get_vectorized_target_ids(
+        db, actor.tenant_id, "memory", [mem.id]
+    )
+    return to_memory_out(
+        mem,
+        embedding_status=_resolve_memory_embedding_status(mem, semantic_enabled, vectorized_ids),
+    )
 
 
 async def update_memory(
@@ -305,7 +362,13 @@ async def update_memory(
 
     if mem.status == "active":
         await sync_item_embedding(db, actor.tenant_id, "memory", mem.id, build_memory_texts(mem))
-    return to_memory_out(mem)
+    semantic_enabled, vectorized_ids = await get_vectorized_target_ids(
+        db, actor.tenant_id, "memory", [mem.id]
+    )
+    return to_memory_out(
+        mem,
+        embedding_status=_resolve_memory_embedding_status(mem, semantic_enabled, vectorized_ids),
+    )
 
 
 async def promote_memories(
@@ -388,9 +451,26 @@ async def promote_memories(
     await sync_item_embedding(
         db, actor.tenant_id, "memory", promoted.id, build_memory_texts(promoted)
     )
+    all_ids = [promoted.id, *[s.id for s in sources]]
+    semantic_enabled, vectorized_ids = await get_vectorized_target_ids(
+        db, actor.tenant_id, "memory", all_ids
+    )
     return MemoryPromoteResponse(
-        promoted_memory=to_memory_out(promoted),
-        source_memories=[to_memory_out(s) for s in sources],
+        promoted_memory=to_memory_out(
+            promoted,
+            embedding_status=_resolve_memory_embedding_status(
+                promoted, semantic_enabled, vectorized_ids
+            ),
+        ),
+        source_memories=[
+            to_memory_out(
+                s,
+                embedding_status=_resolve_memory_embedding_status(
+                    s, semantic_enabled, vectorized_ids
+                ),
+            )
+            for s in sources
+        ],
     )
 
 
