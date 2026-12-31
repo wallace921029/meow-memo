@@ -53,7 +53,9 @@ export default function AuthPage() {
   const [regPassword, setRegPassword] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [registration, setRegistration] = useState<RegistrationStatus | null>(null);
-  const requiresInviteCode = registration?.requires_invite_code ?? true;
+  const [unreachable, setUnreachable] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const requiresInviteCode = registration?.requires_invite_code === true;
   const isFirstUser = registration?.has_users === false;
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,15 +64,25 @@ export default function AuthPage() {
     () =>
       api
         .get<RegistrationStatus>("/auth/registration-status")
-        .then((res) => setRegistration(res.data))
-        // Unknown: keep asking for an invite code, the server has the last word.
-        .catch(() => undefined),
+        .then((res) => {
+          setRegistration(res.data);
+          setUnreachable(false);
+        })
+        // A proxy in front of a stopped backend answers with a 5xx, so any failure counts.
+        .catch(() => setUnreachable(true)),
     [],
   );
 
   useEffect(() => {
     void loadRegistration();
   }, [loadRegistration]);
+
+  const handleRetry = async () => {
+    setError(null);
+    setRetrying(true);
+    await loadRegistration();
+    setRetrying(false);
+  };
 
   if (user) {
     return <Navigate to={destination} replace />;
@@ -85,6 +97,8 @@ export default function AuthPage() {
       navigate(destination, { replace: true });
     } catch (err) {
       setError(getApiError(err, t("auth.loginFailed")));
+      // Tells a stopped server apart from a rejected sign-in.
+      void loadRegistration();
     } finally {
       setSubmitting(false);
     }
@@ -208,7 +222,26 @@ export default function AuthPage() {
             </TabsTrigger>
           </TabsList>
 
-          {error && (
+          {unreachable && (
+            <Alert variant="destructive" className="mb-4 rounded-xl border-destructive/25 bg-destructive/8">
+              <AlertCircle className="size-4" />
+              <AlertDescription className="text-xs">
+                <p>{t("auth.serverUnreachable")}</p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="mt-2"
+                  disabled={retrying}
+                  onClick={() => void handleRetry()}
+                >
+                  {retrying ? t("auth.serverRetrying") : t("auth.serverRetry")}
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {error && !unreachable && (
             <Alert variant="destructive" className="mb-4 rounded-xl border-destructive/25 bg-destructive/8">
               <AlertCircle className="size-4" />
               <AlertDescription className="text-xs">{error}</AlertDescription>
@@ -317,7 +350,7 @@ export default function AuthPage() {
               <Button
                 type="submit"
                 className="mt-1 h-10 w-full rounded-xl text-sm font-medium"
-                disabled={submitting}
+                disabled={submitting || registration === null}
               >
                 {submitting
                   ? t("auth.registerSubmitting")
