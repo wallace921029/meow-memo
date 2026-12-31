@@ -4,7 +4,12 @@ import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown"
 import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import { NoteLinksPanel } from "@/components/wiki/note-links-panel";
-import { preprocessWikilinks, WIKI_KB_SCHEME, WIKI_NOTE_SCHEME } from "@/lib/wikilinks";
+import {
+  preprocessWikilinks,
+  WIKI_KB_SCHEME,
+  WIKI_NOTE_SCHEME,
+  wikilinkUrlTransform,
+} from "@/lib/wikilinks";
 import type { NoteLinksResponse, NoteSummary } from "@/types/api";
 
 export type NotePreviewActions = {
@@ -149,7 +154,11 @@ const PreviewContent = memo(function PreviewContent({
   return (
     <>
       {body.trim() ? (
-        <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          urlTransform={wikilinkUrlTransform}
+          components={components}
+        >
           {preprocessWikilinks(body)}
         </ReactMarkdown>
       ) : (

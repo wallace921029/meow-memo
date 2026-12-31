@@ -1,5 +1,14 @@
+import { defaultUrlTransform } from "react-markdown";
+
 export const WIKI_NOTE_SCHEME = "meow-wiki-note:";
 export const WIKI_KB_SCHEME = "meow-wiki-kb:";
+
+/** For `ReactMarkdown`, which otherwise empties addresses with a scheme it does not know. */
+export function wikilinkUrlTransform(url: string): string {
+  return url.startsWith(WIKI_NOTE_SCHEME) || url.startsWith(WIKI_KB_SCHEME)
+    ? url
+    : defaultUrlTransform(url);
+}
 
 const FENCED_OR_INLINE_CODE = /(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g;
 const WIKILINK_PATTERN = /\[\[([^[\]\n]{1,260})\]\]/g;
