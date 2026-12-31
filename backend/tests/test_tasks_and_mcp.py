@@ -47,7 +47,7 @@ async def test_tasks_projects_swimlanes_move_subtasks_search_trash_and_isolation
     # 1. Create Jira-style project (auto-creates 4 default swimlanes)
     proj_resp = await client.post(
         "/api/v1/task-projects",
-        json={"name": "Meow Core", "key": "MEOW", "color": "violet"},
+        json={"name": "Meow Core", "template": "software", "key": "MEOW", "color": "violet"},
         headers=headers_a,
     )
     assert proj_resp.status_code == 201, proj_resp.text
@@ -288,7 +288,7 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
         )
     )
     todo_col = proj["columns"][0]["id"]
-    done_col = proj["columns"][3]["id"]
+    done_col = proj["columns"][-1]["id"]
 
     task = _tool_json(
         await _mcp_rpc(

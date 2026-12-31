@@ -1,3 +1,4 @@
+import { NotePlans } from "@/components/notes/note-plans";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -1324,6 +1325,7 @@ export default function NotesPage() {
               actions={headerActions}
             />
 
+            {activeNote && <NotePlans key={activeNote.id} noteId={activeNote.id} title={title || derivedTitle || activeNote.title} body={editorBody} input={bodyInput} preview={previewContainerRef} />}
             {/* Generous Left-Aligned Meta Properties Strip (0px when collapsed) */}
             <AnimatePresence initial={false}>
               {metaExpanded && (

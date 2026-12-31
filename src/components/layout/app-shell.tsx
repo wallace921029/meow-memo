@@ -847,9 +847,7 @@ export function AppShell() {
                             : hit.resource_type === "todo"
                               ? t("shell.hitTodo")
                               : hit.resource_type === "task"
-                                ? hit.issue_key
-                                  ? `${t("shell.hitTask")} · ${hit.issue_key}`
-                                  : t("shell.hitTask")
+                                ? t("shell.hitTask")
                                 : hit.resource_type === "knowledge"
                                 ? `${t("shell.hitKnowledge")} · ${hit.base_name}`
                                 : hit.tier === "long"

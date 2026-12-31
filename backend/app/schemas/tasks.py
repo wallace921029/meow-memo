@@ -17,18 +17,73 @@ TaskSubtaskPriority = Literal["low", "medium", "high"]
 
 _PROJECT_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{1,9}$")
 
-DEFAULT_TASK_COLUMNS: tuple[dict[str, str | int | None], ...] = (
-    {"name": "待规划", "category": "todo", "color": "slate", "sort_order": 0},
-    {"name": "进行中", "category": "in_progress", "color": "sky", "sort_order": 1},
-    {"name": "评审中", "category": "in_progress", "color": "violet", "sort_order": 2},
-    {"name": "已完成", "category": "done", "color": "emerald", "sort_order": 3},
-)
+PlanTemplate = Literal[
+    "general", "travel", "reading", "study", "home", "writing", "shopping", "software"
+]
+PlanCover = Literal["sky", "forest", "sunset", "lavender"]
+PlanLocale = Literal["zh-CN", "en"]
+
+# Only the first and last stages carry special semantics. Names are editable after creation.
+PLAN_TEMPLATES = {
+    "general": ("📋", "通用计划", "General", "待开始/进行中/已完成", "To do/In progress/Done"),
+    "travel": ("✈️", "旅行", "Travel", "待安排/预订中/已准备/已完成", "To plan/Booking/Ready/Done"),
+    "reading": ("📖", "阅读", "Reading", "想读/阅读中/已读完", "To read/Reading/Finished"),
+    "study": (
+        "🎓",
+        "学习",
+        "Study",
+        "待学习/学习中/待复习/已掌握",
+        "To learn/Learning/To review/Mastered",
+    ),
+    "home": (
+        "🏠",
+        "装修",
+        "Renovation",
+        "待确定/准备中/施工中/已验收",
+        "Considering/Preparing/Building/Accepted",
+    ),
+    "writing": ("✍️", "创作", "Writing", "灵感/草稿/修改中/已发布", "Ideas/Draft/Editing/Published"),
+    "shopping": (
+        "🛍️",
+        "购物",
+        "Shopping",
+        "心愿单/对比中/已购买/已收到",
+        "Wishlist/Comparing/Purchased/Received",
+    ),
+    "software": (
+        "💻",
+        "软件开发",
+        "Software",
+        "待规划/进行中/评审中/已完成",
+        "Backlog/In progress/In review/Done",
+    ),
+}
+
+
+def plan_templates(locale: PlanLocale = "zh-CN") -> list[dict]:
+    result = []
+    for key, (icon, zh, en, stages, english) in PLAN_TEMPLATES.items():
+        names = (english if locale == "en" else stages).split("/")
+        columns = []
+        for i, name in enumerate(names):
+            last = i == len(names) - 1
+            columns.append(
+                {
+                    "name": name,
+                    "category": "todo" if i == 0 else "done" if last else "in_progress",
+                    "color": "emerald" if last else ("slate", "sky", "violet")[i],
+                }
+            )
+        result.append(
+            {"id": key, "name": en if locale == "en" else zh, "icon": icon, "columns": columns}
+        )
+    return result
 
 
 def _clean_project_key(value: str) -> str:
     cleaned = value.strip().upper()
     if not _PROJECT_KEY_RE.match(cleaned):
-        raise ValueError("项目标识 Key 须为 2~10 位大写字母或数字，且以字母开头（例如 MEOW、OPS）")
+        raise ValueError("计划标识 Key 须为 2~10 位大写字母或数字，且以字母开头（例如 MEOW、OPS）")
     return cleaned
 
 
@@ -42,7 +97,7 @@ class TaskColumnInput(BaseModel):
     @field_validator("name")
     @classmethod
     def _v_name(cls, v: str) -> str:
-        return _clean_non_empty(v, "泳道名称")
+        return _clean_non_empty(v, "阶段名称")
 
     @field_validator("color")
     @classmethod
@@ -60,7 +115,7 @@ class TaskColumnUpdate(BaseModel):
     @field_validator("name")
     @classmethod
     def _v_name(cls, v: str | None) -> str | None:
-        return _clean_non_empty(v, "泳道名称") if v is not None else None
+        return _clean_non_empty(v, "阶段名称") if v is not None else None
 
     @field_validator("color")
     @classmethod
@@ -85,7 +140,15 @@ class TaskColumnOut(BaseModel):
     updated_at: datetime
 
 
-class TaskProjectCreate(BaseModel):
+class PlanDetails(BaseModel):
+    icon: str | None = Field(default=None, max_length=32)
+    cover: PlanCover | None = None
+    linked_note_id: str | None = Field(default=None, min_length=1, max_length=36)
+
+
+class TaskProjectCreate(PlanDetails):
+    template: PlanTemplate = "general"
+    locale: PlanLocale = "zh-CN"
     name: str = Field(min_length=1, max_length=120)
     key: str | None = Field(default=None, min_length=2, max_length=10)
     description: str = ""
@@ -97,7 +160,7 @@ class TaskProjectCreate(BaseModel):
     @field_validator("name")
     @classmethod
     def _v_name(cls, v: str) -> str:
-        return _clean_non_empty(v, "项目名称")
+        return _clean_non_empty(v, "计划名称")
 
     @field_validator("key")
     @classmethod
@@ -112,7 +175,8 @@ class TaskProjectCreate(BaseModel):
         return _validate_list_color(v)
 
 
-class TaskProjectUpdate(BaseModel):
+class TaskProjectUpdate(PlanDetails):
+    archived: bool | None = None
     name: str | None = Field(default=None, min_length=1, max_length=120)
     key: str | None = Field(default=None, min_length=2, max_length=10)
     description: str | None = None
@@ -122,7 +186,7 @@ class TaskProjectUpdate(BaseModel):
     @field_validator("name")
     @classmethod
     def _v_name(cls, v: str | None) -> str | None:
-        return _clean_non_empty(v, "项目名称") if v is not None else None
+        return _clean_non_empty(v, "计划名称") if v is not None else None
 
     @field_validator("key")
     @classmethod
@@ -137,7 +201,8 @@ class TaskProjectUpdate(BaseModel):
         return _validate_list_color(v)
 
 
-class TaskProjectOut(BaseModel):
+class TaskProjectOut(PlanDetails):
+    archived_at: datetime | None = None
     id: str
     key: str
     name: str
@@ -287,8 +352,30 @@ class TaskPageOut(BaseModel):
     has_more: bool
 
 
+class PlanSuggestionRequest(BaseModel):
+    source: str = Field(min_length=1, max_length=40000)
+    locale: PlanLocale = "zh-CN"
+
+
+class PlanSuggestion(BaseModel):
+    summary: str = Field(max_length=2000)
+    tasks: list[str] = Field(max_length=30)
+
+    @field_validator("tasks")
+    @classmethod
+    def validate_tasks(cls, tasks: list[str]) -> list[str]:
+        if any(not title.strip() or len(title) > 255 for title in tasks):
+            raise ValueError("无效的任务名称")
+        return list(dict.fromkeys(title.strip() for title in tasks))
+
+
 __all__ = [
-    "DEFAULT_TASK_COLUMNS",
+    "plan_templates",
+    "PlanLocale",
+    "PlanCover",
+    "PlanTemplate",
+    "PlanSuggestionRequest",
+    "PlanSuggestion",
     "TODO_LIST_COLOR_PRESETS",
     "TaskBoardLaneOut",
     "TaskBoardOut",

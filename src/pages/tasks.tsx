@@ -1,3 +1,6 @@
+import { covers } from "@/components/tasks/plan-covers";
+import { PlanAgenda, PlanHeader, type PlanView } from "@/components/tasks/plan-views";
+import { LinkedNotePicker } from "@/components/memories/linked-note-picker";
 import {
   useCallback,
   useEffect,
@@ -21,7 +24,6 @@ import {
   ChevronDown,
   ChevronRight,
   FileText,
-  FolderKanban,
   ListChecks,
   MoreHorizontal,
   PanelLeft,
@@ -39,6 +41,8 @@ import type {
   TaskBoard,
   TaskColumn,
   TaskColumnCategory,
+  PlanCover,
+  PlanTemplate,
   TaskIssueType,
   TaskItem,
   TaskPriority,
@@ -49,6 +53,7 @@ import { CollaboratorsDialog } from "@/components/collaboration/collaborators-di
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
 import {
+
   TASK_ISSUE_TYPE_META,
   TASK_PRIORITY_META,
   TaskEditor,
@@ -109,7 +114,8 @@ function readSavedProjectId(): string | null {
 }
 
 export default function TasksPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = i18n.language.startsWith("en") ? "en" : "zh-CN";
   const navigate = useNavigate();
   const isMobile = useIsMobile();
   const editorPage = useOutlet();
@@ -127,6 +133,19 @@ export default function TasksPage() {
   const [loadingBoard, setLoadingBoard] = useState(false);
 
   // Filters
+  const [editingProject, setEditingProject] = useState<TaskProject | null>(null);
+  const [view, setView] = useState<PlanView>("board");
+  const [templates, setTemplates] = useState<PlanTemplate[]>([]);
+  const [template, setTemplate] = useState("general");
+  const [customStages, setCustomStages] = useState("");
+  const [icon, setIcon] = useState("");
+  const [cover, setCover] = useState<PlanCover | null>(null);
+  const [noteId, setNoteId] = useState("");
+  const [archived, setArchived] = useState(false);
+  const [savingProject, setSavingProject] = useState(false);
+  const stageNames = customStages.split("\n").map(v => v.trim()).filter(Boolean);
+  const customInvalid = !editingProject && template === "custom" &&
+    (stageNames.length < 2 || new Set(stageNames).size !== stageNames.length || stageNames.some(name => name.length > 80));
   const [typeFilter, setTypeFilter] = useState<"all" | TaskIssueType>("all");
   const [priorityFilter, setPriorityFilter] = useState<"all" | TaskPriority>("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -156,7 +175,6 @@ export default function TasksPage() {
 
   // Project Dialog
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
-  const [editingProject, setEditingProject] = useState<TaskProject | null>(null);
   const [projName, setProjName] = useState("");
   const [projKey, setProjKey] = useState("");
   const [projDesc, setProjDesc] = useState("");
@@ -192,7 +210,7 @@ export default function TasksPage() {
           return requestedProjectId;
         }
         if (prev && res.data.some((p) => p.id === prev)) return prev;
-        return res.data[0]?.id ?? null;
+        return res.data.find(p => !p.archived_at)?.id ?? res.data[0]?.id ?? null;
       });
     } catch (err) {
       toast.add({ title: getApiError(err, t("tasks.loadFailed")), type: "error" });
@@ -209,6 +227,7 @@ export default function TasksPage() {
         const params: Record<string, string> = {
           today: dayjs().format("YYYY-MM-DD"),
         };
+
         if (typeFilter !== "all") params.issue_type = typeFilter;
         if (priorityFilter !== "all") params.priority = priorityFilter;
         if (debouncedQuery) params.q = debouncedQuery;
@@ -225,7 +244,7 @@ export default function TasksPage() {
         if (seq === boardSeqRef.current) setLoadingBoard(false);
       }
     },
-    [debouncedQuery, priorityFilter, t, typeFilter],
+    [debouncedQuery, priorityFilter, typeFilter, t],
   );
 
   useEffect(() => {
@@ -235,6 +254,7 @@ export default function TasksPage() {
 
   useEffect(() => {
     if (!selectedProjectId) {
+      boardSeqRef.current += 1;
       setBoard(null);
       return;
     }
@@ -277,15 +297,15 @@ export default function TasksPage() {
   }, [isMobile, navigate, requestedTaskId, setSearchParams]);
 
   const activeProject = useMemo(
-    () => projects.find((p) => p.id === selectedProjectId) ?? board?.project ?? null,
-    [board?.project, projects, selectedProjectId],
+    () => projects.find((p) => p.id === selectedProjectId) ?? null,
+    [projects, selectedProjectId],
   );
   const ownProjects = useMemo(
-    () => projects.filter((p) => !p.is_shared_with_me && (p.collaborator_count ?? 0) === 0),
+    () => projects.filter((p) => !p.archived_at && !p.is_shared_with_me && (p.collaborator_count ?? 0) === 0),
     [projects],
   );
   const sharedProjects = useMemo(
-    () => projects.filter((p) => p.is_shared_with_me || (p.collaborator_count ?? 0) > 0),
+    () => projects.filter((p) => !p.archived_at && (p.is_shared_with_me || (p.collaborator_count ?? 0) > 0)),
     [projects],
   );
   const isBoardReadOnly = activeProject?.my_role === "viewer";
@@ -326,9 +346,53 @@ export default function TasksPage() {
     }
   }
 
+  function selectPlan(id: string) {
+    if (requestedProjectId) setSearchParams({}, {replace:true});
+    setSelectedProjectId(id);
+    setSearchQuery("");
+    setPriorityFilter("all");
+    setTypeFilter("all");
+    setMobileDrawerOpen(false);
+    setQuickAddLaneId(null);
+  }
+
+  const advancedFilters = activeProject && (
+    <details className="px-2 text-xs" open={typeFilter !== "all"}>
+      <summary className="cursor-pointer py-2 text-muted-foreground">{t("tasks.advanced")}</summary>
+      <select className="w-full rounded-lg bg-secondary p-2" aria-label={t("tasks.typeLabel")}
+        value={typeFilter} onChange={event => setTypeFilter(event.target.value as typeof typeFilter)}>
+        <option value="all">{t("tasks.typeAll")}</option>
+        {(["task", "story", "bug", "epic"] as const).map(type =>
+          <option key={type} value={type}>{t(TASK_ISSUE_TYPE_META[type].labelKey)}</option>)}
+      </select>
+    </details>
+  );
+  const archivedPlans = projects.filter(plan => plan.archived_at);
+  const archiveSection = archivedPlans.length > 0 && (
+    <details className="px-2 py-1 text-xs" open={!!activeProject?.archived_at}>
+      <summary className="cursor-pointer py-2 text-muted-foreground">{t("tasks.archived")} · {archivedPlans.length}</summary>
+      {archivedPlans.map(plan => (
+        <button key={plan.id} onClick={() => selectPlan(plan.id)}
+          aria-pressed={selectedProjectId === plan.id}
+          className="block w-full truncate rounded-lg px-2 py-2 text-left hover:bg-secondary aria-pressed:bg-accent">
+          {plan.icon} {plan.name}
+        </button>
+      ))}
+    </details>
+  );
+
   // Project CRUD
   function openCreateProject() {
     setEditingProject(null);
+    setTemplate("general");
+    setCustomStages("");
+    setCover(null);
+    setNoteId("");
+    setIcon("📋");
+    setArchived(false);
+    api.get<PlanTemplate[]>("/task-projects/templates", {params: {locale}})
+      .then(res => setTemplates(res.data))
+      .catch(err => toast.add({title: getApiError(err, t("tasks.loadFailed")),type:"error"}));
     setProjName("");
     setProjKey("");
     setProjDesc("");
@@ -343,6 +407,10 @@ export default function TasksPage() {
 
   function openEditProject(p: TaskProject) {
     setEditingProject(p);
+    setCover(p.cover);
+    setIcon(p.icon ?? "");
+    setNoteId(p.linked_note_id ?? "");
+    setArchived(!!p.archived_at);
     setProjName(p.name);
     setProjKey(p.key);
     setProjDesc(p.description || "");
@@ -353,11 +421,13 @@ export default function TasksPage() {
 
   async function handleSaveProject() {
     const name = projName.trim();
-    if (!name) return;
+    if (!name || customInvalid || savingProject) return;
+    setSavingProject(true);
     try {
       if (editingProject) {
         await api.patch(`/task-projects/${editingProject.id}`, {
-          name,
+          name, icon, cover, archived,
+          linked_note_id: noteId === (editingProject.linked_note_id ?? "") ? undefined : noteId || null,
           key: projKey.trim() ? projKey.trim().toUpperCase() : undefined,
           description: projDesc.trim(),
           color: projColor,
@@ -367,19 +437,25 @@ export default function TasksPage() {
         await reloadAll();
       } else {
         const res = await api.post<TaskProject>("/task-projects", {
-          name,
+          name, icon, cover, locale, linked_note_id: noteId || null,
+          template: template === "custom" ? "general" : template,
+          columns: template === "custom" ? stageNames.map((name,i) => ({
+            name, category: i === 0 ? "todo" : i === stageNames.length-1 ? "done" : "in_progress",
+          })) : undefined,
           key: projKey.trim() ? projKey.trim().toUpperCase() : null,
           description: projDesc.trim(),
           color: projColor,
           collaborator_ids: selectedProjCollabIds,
         });
         setProjectDialogOpen(false);
-        setSelectedProjectId(res.data.id);
+        selectPlan(res.data.id);
         toast.add({ title: t("tasks.projectCreatedToast", { name }), type: "success" });
-        await loadProjects();
+        if (!requestedProjectId) await loadProjects();
       }
     } catch (err) {
       toast.add({ title: getApiError(err, t("tasks.projectOpFailed")), type: "error" });
+    } finally {
+      setSavingProject(false);
     }
   }
 
@@ -478,16 +554,17 @@ export default function TasksPage() {
     if (!activeProject || !quickAddTitle.trim() || quickAdding) return;
     setQuickAdding(true);
     try {
-      const res = await api.post<TaskItem>("/tasks", {
+      await api.post<TaskItem>("/tasks", {
         project_id: activeProject.id,
         column_id: laneId,
         title: quickAddTitle.trim(),
-        issue_type: typeFilter !== "all" ? typeFilter : "task",
+        issue_type: typeFilter === "all" ? "task" : typeFilter,
+
         priority: priorityFilter !== "all" ? priorityFilter : "medium",
       });
       setQuickAddTitle("");
       setQuickAddLaneId(null);
-      toast.add({ title: t("tasks.createdToast", { key: res.data.issue_key }), type: "success" });
+      toast.add({ title: t("tasks.createdToast"), type: "success" });
       await loadBoard(activeProject.id, true);
     } catch (err) {
       toast.add({ title: getApiError(err, t("tasks.createFailed")), type: "error" });
@@ -653,10 +730,8 @@ export default function TasksPage() {
       ? board.lanes.find((l) => l.column.id !== deleteLaneTarget.id)?.column
       : null;
 
-  // Render single Jira Task Card (used on both Desktop swimlane and Mobile lane list)
+  // Render single task card (used on both Desktop swimlane and Mobile lane list)
   const renderTaskCard = (task: TaskItem, laneId: string) => {
-    const typeMeta = TASK_ISSUE_TYPE_META[task.issue_type];
-    const TypeIcon = typeMeta.icon;
     const prioMeta = TASK_PRIORITY_META[task.priority];
     const PrioIcon = prioMeta.icon;
     const subTotal = task.subtasks.length;
@@ -686,17 +761,12 @@ export default function TasksPage() {
           task.is_completed ? "opacity-80" : ""
         }`}
       >
-        {/* Top Row: Issue Type + Key + AI badge + Actions */}
+
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
-            <SimpleTooltip content={t(typeMeta.labelKey)}>
-              <span className="inline-flex shrink-0 items-center">
-                <TypeIcon className={`size-3.5 ${typeMeta.iconClass}`} />
-              </span>
-            </SimpleTooltip>
-            <span className="font-mono text-[11px] font-semibold tracking-tight text-muted-foreground">
-              {task.issue_key}
-            </span>
+            <h3 className={`line-clamp-2 break-words text-sm font-medium ${task.is_completed ? "text-muted-foreground line-through" : ""}`}>
+              {task.title}
+            </h3>
             {task.source_type === "mcp" && (
               <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-accent/80 px-1.5 py-0.5 text-[10px] font-medium text-accent-foreground">
                 <Bot className="size-2.5" />
@@ -759,15 +829,6 @@ export default function TasksPage() {
           </div>
         </div>
 
-        {/* Title */}
-        <h3
-          className={`mt-1.5 line-clamp-2 text-[13.5px] leading-snug font-medium ${
-            task.is_completed ? "text-muted-foreground line-through" : "text-foreground"
-          }`}
-        >
-          {task.title}
-        </h3>
-
         {task.description && (
           <p className="mt-1 line-clamp-2 text-[11.5px] leading-relaxed text-muted-foreground">
             {task.description}
@@ -821,6 +882,7 @@ export default function TasksPage() {
                       className="flex cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 text-[11.5px] transition-colors hover:bg-secondary/60"
                     >
                       <Checkbox
+                        disabled={isBoardReadOnly}
                         checked={sub.is_completed}
                         onCheckedChange={() => void handleToggleInlineSubtask(task, sub)}
                       />
@@ -932,7 +994,7 @@ export default function TasksPage() {
             <SimpleTooltip content={t("tasks.newTask")} side="bottom">
               <Button
                 size="icon-sm"
-                disabled={!activeProject}
+                disabled={!activeProject || isBoardReadOnly}
                 className="size-8.5 shrink-0 rounded-[11px]"
                 onClick={() => openTaskEditor()}
               >
@@ -950,6 +1012,7 @@ export default function TasksPage() {
               <SimpleTooltip content={t("tasks.newProject")} side="right">
                 <button
                   type="button"
+                  aria-label={t("tasks.newProject")}
                   onClick={openCreateProject}
                   className="flex size-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
                 >
@@ -983,16 +1046,14 @@ export default function TasksPage() {
                     )}
                     <button
                       type="button"
-                      onClick={() => setSelectedProjectId(proj.id)}
+                      onClick={() => selectPlan(proj.id)}
                       className="relative z-10 flex min-w-0 flex-1 items-center gap-2 text-left"
                     >
                       <span
                         className={`size-2 shrink-0 rounded-full ${getListDotClass(proj.color)}`}
                         style={getListDotStyle(proj.color)}
                       />
-                      <span className="shrink-0 rounded bg-secondary/90 px-1 py-0.5 font-mono text-[10px] font-semibold text-muted-foreground">
-                        {proj.key}
-                      </span>
+                      <span className="max-w-10 truncate text-sm">{proj.icon}</span>
                       <TruncatedText text={proj.name} side="right" className="min-w-0 flex-1" />
                     </button>
 
@@ -1060,16 +1121,14 @@ export default function TasksPage() {
                     )}
                     <button
                       type="button"
-                      onClick={() => setSelectedProjectId(proj.id)}
+                      onClick={() => selectPlan(proj.id)}
                       className="relative z-10 flex min-w-0 flex-1 items-center gap-2 text-left"
                     >
                       <span
                         className={`size-2 shrink-0 rounded-full ${getListDotClass(proj.color)}`}
                         style={getListDotStyle(proj.color)}
                       />
-                      <span className="shrink-0 rounded bg-secondary/90 px-1 py-0.5 font-mono text-[10px] font-semibold text-muted-foreground">
-                        {proj.key}
-                      </span>
+                      <span className="max-w-10 truncate text-sm">{proj.icon}</span>
                       <TruncatedText
                         text={
                           proj.is_shared_with_me && proj.owner
@@ -1124,34 +1183,8 @@ export default function TasksPage() {
             </div>
           )}
 
-          {/* Issue Type Quick Filter */}
-          <div className="space-y-0.5">
-            <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
-              {t("tasks.filtersSection")}
-            </div>
-            {(["all", "story", "task", "bug", "epic"] as const).map((tp) => {
-              const active = typeFilter === tp;
-              const meta = tp === "all" ? null : TASK_ISSUE_TYPE_META[tp];
-              const Icon = meta ? meta.icon : FolderKanban;
-              return (
-                <button
-                  key={tp}
-                  type="button"
-                  onClick={() => setTypeFilter(tp)}
-                  className={`relative flex h-8 w-full items-center gap-2.5 rounded-[10px] px-2.5 text-[12.5px] transition-colors ${
-                    active
-                      ? "bg-accent font-semibold text-accent-foreground"
-                      : "text-muted-foreground hover:bg-foreground/[0.045] hover:text-foreground"
-                  }`}
-                >
-                  <Icon
-                    className={`size-3.5 shrink-0 ${meta ? meta.iconClass : "text-primary/80"}`}
-                  />
-                  <span>{tp === "all" ? t("tasks.typeAll") : t(meta!.labelKey)}</span>
-                </button>
-              );
-            })}
-          </div>
+          {archiveSection}
+          {advancedFilters}
         </motion.div>
       </SidebarPortal>
 
@@ -1173,7 +1206,7 @@ export default function TasksPage() {
               />
             )}
             <span className="truncate text-[15px] font-bold tracking-tight">
-              {activeProject ? activeProject.name : t("tasks.title")}
+              {activeProject ? [activeProject.icon,activeProject.name].filter(Boolean).join(" ") : t("tasks.title")}
             </span>
             {board && (
               <span className="shrink-0 rounded-full bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
@@ -1183,7 +1216,7 @@ export default function TasksPage() {
           </button>
         </div>
 
-        {/* Desktop: Project Title + Key + Count */}
+        {/* Desktop plan heading */}
         <div className="hidden min-w-0 items-center gap-2 md:flex">
           <SidebarExpandLogoButton />
           {activeProject && (
@@ -1192,9 +1225,7 @@ export default function TasksPage() {
                 className={`size-2.5 shrink-0 rounded-full ${getListDotClass(activeProject.color)}`}
                 style={getListDotStyle(activeProject.color)}
               />
-              <span className="shrink-0 rounded-md bg-secondary px-1.5 py-0.5 font-mono text-[11px] font-semibold text-primary">
-                {activeProject.key}
-              </span>
+              <span className="max-w-10 truncate text-sm">{activeProject.icon}</span>
             </>
           )}
           <h1 className="truncate text-sm font-bold tracking-tight">
@@ -1351,6 +1382,7 @@ export default function TasksPage() {
         )}
       </AnimatePresence>
 
+      {activeProject && <PlanHeader board={hasActiveFilters ? null : board} refresh={reloadAll} plan={activeProject} view={view} change={setView} edit={() => openEditProject(activeProject)} />}
       {/* Main Content Area */}
       {loadingProjects ? (
         <div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">
@@ -1370,11 +1402,13 @@ export default function TasksPage() {
             </Button>
           </div>
         </div>
-      ) : loadingBoard && !board ? (
+      ) : loadingBoard && board?.project.id !== activeProject.id ? (
         <div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">
           {t("tasks.loadingBoard")}
         </div>
-      ) : board ? (
+      ) : board && board.project.id === activeProject.id && view !== "board" ? (
+        <PlanAgenda key={activeProject.id} calendar={view === "calendar"} board={board} open={openTaskEditor} />
+      ) : board && board.project.id === activeProject.id ? (
         <>
           {/* Mobile Swimlane Tabs + Single Active Lane Stream */}
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:hidden">
@@ -1453,7 +1487,8 @@ export default function TasksPage() {
                     key={col.id}
                     onDragOver={(e) => onLaneDragOver(e, col.id)}
                     onDrop={(e) => onDropIntoLane(e, col.id)}
-                    className={`flex max-h-full w-[312px] shrink-0 flex-col rounded-2xl border transition-colors ${
+                    style={{width:`clamp(228px, calc((100% + 1rem) / ${Math.max(3,board.lanes.length)} - 1rem), 340px)`}}
+                    className={`flex max-h-full shrink-0 flex-col rounded-2xl border transition-colors ${
                       isDropTarget
                         ? "border-primary/65 bg-primary/[0.06] ring-2 ring-primary/25"
                         : "border-border/65 bg-secondary/40"
@@ -1673,7 +1708,7 @@ export default function TasksPage() {
                     <button
                       type="button"
                       onClick={() => {
-                        setSelectedProjectId(proj.id);
+                        selectPlan(proj.id);
                         setMobileDrawerOpen(false);
                       }}
                       className="flex min-w-0 flex-1 items-center gap-2 text-left"
@@ -1682,9 +1717,7 @@ export default function TasksPage() {
                         className={`size-2 shrink-0 rounded-full ${getListDotClass(proj.color)}`}
                         style={getListDotStyle(proj.color)}
                       />
-                      <span className="shrink-0 rounded bg-secondary px-1 py-0.5 font-mono text-[10px] font-semibold text-muted-foreground">
-                        {proj.key}
-                      </span>
+                      <span className="max-w-10 truncate text-sm">{proj.icon}</span>
                       <span className="min-w-0 flex-1 truncate">{proj.name}</span>
                       <span className="shrink-0 text-xs text-muted-foreground/75 tabular-nums">
                         {proj.open_count}
@@ -1755,7 +1788,7 @@ export default function TasksPage() {
                       <button
                         type="button"
                         onClick={() => {
-                          setSelectedProjectId(proj.id);
+                          selectPlan(proj.id);
                           setMobileDrawerOpen(false);
                         }}
                         className="flex min-w-0 flex-1 items-center gap-2 text-left"
@@ -1764,9 +1797,7 @@ export default function TasksPage() {
                           className={`size-2 shrink-0 rounded-full ${getListDotClass(proj.color)}`}
                           style={getListDotStyle(proj.color)}
                         />
-                        <span className="shrink-0 rounded bg-secondary px-1 py-0.5 font-mono text-[10px] font-semibold text-muted-foreground">
-                          {proj.key}
-                        </span>
+                        <span className="max-w-10 truncate text-sm">{proj.icon}</span>
                         <span className="min-w-0 flex-1 truncate">{proj.name}</span>
                         <span className="shrink-0 text-xs text-muted-foreground/75 tabular-nums">
                           {proj.open_count}
@@ -1823,30 +1854,9 @@ export default function TasksPage() {
               </div>
             )}
 
-            {/* Filters inside Drawer */}
+            {archiveSection}
+          {advancedFilters}
             <div className="space-y-3 border-t border-border/60 pt-4">
-              <div className="space-y-1.5 px-1">
-                <div className="px-1.5 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
-                  {t("tasks.typeLabel")}
-                </div>
-                <div className="grid grid-cols-3 gap-1 rounded-xl bg-secondary p-1">
-                  {(["all", "story", "task", "bug", "epic"] as const).map((tp) => (
-                    <button
-                      key={tp}
-                      type="button"
-                      onClick={() => setTypeFilter(tp)}
-                      className={`rounded-lg py-1.5 text-xs font-medium transition-colors ${
-                        typeFilter === tp
-                          ? "bg-card text-foreground shadow-2xs"
-                          : "text-muted-foreground"
-                      }`}
-                    >
-                      {tp === "all" ? t("common.all") : t(TASK_ISSUE_TYPE_META[tp].labelKey)}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
               <div className="space-y-1.5 px-1">
                 <div className="px-1.5 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
                   {t("tasks.priorityLabel")}
@@ -1880,7 +1890,7 @@ export default function TasksPage() {
             <TaskEditor
               task={editorDialog.task}
               projectId={activeProject.id}
-              columns={board?.lanes.map((l) => l.column) ?? activeProject.columns}
+              columns={activeProject.columns}
               defaultColumnId={editorDialog.defaultColumnId}
               onCancel={() => setEditorDialog(null)}
               onSaved={() => {
@@ -1895,7 +1905,7 @@ export default function TasksPage() {
       {/* Create / Edit Project Modal (Bottom Sheet on mobile) */}
       <ResponsiveModal
         open={projectDialogOpen}
-        onOpenChange={setProjectDialogOpen}
+        onOpenChange={open => { if (!savingProject) setProjectDialogOpen(open); }}
         mobileVariant="sheet"
         desktopClassName="sm:max-w-sm"
       >
@@ -1912,6 +1922,7 @@ export default function TasksPage() {
               <Input
                 id="proj-name"
                 autoFocus
+                maxLength={120}
                 value={projName}
                 onChange={(e) => setProjName(e.target.value)}
                 placeholder={t("tasks.projectNamePlaceholder")}
@@ -1920,6 +1931,32 @@ export default function TasksPage() {
             </div>
 
             <div className="space-y-1.5">
+              {!editingProject && <>
+                <Label className="mb-2 text-xs">{t("tasks.template")}</Label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[...templates, { id:"custom", name:t("tasks.custom"), icon:"✨" }].map(item =>
+                    <button type="button" key={item.id} aria-pressed={item.id === template}
+                      className="truncate rounded-xl border px-1 py-2 text-xs hover:bg-secondary aria-pressed:border-primary aria-pressed:bg-accent"
+                      onClick={() => {setTemplate(item.id); setIcon(item.icon);}}>
+                      {item.icon} {item.name}
+                    </button>)}
+                </div>
+                {template === "custom" ?
+                  <Textarea value={customStages} onChange={e => setCustomStages(e.target.value)} placeholder={t("tasks.customHint")} /> :
+                  <p className="mt-2 text-xs text-muted-foreground">{templates.find(item => item.id === template)?.columns.map(c => c.name).join(" → ")}</p>}
+              </>}
+              <div className="mt-3 flex items-center gap-2">
+                <Label htmlFor="plan-icon" className="text-xs">{t("tasks.icon")}</Label>
+                <Input id="plan-icon" maxLength={32} value={icon} className="w-14 text-center" onChange={e => setIcon(e.target.value)} />
+                <Label className="text-xs">{t("tasks.cover")}</Label>
+                {([null, ...Object.keys(covers)] as (PlanCover | null)[]).map(c =>
+                  <button key={c ?? "none"} type="button" onClick={() => setCover(c)} title={t(`tasks.${c ?? "none"}`)}
+                    aria-label={t(`tasks.${c ?? "none"}`)} aria-pressed={cover === c}
+                    className={`grid size-7 place-items-center rounded-lg border aria-pressed:ring-2 aria-pressed:ring-primary ${c ? covers[c] : ""}`}>{!c && <X size={12}/>}</button>)}
+              </div>
+            </div>
+            <details className="space-y-2">
+              <summary className="cursor-pointer text-xs text-muted-foreground">{t("tasks.advanced")}</summary>
               <Label htmlFor="proj-key" className="text-xs">
                 {t("tasks.projectKeyLabel")}
               </Label>
@@ -1931,7 +1968,13 @@ export default function TasksPage() {
                 maxLength={10}
                 className="h-9.5 rounded-xl bg-secondary font-mono uppercase"
               />
-            </div>
+            </details>
+            <LinkedNotePicker value={noteId} onChange={setNoteId} label={t("tasks.linkedNote")} />
+            {editingProject && <button type="button" aria-pressed={archived} aria-label={t(archived ? "tasks.unarchive" : "tasks.archive")} className="flex w-full items-center justify-between rounded-xl bg-secondary px-3 py-2 text-xs"
+              onClick={() => setArchived(!archived)}>
+              {t(archived ? "tasks.unarchive" : "tasks.archive")}
+              {archived && <span className="text-primary">✓ {t("tasks.archived")}</span>}
+            </button>}
 
             <div className="space-y-1.5">
               <Label htmlFor="proj-desc" className="text-xs">
@@ -2043,7 +2086,7 @@ export default function TasksPage() {
           </Button>
           <Button
             className="rounded-xl"
-            disabled={!projName.trim()}
+            disabled={!projName.trim() || savingProject || customInvalid}
             onClick={() => void handleSaveProject()}
           >
             {t("common.save")}
@@ -2104,7 +2147,8 @@ export default function TasksPage() {
               </div>
             </div>
 
-            <div className="space-y-1.5">
+            <details className="space-y-1.5">
+              <summary className="cursor-pointer text-xs text-muted-foreground">{t("tasks.advanced")}</summary>
               <Label htmlFor="lane-wip" className="text-xs">
                 {t("tasks.laneWipLabel")}
               </Label>
@@ -2118,7 +2162,7 @@ export default function TasksPage() {
                 placeholder={t("tasks.laneWipPlaceholder")}
                 className="h-9.5 rounded-xl bg-secondary"
               />
-            </div>
+            </details>
 
             <div className="space-y-2">
               <Label className="text-xs">{t("tasks.laneColorLabel")}</Label>

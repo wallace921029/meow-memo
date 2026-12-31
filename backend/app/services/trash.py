@@ -38,7 +38,7 @@ from app.services.notes import make_excerpt
 CHILD_RESOURCES = {
     "todo_subtask": (TodoSubtask, "title", "待办子任务"),
     "task_subtask": (TaskSubtask, "title", "任务子任务"),
-    "task_column": (TaskColumn, "name", "泳道"),
+    "task_column": (TaskColumn, "name", "阶段"),
     "file": (FileAsset, "original_filename", "文件"),
     "invite_code": (InviteCode, "code", "邀请码"),
     "embedding_model": (EmbeddingModel, "model", "Embedding 模型"),
@@ -250,12 +250,13 @@ async def list_trash(db: AsyncSession, tenant_id: str) -> list[TrashItemOut]:
             TrashItemOut(
                 resource_type="task",
                 id=task.id,
-                title=f"[{pkey}-{task.issue_number}] {task.title}",
+                title=task.title,
                 preview=make_excerpt(task.description, 120),
                 deleted_at=task.deleted_at or utcnow(),
                 extra={
                     "priority": task.priority,
                     "issue_type": task.issue_type,
+                    "issue_key": f"{pkey}-{task.issue_number}",
                     "due_date": task.due_date.isoformat() if task.due_date else None,
                 },
             )
@@ -271,8 +272,8 @@ async def list_trash(db: AsyncSession, tenant_id: str) -> list[TrashItemOut]:
             TrashItemOut(
                 resource_type="task_project",
                 id=proj.id,
-                title=f"[{proj.key}] {proj.name}",
-                preview=make_excerpt(proj.description, 120) or "任务项目",
+                title=proj.name,
+                preview=make_excerpt(proj.description, 120) or "计划",
                 deleted_at=proj.deleted_at or utcnow(),
                 extra={"color": proj.color, "key": proj.key},
             )
@@ -434,10 +435,10 @@ async def restore_trash_item(
         )
         item = res.scalar_one_or_none()
         if not item:
-            raise HTTPException(status_code=404, detail="回收站中未找到该任务项目")
+            raise HTTPException(status_code=404, detail="回收站中未找到该计划")
         item.deleted_at = None
         await record_audit(
-            db, actor, "restore_task_project", "task_project", item.id, f"从回收站恢复任务项目「{item.name}」"
+            db, actor, "restore_task_project", "task_project", item.id, f"从回收站恢复计划「{item.name}」"
         )
         await db.commit()
         return
@@ -583,12 +584,12 @@ async def permanently_delete_trash_item(
         )
         item = res.scalar_one_or_none()
         if not item:
-            raise HTTPException(status_code=404, detail="回收站中未找到该任务项目")
+            raise HTTPException(status_code=404, detail="回收站中未找到该计划")
         task_ids = list(await db.scalars(select(TaskItem.id).where(TaskItem.project_id == item.id)))
         objects = await delete_files_for_resources(db, actor.tenant_id, "task", task_ids)
         await db.delete(item)
         await record_audit(
-            db, actor, "purge_task_project", "task_project", item_id, f"永久删除任务项目「{item.name}」"
+            db, actor, "purge_task_project", "task_project", item_id, f"永久删除计划「{item.name}」"
         )
         await db.commit()
         await cleanup_storage_objects(objects)

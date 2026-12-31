@@ -6,7 +6,7 @@
 
 ## 1. 产品定位与 v1 目标
 
-**Meow Memo** 由三大核心模块（另有待办与任务）和一套面向 AI Agent 的 MCP 接口组成：
+**Meow Memo** 由三大核心模块（另有待办与计划）和一套面向 AI Agent 的 MCP 接口组成：
 
 1. **笔记（Notes）**：面向人类阅读与沉淀的完整文档，支持 Markdown (`.md`) 与纯文本 (`.txt`)，具备多级树形分组、标签、导入导出和回收站保护。
 2. **记忆（Memories）**：面向人机共享的高密度原子化上下文条目，分为 **短期 / 中期 / 长期** 三层，支持 TTL 过期管理、来源标记，以及由人类或 AI 触发的提炼升级流转。
@@ -87,7 +87,7 @@ flowchart TB
   - 支持上传单个或多个 `.md` / `.txt` 文件导入为笔记（保留文件名作为标题，按扩展名自动识别类型）。
   - 支持单篇导出为 `.md` / `.txt`，以及按分组或全量导出为 `.zip`。
 - **软删除与回收站**：
-  - 所有内容（笔记、待办、任务、记忆、各类容器，以及附件、子任务、泳道）删除时仅写入 `deleted_at`，进入回收站；支持一键恢复或彻底清除。
+  - 所有内容（笔记、待办、任务、记忆、各类容器，以及附件、子任务、阶段）删除时仅写入 `deleted_at`，进入回收站；支持一键恢复或彻底清除。
   - 分享链接、好友与协作关系、API Key 不是内容，移除后直接失效，不进回收站。
 
 ### 3.3 知识库模块（Library）
@@ -221,6 +221,7 @@ flowchart TB
 - **笔记 `/notes`**：`GET /`（分组/标签/类型/关键词筛选）、`GET /tree`（目录树及全部可关联笔记的 ID、标题和分组 ID）、`POST /`、`GET /{id}`、`PATCH /{id}`、`DELETE /{id}`（软删除）、`POST /import`、`GET /{id}/export`、`GET /export-all`
 - **知识库 `/knowledge`**：`GET|POST /bases`、`PATCH|DELETE /bases/{id}`、`GET /search`（返回带出处的片段）、`GET /documents`、`POST /documents/text`、`POST /documents/url`、`POST /documents/upload`、`POST /documents/upload-by-ticket`、`GET|PATCH|DELETE /documents/{id}`、`GET /documents/{id}/passages`、`POST /documents/{id}/retry`
 - **记忆 `/memories`**：`GET /`（层级/状态/标签/过期筛选）、`POST /`、`GET /{id}`、`PATCH /{id}`、`DELETE /{id}`、`POST /promote`（单条升级或多条合并提炼）、`POST /{id}/archive`
+- **计划与任务**：`GET /task-projects/templates`、`GET|POST /task-projects`、`PATCH|DELETE /task-projects/{id}`、`GET /task-projects/{id}/board`、`GET|POST /tasks`。按 `linked_note_id` 筛选 `GET /tasks` 或 `GET /todos`。今日视图合并 `GET /tasks?today_only=true` 与 `GET /todos?view=today`，均传本地日期 `today`。网页端 `POST /task-projects/suggestions` 使用当前账户配置的模型，仅返回建议。
 - **检索 `/search`**：`POST /`（支持范围 `all`/`notes`/`todos`/`tasks`/`knowledge`/`memories`，返回 `search_mode: "hybrid" | "keyword"` 与相关性分数）
 - **回收站 `/trash`**：`GET /`、`POST /{resource_type}/{id}/restore`、`DELETE /{resource_type}/{id}`（永久删除）、`DELETE /empty`
 - **设置与 Embedding `/settings/embedding`**：`GET /`、`POST /models`、`PUT /models/{id}`、`DELETE /models/{id}`、`PUT /active`、`POST /test`、`POST /catch-up`（后台补齐缺失的向量）、`POST /reindex`
@@ -240,7 +241,7 @@ flowchart TB
 | 笔记 `notes:*` / 词条 `wiki:*` | `list_notes`、`get_note` | `manage_note`（create / update / patch / restore_revision / delete / restore / share / unshare）、`manage_note_group` |
 | Wiki `wiki:*` | `query_wiki`（config / lint / automation） | `manage_wiki`（create_entry / mark_compiled / update_config） |
 | 待办 `todos:*` | `list_todos` | `manage_todo`、`manage_todo_list` |
-| 任务 `tasks:*` | `query_tasks`（projects / board / list / detail） | `manage_task`（含 move）、`manage_task_project`（含泳道增删改、恢复与重排） |
+| 计划 `tasks:*` | `query_tasks`（templates / projects / board / list / today / detail） | `manage_task`（含 move）、`manage_task_project`（含阶段增删改、恢复与重排） |
 | 子任务 | 随父项返回 | `manage_subtask`（待办与任务通用） |
 | 知识库 `knowledge:*` | `query_knowledge`（search / bases / documents / read / text / citations） | `manage_knowledge`（知识库与文档的增删改、恢复，add_text / add_url / upload / create_upload_url / retry_document） |
 | 记忆 `memories:*` | `get_memory_context`、`list_memories` | `manage_memory`（含 promote 提炼升级） |
@@ -264,12 +265,30 @@ flowchart TB
 - 上传：`upload` 把内容放在工具参数里，受 MCP SDK 默认 4 MB 请求体限制，Base64 后约合 3 MB 原文件。更大的文件用 `create_upload_url` 取得 15 分钟有效的直传链接（`POST /files/upload-by-ticket`），上限与网页端相同；Key 被删除或过期后链接立即失效。
 - 新增 REST 接口时，需在 `backend/tests/test_mcp_alignment.py` 中登记对应工具或不开放的原因，否则测试失败。
 
+#### 6.1.1 计划与待办
+
+- 独立事项用 `manage_todo`。旅行、学习等多阶段目标用 `manage_task_project` 创建计划。先用 `query_tasks(mode="projects", archived=false)` 查看已有计划，避免重复创建。
+- `query_tasks(mode="templates")` 列出 general、travel、reading、study、home、writing、shopping、software 八个模板。新建时传 `template` 和可选的 `locale`（zh-CN 或 en）。显式设置的非空 `columns` 优先。已保存的阶段名称不会随界面语言改变。
+- 计划可设置 `icon`、`color`、`cover`（sky / forest / sunset / lavender）和 `linked_note_id`。计划、任务、待办各自独立关联笔记。查询或设置关联时需具备对应笔记的访问权限及 `notes:read` 或 `wiki:read`，共享计划不会自动共享笔记。
+- `query_tasks(mode="board", project_id=…)` 读取看板。整体完成数为 `project.total_count - project.open_count`，按阶段的 `category="done"` 统计。用 `manage_task(action="move", task_id=…, column_id=…)` 移动任务。`mode="list"` 支持 `due_from`、`due_to`、`linked_note_id` 和 `archived`。
+- 查询今天时，按权限分别调用 `list_todos(view="today", today="2026-12-31")` 和 `query_tasks(mode="today", today="2026-12-31")`。按用户本地日期替换示例，分别翻页后按到期日汇总。后者仅返回未归档计划中今日到期和逾期的未完成任务。
+- 所有者通过 `manage_task_project(action="update", project_id=…, archived=true)` 归档，传 `false` 取消归档。默认的 projects 和 list 查询也包含已归档计划。回收站的 restore 仅用于恢复被删除的内容。
+- 外部 Agent 自行提炼和回顾。先用 `get_note` 阅读用户指定的笔记，再提出计划、任务和步骤。以下为两个独立的 `tools/call` 参数示例，第二次使用第一次返回的计划 ID。若来自笔记，两次均可传相同的 `linked_note_id`。
+
+```json
+{"name":"manage_task_project","arguments":{"action":"create","name":"春日旅行","template":"travel","cover":"sky"}}
+```
+
+```json
+{"name":"manage_task","arguments":{"action":"create","project_id":"<计划 ID>","title":"预订酒店","subtasks":["比较交通和价格","确认退订规则"]}}
+```
+
 ### 6.2 MCP Resources
 
 - `meow://notes/tree`（需 `notes:read` 或 `wiki:read`）：当前租户的分组与笔记目录树摘要
 - `meow://wiki/schema`（需 `wiki:read`）：Wiki 目录与编纂规范
 - `meow://todos/today`（需 `todos:read`）：今日到期与逾期未完成待办
-- `meow://tasks/board`（需 `tasks:read`）：全部任务项目及首个项目的看板
+- `meow://tasks/board`（需 `tasks:read`）：全部计划及首个未归档计划的看板
 - `meow://memories/long`（需 `memories:read`）：所有活跃长期记忆列表
 - `meow://memories/active`（需 `memories:read`）：近期活跃记忆概览（长期 + 中期 + 未过期短期）
 
@@ -280,7 +299,7 @@ flowchart TB
 沿用仓库已有的 React 19 + Tailwind v4 + shadcn/ui + Lucide Icons 体系：
 
 1. **登录 / 注册页（`/login`, `/register`）**：简洁卡片式鉴权入口。
-2. **主工作台布局**：左侧窄主导航栏（笔记 / 待办 / 任务 / 知识库 / 记忆 / 全局搜索 / 回收站 / 设置 + 账户切换退出）。
+2. **主工作台布局**：左侧窄主导航栏（笔记 / 待办 / 计划 / 知识库 / 记忆 / 全局搜索 / 回收站 / 设置 + 账户切换退出）。
 3. **笔记页（`/notes`）**：经典三栏可调宽度布局（复用已安装的 `react-resizable-panels`）：
    - 左栏：多级树形分组目录 + 标签筛选 + 新建/导入入口；
    - 中栏：笔记列表（类型角标 `MD`/`TXT`、置顶标识、更新时间和 AI 来源角标）；

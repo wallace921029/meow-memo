@@ -661,6 +661,26 @@ async def get_direct_shared_note_roles(
     return {rid: role for rid, role in rows}  # type: ignore[misc]
 
 
+async def visible_linked_notes(
+    db: AsyncSession, viewer_id: str, note_ids: Iterable[str | None]
+) -> set[str]:
+    """Sharing a plan or list does not share the underlying notes or their identifiers."""
+    ids = {value for value in note_ids if value}
+    if not ids:
+        return set()
+    rows = (await db.execute(
+        select(Note.id, Note.tenant_id, Note.group_id).where(
+            Note.id.in_(ids), Note.deleted_at.is_(None)
+        )
+    )).all()
+    visible = {row.id for row in rows if row.tenant_id == viewer_id}
+    if len(rows) > len(visible):
+        direct = await get_direct_shared_note_roles(db, viewer_id)
+        scope = await get_shared_note_group_scope(db, viewer_id)
+        visible.update(row.id for row in rows if row.id in direct or row.group_id in scope.group_roles)
+    return visible
+
+
 async def resolve_note_group_access(
     db: AsyncSession, user_id: str, group_id: str
 ) -> tuple[NoteGroup, AccessRole, str | None]:
@@ -806,7 +826,7 @@ async def resolve_task_project_access(
 ) -> tuple[TaskProject, AccessRole]:
     cleaned = project_id_or_key.strip()
     if not cleaned:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务项目不存在")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="计划不存在")
 
     # 1. Own project by ID
     own_by_id = (
@@ -862,7 +882,7 @@ async def resolve_task_project_access(
         if shared_by_key is not None:
             return shared_by_key, shared_roles[shared_by_key.id]
 
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务项目不存在")
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="计划不存在")
 
 
 async def load_collaborator_counts(

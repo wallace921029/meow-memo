@@ -34,6 +34,7 @@ from app.services.friends import (
     resolve_todo_list_access,
     role_at_least,
     validate_assignee_for_resource,
+    visible_linked_notes,
 )
 from app.services.notes import normalize_tags
 from app.services.storage import check_storage_quota, text_bytes
@@ -180,6 +181,10 @@ async def _build_todo_outs(
                 last_edited_by=briefs.get(t.updated_by_user_id or t.tenant_id),
             )
         )
+    visible = await visible_linked_notes(db, viewer_id, (item.linked_note_id for item in outs))
+    for item in outs:
+        if item.linked_note_id not in visible:
+            item.linked_note_id = None
     return outs
 
 
@@ -469,6 +474,7 @@ async def list_todos_page(
     today: date | None = None,
     limit: int = 50,
     offset: int = 0,
+    linked_note_id: str | None = None,
 ) -> TodoPageOut:
     if due_from is not None and due_to is not None and due_from > due_to:
         raise HTTPException(
@@ -482,6 +488,9 @@ async def list_todos_page(
     counts = await compute_view_counts(db, tenant_id, ref_today, shared_list_ids=shared_list_ids)
 
     conditions = [TodoItem.deleted_at.is_(None)]
+    if linked_note_id:
+        await _validate_linked_note(db, tenant_id, linked_note_id)
+        conditions.append(TodoItem.linked_note_id == linked_note_id)
     if list_id:
         lst, _ = await resolve_todo_list_access(db, tenant_id, list_id)
         conditions.append(TodoItem.list_id == lst.id)

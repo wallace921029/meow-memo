@@ -465,7 +465,19 @@ export interface TaskColumn {
   updated_at: string;
 }
 
+export type PlanCover = "sky" | "forest" | "sunset" | "lavender";
+export interface PlanTemplate {
+  id: string;
+  icon: string;
+  name: string;
+  columns: Pick<TaskColumn, "name" | "category" | "color">[];
+}
+
 export interface TaskProject {
+  icon: string | null;
+  cover: PlanCover | null;
+  archived_at: string | null;
+  linked_note_id: string | null;
   id: string;
   key: string;
   name: string;

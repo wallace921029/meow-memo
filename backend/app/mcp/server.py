@@ -64,6 +64,9 @@ from app.schemas.settings import (
     WebSearchProvider,
 )
 from app.schemas.tasks import (
+    PlanLocale,
+    PlanTemplate,
+    plan_templates,
     TaskColumnInput,
     TaskColumnUpdate,
     TaskCreate,
@@ -295,12 +298,13 @@ async def _mcp_session(*, all_notes: bool = False) -> AsyncIterator[AsyncSession
 mcp_server = ScopedMCPServer(
     name="Meow Memo",
     instructions=(
-        "Meow Memo 是个人知识与效率工作台：笔记 notes、Wiki 词条 wiki、待办 todos、项目看板 tasks、知识库 knowledge、分层记忆 memories，外加附件、回收站与好友协作。"
+        "Meow Memo 是个人知识与效率工作台：笔记 notes、Wiki 词条 wiki、待办 todos、计划看板 tasks、知识库 knowledge、分层记忆 memories，外加附件、回收站与好友协作。"
         "工具列表按当前 API Key 的 Scope 过滤，某项能力没有对应工具即表示该 Key 未获授权。\n"
         "按意图选工具：\n"
-        "- 对话开场 → get_memory_context；今天要做什么 → list_todos(view='today', today=用户本地日期)\n"
+        "- 对话开场 → get_memory_context；今日安排 → 按已有权限合并 list_todos(view='today') 和 query_tasks(mode='today')，均传 today=用户本地日期\n"
         "- 只知道关键词、不确定在哪个模块 → unified_search，再用对应读取工具按 id 取全文\n"
-        "- 日常琐事、提醒 → 待办 todo；有项目 / 泳道 / 编号（如 MEOW-3）的工作 → 任务 task\n"
+        "- 独立事项、提醒 → 待办 todo；旅行、搬家、学习等多阶段目标 → 计划 tasks。先查 query_tasks(mode='projects') 避免重复。\n"
+        "- 从笔记规划 → get_note 读原文，manage_task_project 创建计划，再用 manage_task 逐项设置 linked_note_id、步骤 subtasks 和日期。回顾用 query_tasks(mode='board') 核对进度与下一步\n"
         "- 子任务（检查项）→ manage_subtask，待办和任务通用\n"
         "- 回答需要依据用户收集的资料、手册、论文 → query_knowledge(view='search')，并注明文档名与页码；用户给的资料要存档 → manage_knowledge\n"
         "- 用户希望以后记住的偏好、事实 → manage_memory；用户自己成篇的内容 → manage_note\n"
@@ -310,10 +314,10 @@ mcp_server = ScopedMCPServer(
         "- 用户信息、存储用量、操作日志、语义检索配置、API Key、平台管理 → query_account / manage_account\n"
         "通用约定：\n"
         "- manage_* 用 action 选择操作；update 只改传入的字段，可清空的字段传空字符串 \"\"。\n"
-        "- 所有内容的删除（含附件、子任务、泳道）都先进回收站，可用 restore 恢复。彻底删除与清空回收站只能由用户在网页端操作。\n"
+        "- 所有内容的删除（含附件、子任务、阶段）都先进回收站，可用 restore 恢复。彻底删除与清空回收站只能由用户在网页端操作。\n"
         "- 结果含好友共享内容（is_shared_with_me / my_role / owner）：viewer 只读，editor 可改内容，owner 才能管理成员和删除容器。记忆始终私密。\n"
         "- Wiki 词条就是 Wiki 目录中的笔记，用同一组笔记工具读写，但权限分开：wiki:* 只管 Wiki 目录之内，notes:* 只管之外，跨界移动两者都需要。\n"
-        "- 任务相关的 id 参数也接受可读标识：项目 Key（MEOW）、任务编号（MEOW-3）、泳道名（评审中）。"
+        "- 任务相关的 id 参数也接受可读标识：计划 Key（MEOW）、任务编号（MEOW-3）、阶段名（进行中）。"
     ),
 )
 
@@ -352,7 +356,7 @@ Today = Annotated[
 DueFrom = Annotated[str | None, Field(description="截止日期下限 YYYY-MM-DD（含）")]
 DueTo = Annotated[str | None, Field(description="截止日期上限 YYYY-MM-DD（含）")]
 DueDate = Annotated[str | None, Field(description="截止日期 YYYY-MM-DD；\"\" 清空")]
-LinkedNoteId = Annotated[str | None, Field(description="关联笔记 id；\"\" 解除关联")]
+LinkedNoteId = Annotated[str | None, Field(description="关联笔记 id，需有该笔记读权限；\"\" 解除关联")]
 AssigneeFilter = Annotated[
     str | None, Field(description="按负责人过滤：用户 id，或 \"me\" 表示当前用户")
 ]
@@ -366,7 +370,7 @@ InitialSubtasks = Annotated[
 Color = Annotated[
     str | None, Field(description="预设色名（如 red/amber/emerald/sky/violet/slate）或 #RRGGBB")
 ]
-ProjectRef = Annotated[str | None, Field(description="项目 UUID 或 Key，如 MEOW")]
+ProjectRef = Annotated[str | None, Field(description="计划 UUID 或 Key，如 MEOW")]
 TaskRef = Annotated[str | None, Field(description="任务 UUID 或编号，如 MEOW-3")]
 
 
@@ -809,6 +813,7 @@ async def list_todos(
         Literal["inbox", "today", "upcoming", "all", "completed"],
         Field(description="inbox 未归类；today 今日到期及逾期；upcoming 今日之后；completed 已完成"),
     ] = "all",
+    linked_note_id: Annotated[str | None, Field(description="只列出关联此笔记的待办")] = None,
     list_id: Annotated[str | None, Field(description="仅该清单")] = None,
     priority: Annotated[
         Literal["low", "medium", "high"] | None, Field(description="优先级")
@@ -827,7 +832,7 @@ async def list_todos(
     limit: Limit = 50,
     offset: Offset = 0,
 ) -> dict[str, Any]:
-    """查询个人待办 todos（含子任务、清单名、各视图计数 counts），例如今日待办、逾期、某清单或指派给我的事项。项目看板任务用 query_tasks。"""
+    """查询个人待办 todos（含子任务、清单名、各视图计数 counts），例如今日待办、逾期、某清单或指派给我的事项。计划任务用 query_tasks。"""
     actor = _require_actor("todos:read")
     parsed_today = _parse_optional_date(today)
     async with _mcp_session() as db:
@@ -841,6 +846,7 @@ async def list_todos(
             tenant_id=actor.tenant_id,
             view=view,
             list_id=_clean(list_id),
+            linked_note_id=_clean(linked_note_id),
             priority=priority,
             assignee_user_id=_assignee(actor, assignee_user_id),
             tag=tag,
@@ -883,7 +889,7 @@ async def manage_todo(
 ) -> dict[str, Any]:
     """新建、完成（勾选）、编辑、指派、删除、恢复个人待办 todo / 提醒事项。"""
     actor = _require_actor("todos:write")
-    async with _mcp_session(all_notes=True) as db:
+    async with _mcp_session() as db:
         if action == "create":
             item = await todos_service.create_todo(
                 db,
@@ -984,20 +990,23 @@ async def manage_todo_list(
 @mcp_server.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def query_tasks(
     mode: Annotated[
-        Literal["projects", "board", "list", "detail"],
+        Literal["projects", "board", "list", "detail", "templates", "today"],
         Field(
-            description="projects 全部项目及泳道；board 单个项目看板（需 project_id）；list 按条件跨项目分页；detail 单条任务（需 task_id）"
+            description="templates 计划模板；today 今日到期与逾期未完成任务（排除归档）；projects 全部计划及阶段；board 单个计划看板（需 project_id）；list 按条件跨计划分页；detail 单条任务（需 task_id）"
         ),
     ] = "list",
+    locale: Annotated[PlanLocale, Field(description="模板语言")] = "zh-CN",
+    linked_note_id: Annotated[str | None, Field(description="projects / list / today 按关联笔记筛选")] = None,
+    archived: Annotated[bool | None, Field(description="projects / list 按计划归档状态筛选，默认全部")] = None,
     project_id: ProjectRef = None,
     task_id: TaskRef = None,
-    column_id: Annotated[str | None, Field(description="仅 list：泳道 UUID 或名称")] = None,
+    column_id: Annotated[str | None, Field(description="仅 list 和 today：阶段 UUID 或名称")] = None,
     category: Annotated[
         Literal["todo", "in_progress", "done"] | None,
-        Field(description="仅 list：泳道状态分类；查未完成时分别查 todo 与 in_progress"),
+        Field(description="仅 list 和 today：阶段状态分类；查未完成时分别查 todo 与 in_progress"),
     ] = None,
     issue_type: Annotated[
-        Literal["task", "story", "bug", "epic"] | None, Field(description="任务类型")
+        Literal["task", "story", "bug", "epic"] | None, Field(description="高级类型（可选）")
     ] = None,
     priority: Annotated[
         Literal["low", "medium", "high", "urgent"] | None, Field(description="优先级")
@@ -1005,20 +1014,26 @@ async def query_tasks(
     assignee_user_id: AssigneeFilter = None,
     tag: Tag = None,
     q: Annotated[str | None, Field(description="标题 / 描述 / 标签 / 编号包含的文字")] = None,
-    overdue_only: Annotated[bool, Field(description="仅 list：仅逾期未完成")] = False,
+    overdue_only: Annotated[bool, Field(description="list 和 today：仅逾期未完成")] = False,
     due_from: DueFrom = None,
     due_to: DueTo = None,
     today: Today = None,
     limit: Limit = 50,
     offset: Offset = 0,
 ) -> dict[str, Any]:
-    """查询项目看板任务 tasks（Jira 风格 issue / kanban）：项目列表、看板进度、按条件筛选、单条详情。日常个人待办用 list_todos。"""
+    """查询个人或共同计划、阶段进度和具体任务。完成数为 total_count 减 open_count。按日期范围查 list 可生成日历。独立待办用 list_todos。"""
     actor = _require_actor("tasks:read")
     parsed_today = _parse_optional_date(today)
     async with _mcp_session() as db:
+        if mode == "templates":
+            return {"templates": plan_templates(locale)}
         if mode == "projects":
             projects = await tasks_service.list_projects(db, actor.tenant_id)
-            return {"projects": [_dump(p) for p in projects]}
+            return {"projects": [
+                _dump(p) for p in projects
+                if (archived is None or (p.archived_at is not None) == archived)
+                and (not linked_note_id or p.linked_note_id == linked_note_id)
+            ]}
 
         if mode == "detail" or _clean(task_id):
             ref = _need(task_id, "mode='detail' 必须提供 task_id（UUID 或编号如 MEOW-3）")
@@ -1039,7 +1054,7 @@ async def query_tasks(
                 db,
                 tenant_id=actor.tenant_id,
                 project_id=_need(
-                    project_id, "mode='board' 必须提供 project_id（UUID 或项目 Key 如 MEOW）"
+                    project_id, "mode='board' 必须提供 project_id（UUID 或计划 Key 如 MEOW）"
                 ),
                 **filters,
             )
@@ -1051,6 +1066,9 @@ async def query_tasks(
             project_id=_clean(project_id),
             column_id=_clean(column_id),
             category=category,
+            archived=archived,
+            today_only=mode == "today",
+            linked_note_id=_clean(linked_note_id),
             overdue_only=overdue_only,
             due_from=_parse_optional_date(due_from),
             due_to=_parse_optional_date(due_to),
@@ -1071,13 +1089,13 @@ async def manage_task(
     ] = None,
     project_id: ProjectRef = None,
     column_id: Annotated[
-        str | None, Field(description="所在 / 目标泳道的 UUID 或名称；create 默认首个泳道")
+        str | None, Field(description="所在 / 目标阶段的 UUID 或名称；create 默认首个阶段")
     ] = None,
     target_index: Annotated[
-        int | None, Field(description="move / update：在泳道内的位置，0 为最前；默认排到末尾")
+        int | None, Field(description="move / update：在阶段内的位置，0 为最前；默认排到末尾")
     ] = None,
     issue_type: Annotated[
-        Literal["task", "story", "bug", "epic"] | None, Field(description="任务类型，默认 task")
+        Literal["task", "story", "bug", "epic"] | None, Field(description="高级类型（可选），默认 task")
     ] = None,
     title: Annotated[str | None, Field(description="标题")] = None,
     description: Annotated[str | None, Field(description="详细描述")] = None,
@@ -1091,16 +1109,16 @@ async def manage_task(
     linked_note_id: LinkedNoteId = None,
     assignee_user_id: Assignee = None,
 ) -> dict[str, Any]:
-    """新建、编辑、指派、移动泳道（变更状态）、删除、恢复项目看板任务 task / issue / bug。标记完成即 move 到 done 类泳道。"""
+    """为计划添加、编辑、指派、删除或恢复任务。用 move 更新阶段，移至 done 类阶段即完成。可关联笔记并用 subtasks 拆分步骤。"""
     actor = _require_actor("tasks:write")
-    async with _mcp_session(all_notes=True) as db:
+    async with _mcp_session() as db:
         if action == "create":
             item = await tasks_service.create_task(
                 db,
                 actor,
                 TaskCreate(
                     project_id=_need(
-                        project_id, "创建任务必须提供 project_id（UUID 或项目 Key 如 MEOW）"
+                        project_id, "创建任务必须提供 project_id（UUID 或计划 Key 如 MEOW）"
                     ),
                     column_id=_clean(column_id),
                     issue_type=issue_type or "task",
@@ -1119,7 +1137,7 @@ async def manage_task(
         task_id = _need(task_id, f"action='{action}' 必须提供 task_id（UUID 或编号如 MEOW-3）")
 
         if action == "move":
-            dest = _need(column_id, "action='move' 必须提供 column_id（目标泳道 UUID 或名称）")
+            dest = _need(column_id, "action='move' 必须提供 column_id（目标阶段 UUID 或名称）")
             item = await tasks_service.move_task(
                 db,
                 actor,
@@ -1175,59 +1193,74 @@ async def manage_task_project(
             "restore_column",
             "reorder_columns",
         ],
-        Field(description="create 需 name；其余需 project_id；*_column 操作泳道"),
+        Field(description="create 需 name；其余需 project_id；*_column 操作阶段"),
     ],
     project_id: Annotated[
-        str | None, Field(description="项目 UUID 或 Key，如 MEOW；restore 仅支持 UUID")
+        str | None, Field(description="计划 UUID 或 Key，如 MEOW；restore 仅支持 UUID")
     ] = None,
     name: Annotated[
-        str | None, Field(description="项目名称；create_column / update_column 时为泳道名称")
+        str | None, Field(description="计划名称；create_column / update_column 时为阶段名称")
     ] = None,
     key: Annotated[
-        str | None, Field(description="项目 Key，2~10 位大写字母或数字；create 可省略自动生成")
+        str | None, Field(description="计划 Key，2~10 位大写字母或数字；create 可省略自动生成")
     ] = None,
-    description: Annotated[str | None, Field(description="项目简介")] = None,
+    description: Annotated[str | None, Field(description="计划简介")] = None,
     color: Color = None,
+    template: Annotated[PlanTemplate, Field(description="新建计划模板，见 query_tasks(mode='templates')")] = "general",
+    locale: Annotated[PlanLocale, Field(description="新建模板的阶段语言")] = "zh-CN",
+    icon: Annotated[str | None, Field(description="计划图标，如 ✈️；空字符串清除")] = None,
+    cover: Annotated[Literal["sky", "forest", "sunset", "lavender", ""] | None, Field(description="计划封面；空字符串清除")] = None,
+    archived: Annotated[bool | None, Field(description="update 时 true 归档，false 取消归档")] = None,
+    linked_note_id: LinkedNoteId = None,
     columns: Annotated[
         list[TaskColumnInput] | None,
-        Field(description="仅 create：自定义泳道；省略则建 待规划 / 进行中 / 评审中 / 已完成"),
+        Field(description="仅 create：自定义阶段优先于模板；通用模板为 待开始 / 进行中 / 已完成"),
     ] = None,
     column_id: Annotated[
-        str | None, Field(description="update_column / delete_column：泳道 UUID 或名称；restore_column 仅支持 UUID")
+        str | None, Field(description="update_column / delete_column：阶段 UUID 或名称；restore_column 仅支持 UUID")
     ] = None,
     category: Annotated[
         Literal["todo", "in_progress", "done"] | None,
-        Field(description="泳道状态分类；done 类泳道中的任务视为已完成"),
+        Field(description="阶段状态分类；done 类阶段中的任务视为已完成"),
     ] = None,
-    wip_limit: Annotated[int | None, Field(description="泳道在制品上限；0 清除")] = None,
+    wip_limit: Annotated[int | None, Field(description="阶段任务数量上限；0 清除")] = None,
     target_column_id: Annotated[
-        str | None, Field(description="仅 delete_column：原有任务迁入的泳道 UUID 或名称")
+        str | None, Field(description="仅 delete_column：原有任务迁入的阶段 UUID 或名称")
     ] = None,
     column_ids: Annotated[
-        list[str] | None, Field(description="仅 reorder_columns：按新顺序排列的全部泳道")
+        list[str] | None, Field(description="仅 reorder_columns：按新顺序排列的全部阶段")
     ] = None,
 ) -> dict[str, Any]:
-    """新建、编辑、删除、恢复看板项目 project，以及增删改、恢复、重排其泳道 column / 状态列。查看项目与泳道用 query_tasks(mode='projects')。"""
+    """创建、编辑、归档、删除或恢复计划，管理计划阶段。用 query_tasks(mode='projects') 查看进度。"""
     actor = _require_actor("tasks:write")
-    async with _mcp_session(all_notes=True) as db:
+    async with _mcp_session() as db:
         if action == "create":
             proj = await tasks_service.create_project(
                 db,
                 actor,
                 TaskProjectCreate(
-                    name=_need(name, "创建项目必须提供 name"),
+                    name=_need(name, "创建计划必须提供 name"),
                     key=key,
                     description=description or "",
                     color=color if color is not None else "violet",
                     columns=columns,
+                    template=template,
+                    locale=locale,
+                    icon=icon,
+                    cover=cover or None,
+                    linked_note_id=_clean(linked_note_id),
                 ),
             )
             return _dump(proj)
 
-        project_id = _need(project_id, f"action='{action}' 必须提供 project_id（UUID 或项目 Key）")
+        project_id = _need(project_id, f"action='{action}' 必须提供 project_id（UUID 或计划 Key）")
 
         if action == "update":
-            fields = _given(name=name, key=key, description=description)
+            fields = _given(name=name, key=key, description=description, icon=icon, archived=archived)
+            if linked_note_id is not None:
+                fields["linked_note_id"] = _clean(linked_note_id)
+            if cover is not None:
+                fields["cover"] = cover or None
             if color is not None:
                 fields["color"] = _clean(color)
             return _dump(
@@ -1249,7 +1282,7 @@ async def manage_task_project(
                 actor,
                 project_id,
                 TaskColumnInput(
-                    name=_need(name, "新增泳道必须提供 name"),
+                    name=_need(name, "新增阶段必须提供 name"),
                     category=category or "todo",
                     color=color,
                     wip_limit=wip_limit or None,
@@ -1294,7 +1327,7 @@ async def manage_task_project(
 @mcp_server.tool(annotations=WRITE_MUTATION_ANNOTATIONS)
 async def manage_subtask(
     parent_type: Annotated[
-        Literal["todo", "task"], Field(description="所属对象：todo 待办，task 看板任务")
+        Literal["todo", "task"], Field(description="所属对象：todo 待办，task 计划任务")
     ],
     parent_id: Annotated[str, Field(description="待办 id，或任务 UUID / 编号如 MEOW-3")],
     action: Annotated[
@@ -1314,7 +1347,7 @@ async def manage_subtask(
         Field(description="仅 update 且 parent_type='task'：优先级"),
     ] = None,
 ) -> dict[str, Any]:
-    """为待办 todo 或看板任务 task 批量添加、勾选完成、修改、删除、恢复子任务 subtask / 检查项 checklist。"""
+    """为待办 todo 或计划任务 task 批量添加、勾选完成、修改、删除、恢复子任务 subtask / 检查项 checklist。"""
     actor = _require_actor(f"{parent_type}s:write")
     is_todo = parent_type == "todo"
     parent_id = _need(parent_id, "必须提供 parent_id")
@@ -2144,7 +2177,7 @@ async def list_trash(
     limit: Limit = 50,
     offset: Offset = 0,
 ) -> dict[str, Any]:
-    """查看回收站 trash 中已删除的内容（笔记、待办、任务、知识库与文档、记忆、附件、子任务、泳道、邀请码、Embedding 模型及各类容器），最近删除的在前。恢复时将 id 传给对应 manage_* 工具的 restore 操作。"""
+    """查看回收站 trash 中已删除的内容（笔记、待办、任务、知识库与文档、记忆、附件、子任务、阶段、邀请码、Embedding 模型及各类容器），最近删除的在前。恢复时将 id 传给对应 manage_* 工具的 restore 操作。"""
     actor = _require_actor()
 
     def visible(item: TrashItemOut) -> bool:
@@ -2207,7 +2240,7 @@ async def list_people(
         ShareableResourceType | None, Field(description="查看该类对象的成员；与 resource_id 同传")
     ] = None,
     resource_id: Annotated[
-        str | None, Field(description="笔记 / 分组 / 清单 id，或项目 UUID / Key 如 MEOW")
+        str | None, Field(description="笔记 / 分组 / 清单 id，或计划 UUID / Key 如 MEOW")
     ] = None,
     lookup: Annotated[
         str | None, Field(description="按 8 位用户 ID 或完整邮箱精确查找用户及好友关系")
@@ -2287,14 +2320,14 @@ async def manage_collaborator(
     ],
     resource_type: Annotated[ShareableResourceType, Field(description="共享对象类型")],
     resource_id: Annotated[
-        str, Field(description="笔记 / 分组 / 清单 id，或项目 UUID / Key 如 MEOW")
+        str, Field(description="笔记 / 分组 / 清单 id，或计划 UUID / Key 如 MEOW")
     ],
     user: Annotated[str, Field(description="好友的用户 id、8 位用户 ID 或邮箱；\"me\" 为自己")],
     role: Annotated[
         CollaboratorRole, Field(description="仅 set：editor 可编辑，viewer 只读")
     ] = "editor",
 ) -> dict[str, Any]:
-    """与好友共享 share 笔记、笔记分组、待办清单或看板项目：邀请协作者 collaborator、调整权限、移除成员或退出协作。单条待办 / 任务通过其清单 / 项目共享。"""
+    """与好友共享 share 笔记、笔记分组、待办清单或计划：邀请协作者 collaborator、调整权限、移除成员或退出协作。单条待办 / 任务通过其清单 / 计划共享。"""
     actor = _require_actor("friends:write")
     _require_family(RESOURCE_SCOPE_FAMILY[resource_type], "write")
     async with _mcp_session(all_notes=True) as db:
@@ -2764,13 +2797,14 @@ async def resource_today_todos() -> str:
 
 @mcp_server.resource("meow://tasks/board")
 async def resource_tasks_board() -> str:
-    """当前账户全部任务项目及首个活跃项目的完整看板泳道概览。"""
+    """当前账户全部计划及首个活跃计划的完整看板阶段概览。"""
     actor = _require_actor("tasks:read")
     async with _mcp_session() as db:
         projects = await tasks_service.list_projects(db, actor.tenant_id)
+        active = next((p for p in projects if not p.archived_at), None)
         active_board = (
-            await tasks_service.get_project_board(db, actor.tenant_id, projects[0].id)
-            if projects
+            await tasks_service.get_project_board(db, actor.tenant_id, active.id)
+            if active
             else None
         )
         return json.dumps(

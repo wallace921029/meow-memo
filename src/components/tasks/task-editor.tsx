@@ -250,6 +250,20 @@ export function TaskEditor({
     }
   }
 
+  async function createLinkedNote() {
+    if (!title.trim() || isReadOnly || saving) return;
+    setSaving(true);
+    try {
+      const {data} = await api.post<{id:string}>("/notes",{title:title.trim(),content:description});
+      setLinkedNoteId(data.id);
+      toast.add({title:t("tasks.noteCreated"),type:"success"});
+    } catch (err) {
+      toast.add({title:getApiError(err,t("tasks.saveFailed")),type:"error"});
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (isReadOnly || saving || attachments.progress !== null || !title.trim()) return;
@@ -290,7 +304,7 @@ export function TaskEditor({
           subtasks: draftSubtasks,
         });
         await attachments.saveDrafts(res.data.id);
-        toast.add({ title: t("tasks.createdToast", { key: res.data.issue_key }), type: "success" });
+        toast.add({ title: t("tasks.createdToast"), type: "success" });
       }
       if (form.isConnected) onSaved();
     } catch (err) {
@@ -301,7 +315,7 @@ export function TaskEditor({
   }
 
   const headerTitle = task
-    ? `${task.issue_key} · ${t("tasks.editDialogTitle")}`
+    ? t("tasks.editDialogTitle")
     : t("tasks.createDialogTitle");
 
   const saveButton = isReadOnly ? null : (
@@ -331,11 +345,6 @@ export function TaskEditor({
       ) : (
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            {task && (
-              <span className="rounded-md bg-secondary px-1.5 py-0.5 font-mono text-xs font-semibold text-primary">
-                {task.issue_key}
-              </span>
-            )}
             <span>{t(task ? "tasks.editDialogTitle" : "tasks.createDialogTitle")}</span>
           </DialogTitle>
           <DialogDescription>{t("tasks.editorDesc")}</DialogDescription>
@@ -381,8 +390,7 @@ export function TaskEditor({
             />
           </div>
 
-          {/* Swimlane Status + Issue Type */}
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div>
             <div className="min-w-0 space-y-2">
               <Label className="md:text-xs">{t("tasks.statusLabel")}</Label>
               <Select value={columnId} onValueChange={(val) => val && setColumnId(val)}>
@@ -415,33 +423,6 @@ export function TaskEditor({
               </Select>
             </div>
 
-            <div
-              role="group"
-              aria-labelledby="task-type-label"
-              className="min-w-0 space-y-2"
-            >
-              <Label id="task-type-label" className="md:text-xs">
-                {t("tasks.typeLabel")}
-              </Label>
-              <div className="grid h-11 grid-cols-4 gap-1 rounded-xl bg-secondary p-1 md:h-9.5">
-                {(["task", "story", "bug", "epic"] as const).map((tp) => {
-                  const meta = TASK_ISSUE_TYPE_META[tp];
-                  const Icon = meta.icon;
-                  return (
-                    <button
-                      key={tp}
-                      type="button"
-                      aria-pressed={issueType === tp}
-                      onClick={() => setIssueType(tp)}
-                      className="inline-flex h-full items-center justify-center gap-1 rounded-lg px-1 text-xs font-medium text-muted-foreground transition-colors aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:shadow-xs"
-                    >
-                      <Icon className={`size-3.25 shrink-0 ${meta.iconClass}`} />
-                      <span className="truncate">{t(meta.labelKey)}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
           </div>
 
           {/* Priority + Due Date */}
@@ -582,7 +563,7 @@ export function TaskEditor({
             />
           </div>
 
-          {/* Jira-style Subtasks with Status Progression */}
+
           <div className="space-y-2">
             <Label className="md:text-xs">
               {totalSubCount > 0
@@ -697,6 +678,41 @@ export function TaskEditor({
 
           {/* Linked Note Tree Picker */}
           <LinkedNotePicker value={linkedNoteId} onChange={setLinkedNoteId} />
+          {!linkedNoteId && !isReadOnly && <Button type="button" size="sm" variant="outline" disabled={!title.trim() || saving} onClick={() => void createLinkedNote()}>
+            <Plus size={14}/>{t("tasks.toNote")}
+          </Button>}
+          {linkedNoteId && <a href={`/notes?id=${linkedNoteId}`} target="_blank" rel="noreferrer" className="text-xs text-primary">{t("tasks.openNote")} ↗</a>}
+          <details className="space-y-2">
+            <summary className="cursor-pointer text-xs text-muted-foreground">{t("tasks.advanced")}</summary>
+            {task && <code className="text-xs">{task.issue_key}</code>}
+            <div
+              role="group"
+              aria-labelledby="task-type-label"
+              className="min-w-0 space-y-2"
+            >
+              <Label id="task-type-label" className="md:text-xs">
+                {t("tasks.typeLabel")}
+              </Label>
+              <div className="grid h-11 grid-cols-4 gap-1 rounded-xl bg-secondary p-1 md:h-9.5">
+                {(["task", "story", "bug", "epic"] as const).map((tp) => {
+                  const meta = TASK_ISSUE_TYPE_META[tp];
+                  const Icon = meta.icon;
+                  return (
+                    <button
+                      key={tp}
+                      type="button"
+                      aria-pressed={issueType === tp}
+                      onClick={() => setIssueType(tp)}
+                      className="inline-flex h-full items-center justify-center gap-1 rounded-lg px-1 text-xs font-medium text-muted-foreground transition-colors aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:shadow-xs"
+                    >
+                      <Icon className={`size-3.25 shrink-0 ${meta.iconClass}`} />
+                      <span className="truncate">{t(meta.labelKey)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </details>
         </div>
       </Body>
 

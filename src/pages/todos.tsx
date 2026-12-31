@@ -32,6 +32,7 @@ import type {
   TodoItem,
   TodoList,
   TodoPage,
+  TaskPage,
   TodoPriority,
   TodoSmartView,
   TodoSubtask,
@@ -138,6 +139,10 @@ export default function TodosPage() {
     all: 0,
     completed: 0,
   });
+  const [planPage, setPlanPage] = useState<TaskPage | null>(null);
+  const [planTotal, setPlanTotal] = useState(0);
+  const [planCursor, setPlanCursor] = useState({filter:"",offset:0});
+  const isToday = !selectedListId && activeView === "today";
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -183,6 +188,7 @@ export default function TodosPage() {
   const loadedCountRef = useRef(0);
   const handledRequestedIdRef = useRef<string | null>(null);
 
+  const planOffset = planCursor.filter === filterKey ? planCursor.offset : 0;
   const todayStr = dayjs().format("YYYY-MM-DD");
   const tomorrowStr = dayjs().add(1, "day").format("YYYY-MM-DD");
 
@@ -228,6 +234,40 @@ export default function TodosPage() {
     },
     [activeView, debouncedQuery, priorityFilter, selectedListId, showCompletedInList],
   );
+
+  useEffect(() => {
+    if (!showingList) return;
+    const controller = new AbortController();
+    const refresh = async () => {
+      const params = {today_only: true, today: dayjs().format("YYYY-MM-DD")};
+      const filter = isToday && (debouncedQuery || priorityFilter !== "all");
+      try {
+        const result = await api.get<TaskPage>("/tasks", {
+          signal: controller.signal,
+          params: {...params, limit: isToday ? 10 : 1, offset: planOffset, q: isToday ? debouncedQuery : undefined,
+            priority: isToday && priorityFilter !== "all" ? priorityFilter : undefined},
+        });
+        if (planOffset && result.data.total <= planOffset) {
+          setPlanCursor({filter:filterKey,offset:0});
+          return;
+        }
+        if (!filter) setPlanTotal(result.data.total);
+        setPlanPage(isToday ? result.data : null);
+      } catch (err) {
+        if (!controller.signal.aborted && isToday) {
+          toast.add({title: getApiError(err, t("tasks.loadFailed")), type: "error"});
+        }
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 20000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [showingList, isToday, debouncedQuery, priorityFilter, planOffset, filterKey, t]);
 
   const fetchTodosPage = useCallback(
     async ({
@@ -526,7 +566,7 @@ export default function TodosPage() {
       label: t("todos.viewToday"),
       icon: CalendarClock,
       iconClass: "text-amber-500",
-      count: counts.today,
+      count: counts.today + planTotal,
     },
     {
       id: "upcoming" as const,
@@ -883,7 +923,7 @@ export default function TodosPage() {
               {activeHeaderTitle}
             </span>
             <span className="shrink-0 rounded-full bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
-              {total}
+              {total + (isToday ? planPage?.total ?? 0 : 0)}
             </span>
           </button>
 
@@ -911,7 +951,7 @@ export default function TodosPage() {
           )}
           <h1 className="truncate text-sm font-bold tracking-tight">{activeHeaderTitle}</h1>
           <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
-            {t("todos.countBadge", { count: total })}
+            {t("todos.countBadge", { count: total + (isToday ? planPage?.total ?? 0 : 0) })}
           </span>
         </div>
 
@@ -1117,12 +1157,30 @@ export default function TodosPage() {
             </form>
           )}
 
+          {isToday && planPage && planPage.total > 0 && (
+            <section className="mb-4 space-y-1 rounded-2xl border border-border/60 bg-card/50 p-3">
+              <h3 className="px-2 py-1 text-xs font-medium text-muted-foreground">{t("tasks.todayTasks")} · {planPage.total}</h3>
+              {planPage.items.map(task => (
+                <button key={task.id} onClick={() => navigate(`/tasks?id=${task.id}`)}
+                  className="flex w-full items-center gap-2 rounded-xl px-2 py-2 text-left hover:bg-secondary">
+                  <ListChecks className="size-4 shrink-0 text-primary" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm">{task.title}</span>
+                    <span className="block truncate text-xs text-muted-foreground">{task.project_name} · {task.column_name}</span>
+                  </span>
+                  <span className={task.is_overdue ? "text-xs text-rose-500" : "text-xs text-muted-foreground"}>{task.due_date}</span>
+                </button>
+              ))}
+              {planOffset > 0 && <button className="px-2 py-1 text-xs text-primary" onClick={() => setPlanCursor({filter:filterKey,offset:planOffset-10})}>{t("tasks.previous")}</button>}
+              {planPage.has_more && <button className="px-2 py-1 text-xs text-primary" onClick={() => setPlanCursor({filter:filterKey,offset:planOffset+10})}>{t("tasks.nextPage")}</button>}
+            </section>
+          )}
           {/* List Body */}
           {loading ? (
             <div className="py-20 text-center text-xs text-muted-foreground">
               {t("todos.loadingList")}
             </div>
-          ) : todos.length === 0 ? (
+          ) : todos.length === 0 && isToday && (!planPage || planPage.total > 0) ? null : todos.length === 0 ? (
             <div className="mx-auto mt-8 flex max-w-sm flex-col items-center rounded-3xl border border-dashed border-border bg-secondary/40 px-6 py-14 text-center">
               <MeowEmptyCat variant="writing" size={68} className="mb-3" />
               <div className="text-sm font-semibold">{t("todos.emptyTitle")}</div>

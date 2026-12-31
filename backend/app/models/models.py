@@ -488,7 +488,7 @@ class TodoSubtask(Base):
 
 
 class TaskProject(Base):
-    """Jira-style project board containing customizable status swimlanes and tasks."""
+    """Personal or shared plan with customizable stages."""
 
     __tablename__ = "task_projects"
     __table_args__ = (
@@ -504,6 +504,10 @@ class TaskProject(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     color: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    icon: Mapped[str | None] = mapped_column(String(32))
+    cover: Mapped[str | None] = mapped_column(String(24))
+    linked_note_id: Mapped[str | None] = mapped_column(String(36))
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     next_issue_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -541,7 +545,7 @@ class TaskColumn(Base):
 
 
 class TaskItem(Base):
-    """Jira-style issue/task card inside a project's status swimlane."""
+    """Task card in a plan stage."""
 
     __tablename__ = "task_items"
     __table_args__ = (
@@ -595,7 +599,7 @@ class TaskItem(Base):
 
 
 class TaskSubtask(Base):
-    """Subtask belonging to a TaskItem, with its own Jira status (todo | in_progress | done)."""
+    """Subtask belonging to a TaskItem, with its own status (todo | in_progress | done)."""
 
     __tablename__ = "task_subtasks"
     __table_args__ = (Index("ix_task_subtasks_tenant_task", "tenant_id", "task_id"),)

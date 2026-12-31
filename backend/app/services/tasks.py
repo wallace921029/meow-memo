@@ -18,7 +18,6 @@ from app.models.models import (
 )
 from app.schemas.friends import AccessRole, UserBriefOut
 from app.schemas.tasks import (
-    DEFAULT_TASK_COLUMNS,
     TaskBoardLaneOut,
     TaskBoardOut,
     TaskColumnInput,
@@ -35,6 +34,7 @@ from app.schemas.tasks import (
     TaskSubtaskOut,
     TaskSubtaskUpdate,
     TaskUpdate,
+    plan_templates,
 )
 from app.services.audit import ActorContext, record_audit
 from app.services.friends import (
@@ -46,6 +46,7 @@ from app.services.friends import (
     resolve_task_project_access,
     role_at_least,
     validate_assignee_for_resource,
+    visible_linked_notes,
 )
 from app.services.notes import normalize_tags
 from app.services.storage import check_storage_quota, text_bytes
@@ -194,7 +195,7 @@ async def _ensure_column_exists(
         )
         col = res_by_name.scalars().first()
     if col is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="状态泳道不存在")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="阶段不存在")
     return col
 
 
@@ -338,6 +339,10 @@ async def _build_task_outs(
                 last_edited_by=briefs.get(t.updated_by_user_id or t.tenant_id),
             )
         )
+    visible = await visible_linked_notes(db, viewer_id, (item.linked_note_id for item in outs))
+    for item in outs:
+        if item.linked_note_id not in visible:
+            item.linked_note_id = None
     return outs
 
 
@@ -415,6 +420,7 @@ async def list_projects(db: AsyncSession, tenant_id: str) -> list[TaskProjectOut
     collab_counts = await load_collaborator_counts(db, "task_project", project_ids)
     briefs = await load_user_briefs(db, tenant_id, [p.tenant_id for p in projects])
 
+    visible = await visible_linked_notes(db, tenant_id, (p.linked_note_id for p in projects))
     result: list[TaskProjectOut] = []
     for p in projects:
         p_cols = [to_column_out(col, col_counts.get(col.id, 0)) for col in cols_by_project[p.id]]
@@ -427,6 +433,10 @@ async def list_projects(db: AsyncSession, tenant_id: str) -> list[TaskProjectOut
                 name=p.name,
                 description=p.description,
                 color=p.color,
+                icon=p.icon,
+                cover=p.cover,
+                linked_note_id=p.linked_note_id if p.linked_note_id in visible else None,
+                archived_at=ensure_utc(p.archived_at),
                 sort_order=p.sort_order,
                 open_count=proj_open.get(p.id, 0),
                 total_count=proj_total.get(p.id, 0),
@@ -464,13 +474,18 @@ async def create_project(
         if data.key in existing_keys:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"项目标识 Key「{data.key}」已存在，请换一个",
+                detail=f"计划标识 Key「{data.key}」已存在，请换一个",
             )
         proj_key = data.key
     else:
         proj_key = _derive_project_key(data.name, existing_keys)
 
+    await _validate_linked_note(db, actor.tenant_id, data.linked_note_id)
+    preset = next(p for p in plan_templates(data.locale) if p["id"] == data.template)
     project = TaskProject(
+        cover=data.cover,
+        icon=data.icon if data.icon is not None else preset["icon"],
+        linked_note_id=data.linked_note_id,
         tenant_id=actor.tenant_id,
         key=proj_key,
         name=data.name.strip(),
@@ -512,7 +527,7 @@ async def create_project(
             db.add(col)
             created_cols.append(col)
     else:
-        for idx, default_col in enumerate(DEFAULT_TASK_COLUMNS):
+        for idx, default_col in enumerate(preset["columns"]):
             col = TaskColumn(
                 tenant_id=actor.tenant_id,
                 project_id=project.id,
@@ -531,7 +546,7 @@ async def create_project(
         "create_task_project",
         "task_project",
         project.id,
-        f"创建任务项目「{project.name}」({project.key})",
+        f"创建计划「{project.name}」({project.key})",
     )
     await db.commit()
     await db.refresh(project)
@@ -545,6 +560,10 @@ async def create_project(
         name=project.name,
         description=project.description,
         color=project.color,
+        icon=project.icon,
+        cover=project.cover,
+        linked_note_id=project.linked_note_id,
+        archived_at=ensure_utc(project.archived_at),
         sort_order=project.sort_order,
         open_count=0,
         total_count=0,
@@ -563,9 +582,18 @@ async def update_project(
 ) -> TaskProjectOut:
     project, role = await resolve_task_project_access(db, actor.tenant_id, project_id)
     if role != "owner":
-        raise HTTPException(status_code=403, detail="只有项目所有者可以修改项目设置")
+        raise HTTPException(status_code=403, detail="只有计划所有者可以修改计划设置")
 
     fields_set = data.model_fields_set
+    if data.archived is not None and data.archived != (project.archived_at is not None):
+        project.archived_at = utcnow() if data.archived else None
+    if "icon" in fields_set:
+        project.icon = data.icon
+    if "cover" in fields_set:
+        project.cover = data.cover
+    if "linked_note_id" in fields_set:
+        await _validate_linked_note(db, actor.tenant_id, data.linked_note_id)
+        project.linked_note_id = data.linked_note_id
     if "key" in fields_set and data.key is not None and data.key != project.key:
         dup_res = await db.execute(
             select(TaskProject.id).where(
@@ -578,7 +606,7 @@ async def update_project(
         if dup_res.scalar_one_or_none() is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"项目标识 Key「{data.key}」已存在",
+                detail=f"计划标识 Key「{data.key}」已存在",
             )
         project.key = data.key
     if "name" in fields_set and data.name is not None:
@@ -597,7 +625,7 @@ async def update_project(
         "update_task_project",
         "task_project",
         project.id,
-        f"更新任务项目「{project.name}」({project.key})",
+        f"更新计划「{project.name}」({project.key})",
     )
     await db.commit()
 
@@ -605,13 +633,13 @@ async def update_project(
     for p in all_projects:
         if p.id == project.id:
             return p
-    raise HTTPException(status_code=404, detail="任务项目不存在")
+    raise HTTPException(status_code=404, detail="计划不存在")
 
 
 async def delete_project(db: AsyncSession, actor: ActorContext, project_id: str) -> None:
     project, role = await resolve_task_project_access(db, actor.tenant_id, project_id)
     if role != "owner":
-        raise HTTPException(status_code=403, detail="只有项目所有者可以删除任务项目")
+        raise HTTPException(status_code=403, detail="只有计划所有者可以删除计划")
 
     now = utcnow()
     project.deleted_at = now
@@ -631,7 +659,7 @@ async def delete_project(db: AsyncSession, actor: ActorContext, project_id: str)
         "delete_task_project",
         "task_project",
         project.id,
-        f"软删除任务项目「{project.name}」({project.key})",
+        f"软删除计划「{project.name}」({project.key})",
     )
     await db.commit()
 
@@ -641,7 +669,7 @@ async def create_column(
 ) -> TaskColumnOut:
     project, role = await resolve_task_project_access(db, actor.tenant_id, project_id)
     if not role_at_least(role, "editor"):
-        raise HTTPException(status_code=403, detail="当前为只读权限，无法管理泳道")
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法管理阶段")
 
     if data.sort_order is None:
         max_res = await db.execute(
@@ -668,7 +696,7 @@ async def create_column(
         "update_task_project",
         "task_project",
         project.id,
-        f"为项目「{project.name}」新增状态泳道「{col.name}」",
+        f"为计划「{project.name}」新增阶段「{col.name}」",
     )
     await db.commit()
     await db.refresh(col)
@@ -684,7 +712,7 @@ async def update_column(
 ) -> TaskColumnOut:
     project, role = await resolve_task_project_access(db, actor.tenant_id, project_id)
     if not role_at_least(role, "editor"):
-        raise HTTPException(status_code=403, detail="当前为只读权限，无法管理泳道")
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法管理阶段")
     col = await _ensure_column_exists(db, project.id, column_id)
     fields_set = data.model_fields_set
     prev_category = col.category
@@ -722,7 +750,7 @@ async def update_column(
         "update_task_project",
         "task_project",
         project.id,
-        f"更新项目「{project.name}」的泳道「{col.name}」",
+        f"更新计划「{project.name}」的阶段「{col.name}」",
     )
     await db.commit()
     await db.refresh(col)
@@ -741,7 +769,7 @@ async def reorder_columns(
 ) -> list[TaskColumnOut]:
     project, role = await resolve_task_project_access(db, actor.tenant_id, project_id)
     if not role_at_least(role, "editor"):
-        raise HTTPException(status_code=403, detail="当前为只读权限，无法调整泳道顺序")
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法调整阶段顺序")
     cols = await _load_project_columns(db, project.id)
     col_map = {c.id: c for c in cols}
     seen: list[str] = []
@@ -764,7 +792,7 @@ async def reorder_columns(
         "update_task_project",
         "task_project",
         project.id,
-        f"调整项目「{project.name}」泳道顺序",
+        f"调整计划「{project.name}」阶段顺序",
     )
     await db.commit()
 
@@ -784,23 +812,23 @@ async def delete_column(
 ) -> None:
     project, role = await resolve_task_project_access(db, actor.tenant_id, project_id)
     if not role_at_least(role, "editor"):
-        raise HTTPException(status_code=403, detail="当前为只读权限，无法删除泳道")
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法删除阶段")
     cols = await _load_project_columns(db, project.id)
     col = _match_column_in_list(cols, column_id)
     if col is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="状态泳道不存在")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="阶段不存在")
 
     remaining = [c for c in cols if c.id != col.id]
     if not remaining:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="项目至少需要保留一个状态泳道，无法删除最后一个泳道",
+            detail="计划至少需要保留一个阶段，无法删除最后一个阶段",
         )
 
     if target_column_id:
         target = _match_column_in_list(remaining, target_column_id)
         if target is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标迁移泳道不存在")
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标迁移阶段不存在")
     else:
         target = remaining[0]
 
@@ -821,7 +849,7 @@ async def delete_column(
         "update_task_project",
         "task_project",
         project.id,
-        f"删除项目「{project.name}」的泳道「{col_name}」（任务移至「{target.name}」）",
+        f"删除计划「{project.name}」的阶段「{col_name}」（任务移至「{target.name}」）",
     )
     await db.commit()
 
@@ -922,12 +950,17 @@ async def get_project_board(
     briefs = await load_user_briefs(db, tenant_id, [project.tenant_id])
 
     col_outs = [to_column_out(col, raw_col_counts.get(col.id, 0)) for col in cols]
+    visible = await visible_linked_notes(db, tenant_id, [project.linked_note_id])
     project_out = TaskProjectOut(
         id=project.id,
         key=project.key,
         name=project.name,
         description=project.description,
         color=project.color,
+        icon=project.icon,
+        cover=project.cover,
+        linked_note_id=project.linked_note_id if project.linked_note_id in visible else None,
+        archived_at=ensure_utc(project.archived_at),
         sort_order=project.sort_order,
         open_count=open_proj,
         total_count=total_proj,
@@ -967,6 +1000,9 @@ async def list_tasks_page(
     today: date | None = None,
     limit: int = 50,
     offset: int = 0,
+    linked_note_id: str | None = None,
+    today_only: bool = False,
+    archived: bool | None = None,
 ) -> TaskPageOut:
     if due_from is not None and due_to is not None and due_from > due_to:
         raise HTTPException(
@@ -1016,7 +1052,9 @@ async def list_tasks_page(
         for p in shared_projects:
             role_by_project[p.id] = shared_roles.get(p.id, "viewer")  # type: ignore[assignment]
 
-    proj_map = {p.id: p for p in projects}
+    if today_only:
+        archived = False
+    proj_map = {p.id: p for p in projects if archived is None or (p.archived_at is not None) == archived}
     if not proj_map:
         return TaskPageOut(items=[], total=0, limit=limit, offset=offset, has_more=False)
 
@@ -1038,6 +1076,9 @@ async def list_tasks_page(
         TaskItem.deleted_at.is_(None),
         TaskItem.project_id.in_(list(proj_map.keys())),
     ]
+    if linked_note_id:
+        await _validate_linked_note(db, tenant_id, linked_note_id)
+        conditions.append(TaskItem.linked_note_id == linked_note_id)
     if column_id:
         cleaned_cid = column_id.strip()
         matched_cids = [
@@ -1057,13 +1098,13 @@ async def list_tasks_page(
         conditions.append(TaskItem.priority == priority)
     if assignee_user_id:
         conditions.append(TaskItem.assignee_user_id == assignee_user_id)
-    if overdue_only:
+    if overdue_only or today_only:
         open_col_ids = [c.id for c in cols if c.category != "done"]
         if not open_col_ids:
             return TaskPageOut(items=[], total=0, limit=limit, offset=offset, has_more=False)
         conditions.append(TaskItem.column_id.in_(open_col_ids))
         conditions.append(TaskItem.due_date.is_not(None))
-        conditions.append(TaskItem.due_date < ref_today)
+        conditions.append(TaskItem.due_date < ref_today if overdue_only else TaskItem.due_date <= ref_today)
     if due_from is not None:
         conditions.append(TaskItem.due_date.is_not(None))
         conditions.append(TaskItem.due_date >= due_from)
@@ -1076,7 +1117,7 @@ async def list_tasks_page(
             await db.execute(
                 select(TaskItem)
                 .where(*conditions)
-                .order_by(asc(TaskItem.sort_order), desc(TaskItem.updated_at), TaskItem.id)
+                .order_by(asc(TaskItem.due_date if today_only else TaskItem.sort_order), desc(TaskItem.updated_at), TaskItem.id)
             )
         )
         .scalars()
@@ -1145,16 +1186,16 @@ async def get_task(
 async def create_task(db: AsyncSession, actor: ActorContext, data: TaskCreate) -> TaskOut:
     project, role = await resolve_task_project_access(db, actor.tenant_id, data.project_id)
     if not role_at_least(role, "editor"):
-        raise HTTPException(status_code=403, detail="当前为只读权限，无法在该项目中新建任务")
+        raise HTTPException(status_code=403, detail="当前为只读权限，无法在该计划中新建任务")
 
     cols = await _load_project_columns(db, project.id)
     if not cols:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该项目暂无状态泳道")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该计划暂无阶段")
 
     if data.column_id:
         column = _match_column_in_list(cols, data.column_id)
         if column is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标状态泳道不存在")
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标阶段不存在")
     else:
         column = cols[0]
 
@@ -1381,7 +1422,7 @@ async def move_task(
         "move_task",
         "task",
         item.id,
-        f"将任务 [{project.key}-{item.issue_number}]「{item.title}」移动至泳道「{target_col.name}」",
+        f"将任务 [{project.key}-{item.issue_number}]「{item.title}」移动至阶段「{target_col.name}」",
     )
     await db.commit()
     await db.refresh(item)

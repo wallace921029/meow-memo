@@ -50,6 +50,7 @@ COVERED = {
     "POST /todos/{todo_id}/subtasks": "manage_subtask:create",
     "PATCH /todos/{todo_id}/subtasks/{subtask_id}": "manage_subtask:update",
     "DELETE /todos/{todo_id}/subtasks/{subtask_id}": "manage_subtask:delete",
+    "GET /task-projects/templates": "query_tasks",
     "GET /task-projects": "query_tasks",
     "GET /task-projects/{project_id}/board": "query_tasks",
     "GET /tasks": "query_tasks",
@@ -171,6 +172,7 @@ IRREVERSIBLE = "irreversible: only a person may do this on the web"
 SESSION = "browser sign-in, an MCP key authenticates on its own"
 BUILT_IN_MODEL = "runs the built-in model: an agent reads, judges and writes by itself"
 NOT_EXPOSED = {
+    "POST /task-projects/suggestions": BUILT_IN_MODEL,
     "POST /wiki/lint": BUILT_IN_MODEL,
     "POST /wiki/compile": BUILT_IN_MODEL,
     "POST /wiki/compile/held": BUILT_IN_MODEL,
@@ -510,7 +512,7 @@ async def test_files_subtasks_and_columns_go_through_trash(client):
     todos_key = await _key(client, headers, ["todos:read", "todos:write"])
 
     todo = await _ok(client, key, "manage_todo", action="create", title="T", subtasks=["a", "b"])
-    await _ok(client, key, "manage_task_project", action="create", name="P", key="PRJ")
+    await _ok(client, key, "manage_task_project", action="create", name="P", key="PRJ", template="software")
     task = await _ok(
         client, key, "manage_task",
         action="create", project_id="PRJ", title="K", subtasks=["s"], column_id="评审中",
