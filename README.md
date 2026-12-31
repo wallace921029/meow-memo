@@ -1,10 +1,19 @@
-# Meow Memo (v1)
+<p align="center">
+  <img src="public/favicon.svg" alt="Meow Memo" width="96" height="96">
+</p>
 
-**English** | [简体中文](README.zh-CN.md)
+<h1 align="center">Meow Memo</h1>
 
-A multi-tenant notes and tiered memory system, built for people and AI agents to use together.
+<p align="center">A multi-tenant notes and tiered memory system, built for people and AI agents to use together.</p>
+
+<p align="center"><b>English</b> | <a href="README.zh-CN.md">简体中文</a></p>
+
+<p align="center">
+  <img src="docs/images/notes-en.webp" alt="A Markdown note in split view" width="100%">
+</p>
 
 - [Features](#features)
+- [Screenshots](#screenshots)
 - [Quick start](#quick-start)
 - [Deployment](#deployment)
 - [Connect an MCP client](#connect-an-mcp-client)
@@ -25,6 +34,14 @@ A multi-tenant notes and tiered memory system, built for people and AI agents to
 - **Multi-tenant, two databases**: Each account's data is isolated. Run on **SQLite** (default) or **PostgreSQL**.
 
 For details, see the [product and technical design](docs/v1-design.md) (in Chinese).
+
+## Screenshots
+
+| Plans | Todos |
+| :---: | :---: |
+| ![Plans](docs/images/plans-en.webp) | ![Todos](docs/images/todos-en.webp) |
+| **Memories** | **Library** |
+| ![Memories](docs/images/memories-en.webp) | ![Library](docs/images/library-en.webp) |
 
 ## Quick start
 
@@ -131,6 +148,8 @@ You can add, preview and download attachments on todos and tasks. For a new item
 Under **Settings → File management**, you can find images and attachments by module, type or name, check their storage use and delete them. Deleted files go to the trash: their links stop working until the files are restored, and they still count toward the quota until they are permanently deleted. Permanently deleting an item also deletes its attachments.
 
 ### Add to your phone's home screen
+
+<img src="docs/images/mobile-en.webp" alt="Todos on a phone" width="260">
 
 Open the HTTPS site on your phone and sign in. Under **Me** or **Settings → Appearance & Language**, choose **Install Meow Memo** or **Add to Home Screen**. If no system prompt appears, follow the instructions on the page.
 

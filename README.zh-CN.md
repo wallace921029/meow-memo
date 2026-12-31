@@ -1,10 +1,19 @@
-# Meow Memo (v1)
+<p align="center">
+  <img src="public/favicon.svg" alt="Meow Memo" width="96" height="96">
+</p>
 
-[English](README.md) | **简体中文**
+<h1 align="center">Meow Memo</h1>
 
-面向人类与 AI Agent 协同使用的多租户笔记与分层记忆系统。
+<p align="center">面向人类与 AI Agent 协同使用的多租户笔记与分层记忆系统。</p>
+
+<p align="center"><a href="README.md">English</a> | <b>简体中文</b></p>
+
+<p align="center">
+  <img src="docs/images/notes-zh-CN.webp" alt="分屏编辑 Markdown 笔记" width="100%">
+</p>
 
 - [核心功能](#核心功能)
+- [界面截图](#界面截图)
 - [快速启动](#快速启动)
 - [部署](#部署)
 - [接入 MCP 客户端](#接入-mcp-客户端)
@@ -25,6 +34,14 @@
 - **多租户与双数据库**：每个账户的数据相互隔离，数据库可选 **SQLite**（默认）或 **PostgreSQL**。
 
 详细设计见 [产品与技术设计文档](docs/v1-design.md)。
+
+## 界面截图
+
+| 计划 | 待办 |
+| :---: | :---: |
+| ![计划](docs/images/plans-zh-CN.webp) | ![待办](docs/images/todos-zh-CN.webp) |
+| **记忆** | **知识库** |
+| ![记忆](docs/images/memories-zh-CN.webp) | ![知识库](docs/images/library-zh-CN.webp) |
 
 ## 快速启动
 
@@ -131,6 +148,8 @@ Docker Compose 只提供 HTTP，端口用 `WEB_PORT` 修改。对外提供服务
 「设置 → 文件管理」可以按模块、类型和文件名查找图片和附件，查看占用或删除。删除的文件先进回收站：原有链接失效，恢复后重新可用；回收站中的内容继续占用配额，彻底删除后才释放空间。彻底删除一条记录时，其附件一并清理。
 
 ### 添加到手机主屏幕
+
+<img src="docs/images/mobile-zh-CN.webp" alt="手机上的待办" width="260">
 
 用手机打开 HTTPS 站点，登录后在「我的」或「设置 → 外观与语言」中选择「安装 Meow Memo」或「添加到主屏幕」。如未出现系统安装弹窗，可按页面提示操作。
 
