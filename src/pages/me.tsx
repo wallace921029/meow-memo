@@ -1,3 +1,4 @@
+import { InstallApp } from "@/components/settings/install-app";
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -72,6 +73,7 @@ export default function MePage() {
           </div>
         </section>
 
+        <InstallApp />
         <nav className="divide-y divide-border/60 overflow-hidden rounded-2xl border border-border/60 bg-card/80">
           {links.map(({ to, label, icon: Icon, badge }) => (
             <Link

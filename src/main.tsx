@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { RouterProvider } from "react-router";
 import { MotionConfig } from "motion/react";
 import "./i18n";
+import { UpdateNotice } from "./components/update-notice";
 import { AuthProvider } from "./context/auth-context";
 import { LanguageProvider } from "./context/language-context";
 import { ThemeProvider } from "./context/theme-context";
@@ -20,6 +21,7 @@ createRoot(document.getElementById("root")!).render(
             <Toaster>
               <AuthProvider>
                 <RouterProvider router={router} />
+                {import.meta.env.PROD && <UpdateNotice />}
               </AuthProvider>
             </Toaster>
           </TooltipProvider>

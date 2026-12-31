@@ -135,6 +135,18 @@
   }
 }
 
+/* Keep the dock's own bottom inset. The frame also covers landscape notches. */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  .app-frame {
+    padding-top: max(var(--frame-gap, 0px), env(safe-area-inset-top, 0px));
+    padding-left: max(var(--frame-gap, 0px), env(safe-area-inset-left, 0px));
+    padding-right: max(var(--frame-gap, 0px), env(safe-area-inset-right, 0px));
+  }
+  @media (min-width: 48rem) {
+    .app-frame { --frame-gap: 0.625rem; }
+  }
+}
+
 /* Page background. Registered as colors so the palette can fade when the module changes. */
 @property --aurora-base {
   syntax: "<color>";

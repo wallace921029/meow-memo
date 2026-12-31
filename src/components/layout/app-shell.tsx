@@ -321,7 +321,7 @@ export function AppShell() {
       }}
     >
       <LiquidAurora theme={auroraTheme} />
-      <div className="relative z-10 flex h-[100dvh] w-full flex-col overflow-hidden bg-transparent text-foreground md:flex-row md:p-2.5">
+      <div className="app-frame relative z-10 flex h-[100dvh] w-full flex-col overflow-hidden bg-transparent text-foreground md:flex-row md:p-2.5">
         {/* Mobile Compact Top Header (hidden on Desktop where Unified Left Sidebar takes over) */}
         <header className={`${isMobileRoot ? "flex" : "hidden"} h-12 shrink-0 items-center justify-between border-b border-border/70 bg-card/75 px-3.5 backdrop-blur-xl md:hidden`}>
           <button

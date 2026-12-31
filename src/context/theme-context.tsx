@@ -56,6 +56,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const root = document.documentElement;
+    document.querySelector('meta[name="theme-color"]')?.setAttribute(
+      "content", resolvedTheme === "dark" ? "#141320" : "#f5f4ff",
+    );
     if (resolvedTheme === "dark") {
       root.classList.add("dark");
     } else {

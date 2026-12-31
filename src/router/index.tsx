@@ -1,4 +1,4 @@
-import { createBrowserRouter, Navigate } from "react-router";
+import { createBrowserRouter, Navigate, useLocation } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useAuth } from "@/context/auth-context";
 import { AppShell } from "@/components/layout/app-shell";
@@ -6,6 +6,7 @@ import { MeowLogo } from "@/components/ui/meow-logo";
 import AuthPage from "@/pages/auth";
 import PublicSharePage from "@/pages/public-share";
 import WikiPage from "@/pages/wiki";
+import QuickNotePage from "@/pages/quick-note";
 import NotesPage from "@/pages/notes";
 import TodosPage from "@/pages/todos";
 import TodoEditorPage from "@/pages/todo-editor";
@@ -35,6 +36,7 @@ import InviteCodesPage from "@/pages/settings/invite-codes";
 
 function ProtectedLayout() {
   const { t } = useTranslation();
+  const { pathname } = useLocation();
   const { user, loading } = useAuth();
   if (loading) {
     return (
@@ -45,7 +47,7 @@ function ProtectedLayout() {
     );
   }
   if (!user) {
-    return <Navigate to="/auth" replace />;
+    return <Navigate to="/auth" replace state={{ from: pathname }} />;
   }
   return <AppShell />;
 }
@@ -65,6 +67,7 @@ export const router = createBrowserRouter([
     children: [
       { index: true, element: <Navigate to="/notes" replace /> },
       { path: "wiki", element: <WikiPage /> },
+      { path: "notes/new", element: <QuickNotePage /> },
       { path: "notes", element: <NotesPage /> },
       {
         path: "todos",

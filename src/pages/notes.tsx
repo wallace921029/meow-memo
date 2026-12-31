@@ -13,6 +13,7 @@ import { downloadNote } from "@/lib/export-note";
 import { formatFileSizeLimit, getUserLevelMeta, MIB } from "@/lib/user-levels";
 import {
   coerceMetaInputValue,
+  deriveTitleFromContent,
   parseFrontmatter,
   removeFrontmatterProperty,
   replaceFrontmatterBody,
@@ -107,25 +108,6 @@ function extractMarkdownHeadings(markdown: string): OutlineHeading[] {
 }
 
 const DEFAULT_META_KEYS = new Set(["tags", "status", "created"]);
-
-function deriveTitleFromContent(content: string): string {
-  const fm = parseFrontmatter(content);
-  if (fm.title) return fm.title.slice(0, 80);
-
-  for (const rawLine of fm.body.split("\n")) {
-    let line = rawLine.trim();
-    if (!line) continue;
-    line = line
-      .replace(/^#{1,6}\s+/, "")
-      .replace(/^>\s+/, "")
-      .replace(/^-\s+\[[ xX]\]\s+/, "")
-      .replace(/^(?:[-*+]|\d+\.)\s+/, "")
-      .replace(/[*_`~]+/g, "")
-      .trim();
-    if (line) return line.slice(0, 80);
-  }
-  return "";
-}
 
 function isUntitledPlaceholder(t: string): boolean {
   const s = t.trim();

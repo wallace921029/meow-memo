@@ -1,3 +1,4 @@
+import { InstallApp } from "@/components/settings/install-app";
 import { useTranslation } from "react-i18next";
 import { motion } from "motion/react";
 import { ArrowDown, ArrowUp, CircleUserRound, Globe, Monitor, Moon, RotateCcw, Smartphone, Sun } from "lucide-react";
@@ -48,6 +49,7 @@ export default function AppearancePage() {
 
   return (
     <div className="space-y-8">
+      <InstallApp />
       <div className="space-y-5">
         <div>
           <h2 className="text-base font-semibold">{t("theme.sectionTitle")}</h2>

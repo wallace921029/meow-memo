@@ -1,0 +1,23 @@
+{
+  "id": "/",
+  "name": "Meow Memo",
+  "short_name": "Meow Memo",
+  "description": "随手记笔记，安排待办，跟进计划。",
+  "lang": "zh-CN",
+  "start_url": "/notes",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f5f4ff",
+  "theme_color": "#f5f4ff",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    { "src": "/icons/app-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icons/app-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "新建笔记", "url": "/notes/new" },
+    { "name": "新建待办", "url": "/todos/new" },
+    { "name": "我的计划", "url": "/tasks" }
+  ]
+}

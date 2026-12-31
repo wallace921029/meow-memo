@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Navigate, useNavigate } from "react-router";
+import { Navigate, useLocation, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { motion } from "motion/react";
 import {
@@ -42,6 +42,9 @@ export default function AuthPage() {
   const { theme, setTheme } = useTheme();
   const { language, setLanguage } = useLanguage();
   const navigate = useNavigate();
+  const { state } = useLocation();
+  const destination = ["/notes/new", "/todos/new", "/tasks"].includes(state?.from)
+    ? state.from : "/notes";
 
   const [tab, setTab] = useState<string>("login");
   const [identifier, setIdentifier] = useState("");
@@ -70,7 +73,7 @@ export default function AuthPage() {
   }, [loadRegistration]);
 
   if (user) {
-    return <Navigate to="/notes" replace />;
+    return <Navigate to={destination} replace />;
   }
 
   const handleLogin = async (e: FormEvent) => {
@@ -79,7 +82,7 @@ export default function AuthPage() {
     setSubmitting(true);
     try {
       await login(identifier, password);
-      navigate("/notes", { replace: true });
+      navigate(destination, { replace: true });
     } catch (err) {
       setError(getApiError(err, t("auth.loginFailed")));
     } finally {
@@ -93,7 +96,7 @@ export default function AuthPage() {
     setSubmitting(true);
     try {
       await register(email, regPassword, requiresInviteCode ? inviteCode : undefined);
-      navigate("/notes", { replace: true });
+      navigate(destination, { replace: true });
     } catch (err) {
       setError(getApiError(err, t("auth.registerFailed")));
       // Registration may have been opened or closed since this page was loaded.

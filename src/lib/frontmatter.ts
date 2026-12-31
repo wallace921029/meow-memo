@@ -281,3 +281,22 @@ export function removeFrontmatterProperty(content: string, key: string): string 
   delete nextData[key];
   return serializeFrontmatter(nextData, parsed.body);
 }
+
+export function deriveTitleFromContent(content: string): string {
+  const fm = parseFrontmatter(content);
+  if (fm.title) return fm.title.slice(0, 80);
+
+  for (const rawLine of fm.body.split("\n")) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    line = line
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^>\s+/, "")
+      .replace(/^-\s+\[[ xX]\]\s+/, "")
+      .replace(/^(?:[-*+]|\d+\.)\s+/, "")
+      .replace(/[*_`~]+/g, "")
+      .trim();
+    if (line) return line.slice(0, 80);
+  }
+  return "";
+}

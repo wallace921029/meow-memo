@@ -1,4 +1,17 @@
 export const zhCN = {
+  install: {
+    install: "安装 Meow Memo",
+    add: "添加到主屏幕",
+    hint: "从桌面打开，使用时需要联网。",
+    ios: "用 Safari 打开本站，轻点「共享」→「添加到主屏幕」。如果看到「作为网页 App 打开」，请开启后点「添加」。",
+    android: "用 Chrome 打开本站，点右上角菜单，选择「添加到主屏幕」或「安装应用」。如果只有「创建快捷方式」，可先添加网页快捷方式。",
+    desktop: "在 Chrome 或 Edge 的地址栏或浏览器菜单中选择安装。如果没有安装选项，请检查是否已安装，或使用支持安装的浏览器。",
+    https: "当前连接不安全，请使用 HTTPS 地址安装。",
+    shortcuts: "部分设备支持长按应用图标，快速新建笔记、添加待办或查看计划。",
+    update: "Meow Memo 有新版本",
+    saveFirst: "请先保存正在编辑的内容，再刷新页面。",
+    write: "写下想法，首行会用作标题…",
+  },
   common: {
     appTitle: "Meow Memo — 笔记与分层记忆工作台",
     openingApp: "正在打开 Meow Memo...",

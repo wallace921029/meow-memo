@@ -4,6 +4,21 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <meta name="theme-color" content="#f5f4ff" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Meow Memo" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <style>
+      #launch {
+        position: fixed; inset: 0; display: grid; place-content: center;
+        justify-items: center; gap: 12px; background: #f5f4ff; color: #292442;
+        font: 600 18px system-ui, sans-serif;
+      }
+      .dark #launch { background: #141320; color: #f5f4ff; }
+    </style>
     <title>Meow Memo — 笔记与分层记忆工作台</title>
     <script>
       (function () {
@@ -13,6 +28,7 @@
             window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
           if (saved === "dark" || (saved === "system" && prefersDark)) {
             document.documentElement.classList.add("dark");
+            document.querySelector('meta[name="theme-color"]').content = "#141320";
           } else {
             document.documentElement.classList.remove("dark");
           }
@@ -21,7 +37,12 @@
     </script>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="launch" role="status">
+        <img src="/favicon.svg" alt="" width="68" height="68" />
+        Meow Memo
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

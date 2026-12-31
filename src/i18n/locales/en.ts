@@ -1,6 +1,19 @@
 import type { TranslationSchema } from "./zh-CN";
 
 export const en: TranslationSchema = {
+  install: {
+    install: "Install Meow Memo",
+    add: "Add to Home Screen",
+    hint: "Launch Meow Memo from your device. Internet required.",
+    ios: "In Safari, tap Share → Add to Home Screen. Enable Open as Web App if available, then tap Add.",
+    android: "In Chrome, open the menu and choose Add to Home screen or Install app. If only Create shortcut appears, you can add a browser shortcut.",
+    desktop: "Choose Install from the address bar or menu in Chrome or Edge. If unavailable, check whether the app is already installed or try a supported browser.",
+    https: "Use the HTTPS address to install the app securely.",
+    shortcuts: "On supported devices, long-press the icon to create a note, add a to-do or open plans.",
+    update: "Meow Memo update available",
+    saveFirst: "Save your changes before refreshing.",
+    write: "Start writing. The first line becomes the title…",
+  },
   common: {
     appTitle: "Meow Memo — Notes & Tiered Memory Workspace",
     openingApp: "Opening Meow Memo...",
