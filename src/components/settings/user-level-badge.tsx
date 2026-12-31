@@ -3,7 +3,12 @@ import { useTranslation } from "react-i18next";
 import { HardDrive, Infinity as InfinityIcon } from "lucide-react";
 import { cn } from "cn";
 import { api } from "@/lib/api";
-import { formatBytes, getUserLevelMeta, VISIBLE_USER_LEVELS } from "@/lib/user-levels";
+import {
+  formatBytes,
+  formatFileSizeLimit,
+  getUserLevelMeta,
+  VISIBLE_USER_LEVELS,
+} from "@/lib/user-levels";
 import { CatPawLevelIcon } from "@/components/settings/cat-paw-icon";
 import type { UserStorageInfo } from "@/types/api";
 
@@ -227,7 +232,7 @@ export function StorageOverviewCard() {
                     {tier.quotaGb} GB
                   </div>
                   <p className="mt-1 text-[10px] text-muted-foreground">
-                    {t("files.maxPerFileHint", { maxMb: tier.maxFileMb })}
+                    {t("files.maxPerFileHint", { size: formatFileSizeLimit(tier.maxFileMb) })}
                   </p>
                 </div>
               </div>

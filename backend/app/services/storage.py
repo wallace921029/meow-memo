@@ -34,13 +34,21 @@ class UserLevelSpec:
     name_en: str
     quota_gb: int | None
     quota_bytes: int | None
-    max_file_mb: int = 20
-    max_file_bytes: int = 20 * MIB
+    max_file_mb: int = 10
+    max_file_bytes: int = 10 * MIB
     is_hidden: bool = False
 
     @property
     def is_unlimited(self) -> bool:
         return self.quota_bytes is None
+
+    @property
+    def max_file_label(self) -> str:
+        if self.max_file_mb >= 1024:
+            if self.max_file_mb % 1024 == 0:
+                return f"{self.max_file_mb // 1024} GB"
+            return f"{self.max_file_mb / 1024:.1f} GB"
+        return f"{self.max_file_mb} MB"
 
 
 USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
@@ -51,8 +59,8 @@ USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
         name_en="Loaf Kitten",
         quota_gb=1,
         quota_bytes=1 * GIB,
-        max_file_mb=20,
-        max_file_bytes=20 * MIB,
+        max_file_mb=10,
+        max_file_bytes=10 * MIB,
     ),
     2: UserLevelSpec(
         level=2,
@@ -61,8 +69,8 @@ USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
         name_en="Kneading Cat",
         quota_gb=5,
         quota_bytes=5 * GIB,
-        max_file_mb=50,
-        max_file_bytes=50 * MIB,
+        max_file_mb=25,
+        max_file_bytes=25 * MIB,
     ),
     3: UserLevelSpec(
         level=3,
@@ -71,8 +79,8 @@ USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
         name_en="Purring Cat",
         quota_gb=10,
         quota_bytes=10 * GIB,
-        max_file_mb=100,
-        max_file_bytes=100 * MIB,
+        max_file_mb=50,
+        max_file_bytes=50 * MIB,
     ),
     4: UserLevelSpec(
         level=4,
@@ -81,8 +89,8 @@ USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
         name_en="Belly-Up Cat",
         quota_gb=50,
         quota_bytes=50 * GIB,
-        max_file_mb=200,
-        max_file_bytes=200 * MIB,
+        max_file_mb=100,
+        max_file_bytes=100 * MIB,
     ),
     5: UserLevelSpec(
         level=5,
@@ -91,8 +99,8 @@ USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
         name_en="Cosmic Tabby",
         quota_gb=100,
         quota_bytes=100 * GIB,
-        max_file_mb=500,
-        max_file_bytes=500 * MIB,
+        max_file_mb=200,
+        max_file_bytes=200 * MIB,
     ),
     6: UserLevelSpec(
         level=6,
@@ -101,8 +109,8 @@ USER_LEVEL_SPECS: dict[int, UserLevelSpec] = {
         name_en="Meow Creator",
         quota_gb=None,
         quota_bytes=None,
-        max_file_mb=1024,
-        max_file_bytes=1024 * MIB,
+        max_file_mb=200,
+        max_file_bytes=200 * MIB,
         is_hidden=True,
     ),
 }

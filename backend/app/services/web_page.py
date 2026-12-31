@@ -107,9 +107,13 @@ async def _download(url: str, target: Path, *, max_bytes: int | None = None) -> 
                     async for part in response.aiter_bytes():
                         size += len(part)
                         if size > limit:
-                            raise DocumentError(
-                                f"内容过大（超过当前等级单文件上限 {max(1, limit // 1024 // 1024)} MB）"
+                            limit_mb = max(1, limit // 1024 // 1024)
+                            limit_label = (
+                                f"{limit_mb // 1024} GB"
+                                if limit_mb >= 1024 and limit_mb % 1024 == 0
+                                else (f"{limit_mb / 1024:.1f} GB" if limit_mb >= 1024 else f"{limit_mb} MB")
                             )
+                            raise DocumentError(f"内容过大（超过当前等级单文件上限 {limit_label}）")
                         out.write(part)
             charset = _charset(content_type)
             if extension not in (".pdf", ".docx") and charset not in (None, "utf-8"):

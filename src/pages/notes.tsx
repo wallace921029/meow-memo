@@ -45,7 +45,7 @@ import axios from "axios";
 import { useAuth } from "@/context/auth-context";
 import { SPRING_BOUNCY, SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import { api, getApiError } from "@/lib/api";
-import { getUserLevelMeta, MIB } from "@/lib/user-levels";
+import { formatFileSizeLimit, getUserLevelMeta, MIB } from "@/lib/user-levels";
 import {
   coerceMetaInputValue,
   parseFrontmatter,
@@ -70,8 +70,8 @@ import { TruncatedText } from "@/components/ui/truncated-tooltip";
 import {
   SidebarExpandLogoButton,
   SidebarPortal,
-  useHideMobileDock,
 } from "@/components/layout/app-shell";
+import { useHideMobileDock } from "@/components/layout/shell-sidebar-context";
 import {
   Dialog,
   DialogBody,
@@ -1089,7 +1089,10 @@ export default function NotesPage() {
     const validFiles = Array.from(fileList).filter((f) => {
       if (checkOwnLimit && f.size > maxFileBytes) {
         toast.add({
-          title: t("files.tooLargeError", { name: f.name, maxMb }),
+          title: t("files.tooLargeError", {
+            name: f.name,
+            size: formatFileSizeLimit(maxMb),
+          }),
           type: "error",
         });
         return false;

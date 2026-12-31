@@ -24,8 +24,8 @@ export const USER_LEVELS: readonly UserLevelMeta[] = [
     descKey: "levels.lv1Desc",
     quotaGb: 1,
     quotaBytes: 1 * GIB,
-    maxFileMb: 20,
-    maxFileBytes: 20 * MIB,
+    maxFileMb: 10,
+    maxFileBytes: 10 * MIB,
     badgeClass:
       "bg-slate-500/12 text-slate-700 ring-1 ring-slate-500/20 dark:text-slate-300",
     barClass: "bg-slate-500",
@@ -37,8 +37,8 @@ export const USER_LEVELS: readonly UserLevelMeta[] = [
     descKey: "levels.lv2Desc",
     quotaGb: 5,
     quotaBytes: 5 * GIB,
-    maxFileMb: 50,
-    maxFileBytes: 50 * MIB,
+    maxFileMb: 25,
+    maxFileBytes: 25 * MIB,
     badgeClass:
       "bg-emerald-500/12 text-emerald-700 ring-1 ring-emerald-500/25 dark:text-emerald-300",
     barClass: "bg-emerald-500",
@@ -50,8 +50,8 @@ export const USER_LEVELS: readonly UserLevelMeta[] = [
     descKey: "levels.lv3Desc",
     quotaGb: 10,
     quotaBytes: 10 * GIB,
-    maxFileMb: 100,
-    maxFileBytes: 100 * MIB,
+    maxFileMb: 50,
+    maxFileBytes: 50 * MIB,
     badgeClass:
       "bg-sky-500/12 text-sky-700 ring-1 ring-sky-500/25 dark:text-sky-300",
     barClass: "bg-sky-500",
@@ -63,8 +63,8 @@ export const USER_LEVELS: readonly UserLevelMeta[] = [
     descKey: "levels.lv4Desc",
     quotaGb: 50,
     quotaBytes: 50 * GIB,
-    maxFileMb: 200,
-    maxFileBytes: 200 * MIB,
+    maxFileMb: 100,
+    maxFileBytes: 100 * MIB,
     badgeClass:
       "bg-violet-500/12 text-violet-700 ring-1 ring-violet-500/25 dark:text-violet-300",
     barClass: "bg-violet-500",
@@ -76,8 +76,8 @@ export const USER_LEVELS: readonly UserLevelMeta[] = [
     descKey: "levels.lv5Desc",
     quotaGb: 100,
     quotaBytes: 100 * GIB,
-    maxFileMb: 500,
-    maxFileBytes: 500 * MIB,
+    maxFileMb: 200,
+    maxFileBytes: 200 * MIB,
     badgeClass:
       "bg-amber-500/15 text-amber-700 ring-1 ring-amber-500/30 dark:text-amber-300",
     barClass: "bg-amber-500",
@@ -89,8 +89,8 @@ export const USER_LEVELS: readonly UserLevelMeta[] = [
     descKey: "levels.lv6Desc",
     quotaGb: null,
     quotaBytes: null,
-    maxFileMb: 1024,
-    maxFileBytes: 1024 * MIB,
+    maxFileMb: 200,
+    maxFileBytes: 200 * MIB,
     isHidden: true,
     isUnlimited: true,
     badgeClass:
@@ -117,4 +117,12 @@ export function formatBytes(bytes: number | null | undefined): string {
   if (mb < 1024) return `${mb < 10 ? mb.toFixed(2) : mb.toFixed(1)} MB`;
   const gb = mb / 1024;
   return `${Number.isInteger(gb) ? gb : gb.toFixed(2)} GB`;
+}
+
+export function formatFileSizeLimit(maxMb: number): string {
+  if (maxMb >= 1024) {
+    const gb = maxMb / 1024;
+    return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`;
+  }
+  return `${maxMb} MB`;
 }

@@ -89,7 +89,7 @@ async def import_notes(
         if upload.size is not None and upload.size > owner_spec.max_file_bytes:
             raise HTTPException(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"单个文件超过当前等级上限（Lv.{owner_spec.level} {owner_spec.name_zh} 单文件上限 {owner_spec.max_file_mb} MB）",
+                detail=f"单个文件超过当前等级上限（Lv.{owner_spec.level} {owner_spec.name_zh} 单文件上限 {owner_spec.max_file_label}）",
             )
         chunks: list[bytes] = []
         total_size = 0
@@ -101,7 +101,7 @@ async def import_notes(
             if total_size > owner_spec.max_file_bytes:
                 raise HTTPException(
                     status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail=f"单个文件超过当前等级上限（Lv.{owner_spec.level} {owner_spec.name_zh} 单文件上限 {owner_spec.max_file_mb} MB）",
+                    detail=f"单个文件超过当前等级上限（Lv.{owner_spec.level} {owner_spec.name_zh} 单文件上限 {owner_spec.max_file_label}）",
                 )
             chunks.append(chunk)
         raw = b"".join(chunks)

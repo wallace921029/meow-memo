@@ -4,7 +4,7 @@ import { toast } from "@/components/ui/toast";
 import { useAuth } from "@/context/auth-context";
 import { api, getApiError } from "@/lib/api";
 import { uploadFileAsset } from "@/lib/files";
-import { getUserLevelMeta, MIB } from "@/lib/user-levels";
+import { formatFileSizeLimit, getUserLevelMeta, MIB } from "@/lib/user-levels";
 import type { FileAsset, FileListPage, FileResourceType } from "@/types/api";
 
 export function useFilePage(query: string | null) {
@@ -114,7 +114,10 @@ export function useAttachments(type: FileResourceType, id?: string, sharedDraft 
       if (file.size === 0 || (limit && file.size > limit)) {
         toast.add({
           title: file.size
-            ? t("files.tooLargeError", { name: file.name, maxMb })
+            ? t("files.tooLargeError", {
+                name: file.name,
+                size: formatFileSizeLimit(maxMb ?? 10),
+              })
             : t("files.emptyFileError"),
           type: "error",
         });

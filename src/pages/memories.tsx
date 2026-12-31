@@ -29,8 +29,8 @@ import type { Memory, MemoryPage, MemoryStatus, MemoryTier } from "@/types/api";
 import {
   SidebarExpandLogoButton,
   SidebarPortal,
-  useHideMobileDock,
 } from "@/components/layout/app-shell";
+import { useHideMobileDock } from "@/components/layout/shell-sidebar-context";
 import { MeowEmptyCat } from "@/components/ui/meow-logo";
 import {
   Pagination,

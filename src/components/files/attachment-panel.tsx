@@ -5,7 +5,7 @@ import { cn } from "cn";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { formatBytes } from "@/lib/user-levels";
+import { formatBytes, formatFileSizeLimit } from "@/lib/user-levels";
 import type { FileAsset } from "@/types/api";
 import { AttachmentList, DraftThumbnail } from "./attachment-list";
 import type { useAttachments } from "./use-attachments";
@@ -143,7 +143,7 @@ export function AttachmentPanel({
   const count = files.length + drafts.length;
   const note = Boolean(title);
   const uploading = progress !== null;
-  const limit = maxMb && t("files.fileLimit", { size: maxMb === 1024 ? "1 GB" : maxMb + " MB" });
+  const limit = maxMb && t("files.fileLimit", { size: formatFileSizeLimit(maxMb) });
 
   function select(files: FileList | null) {
     if (files?.length && !uploading && !readOnly) void attachments.add(files);

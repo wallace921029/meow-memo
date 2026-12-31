@@ -1,9 +1,6 @@
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
-  useId,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -42,6 +39,10 @@ import type { LanguagePreference } from "@/i18n";
 import { api, getApiError } from "@/lib/api";
 import type { FriendSummary, SearchHit, SearchResponse } from "@/types/api";
 import { LiquidAurora, type AuroraTheme } from "@/components/ui/liquid-aurora";
+import {
+  ShellSidebarContext,
+  useShellSidebar,
+} from "@/components/layout/shell-sidebar-context";
 import { AccountMenuSummary } from "@/components/settings/account-summary";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { MeowEmptyCat, MeowLogo } from "@/components/ui/meow-logo";
@@ -74,36 +75,6 @@ const MOBILE_NAV_ITEMS = [
   { to: "/memories", labelKey: "nav.memories", icon: Brain },
   { to: "/me", labelKey: "nav.me", icon: CircleUserRound },
 ] as const;
-
-interface ShellSidebarContextValue {
-  sidebarOpen: boolean;
-  setSidebarOpen: (open: boolean) => void;
-  toggleSidebar: () => void;
-  sidebarSlotEl: HTMLDivElement | null;
-  setMobileDockHiddenById: (id: string, hidden: boolean) => void;
-}
-
-const ShellSidebarContext = createContext<ShellSidebarContextValue | null>(null);
-
-export function useShellSidebar() {
-  const ctx = useContext(ShellSidebarContext);
-  if (!ctx) {
-    throw new Error("useShellSidebar must be used within AppShell");
-  }
-  return ctx;
-}
-
-export function useHideMobileDock(hidden: boolean) {
-  const { setMobileDockHiddenById } = useShellSidebar();
-  const id = useId();
-
-  useEffect(() => {
-    setMobileDockHiddenById(id, hidden);
-    return () => {
-      setMobileDockHiddenById(id, false);
-    };
-  }, [id, hidden, setMobileDockHiddenById]);
-}
 
 export function SidebarPortal({ children }: { children: ReactNode }) {
   const { sidebarSlotEl } = useShellSidebar();

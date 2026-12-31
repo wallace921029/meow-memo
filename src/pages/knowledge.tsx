@@ -31,7 +31,7 @@ import {
   setLastKnowledgeBaseId,
 } from "@/lib/knowledge";
 import { SPRING_SNAPPY } from "@/lib/motion";
-import { formatBytes, getUserLevelMeta, MIB } from "@/lib/user-levels";
+import { formatBytes, formatFileSizeLimit, getUserLevelMeta, MIB } from "@/lib/user-levels";
 import type {
   KnowledgeBase,
   KnowledgeDocument,
@@ -258,7 +258,10 @@ export default function KnowledgePage() {
       }
       if (file.size > maxFileBytes) {
         toast.add({
-          title: t("files.tooLargeError", { name: file.name, maxMb: maxFileMb }),
+          title: t("files.tooLargeError", {
+            name: file.name,
+            size: formatFileSizeLimit(maxFileMb),
+          }),
           type: "error",
         });
         return false;

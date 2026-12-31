@@ -375,7 +375,7 @@ def _check_file_size(size: int, spec: UserLevelSpec) -> None:
     if size > spec.max_file_bytes:
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail=f"单个文件超过当前等级上限（Lv.{spec.level} {spec.name_zh} 单文件上限 {spec.max_file_mb} MB）",
+            detail=f"单个文件超过当前等级上限（Lv.{spec.level} {spec.name_zh} 单文件上限 {spec.max_file_label}）",
         )
 
 

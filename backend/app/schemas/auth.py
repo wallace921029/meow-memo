@@ -53,7 +53,7 @@ class UserOut(BaseModel):
     storage_used_bytes: int = 0
     storage_quota_bytes: int | None = 1024 * 1024 * 1024
     is_storage_unlimited: bool = False
-    max_file_bytes: int = 20 * 1024 * 1024
+    max_file_bytes: int = 10 * 1024 * 1024
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -66,8 +66,8 @@ class UserLevelTierOut(BaseModel):
     name_en: str
     quota_gb: int | None = None
     quota_bytes: int | None = None
-    max_file_mb: int = 20
-    max_file_bytes: int = 20 * 1024 * 1024
+    max_file_mb: int = 10
+    max_file_bytes: int = 10 * 1024 * 1024
     is_hidden: bool = False
     is_unlimited: bool = False
 
@@ -89,8 +89,8 @@ class UserStorageOut(BaseModel):
     level_name_en: str
     quota_gb: int | None = None
     quota_bytes: int | None = None
-    max_file_mb: int = 20
-    max_file_bytes: int = 20 * 1024 * 1024
+    max_file_mb: int = 10
+    max_file_bytes: int = 10 * 1024 * 1024
     is_unlimited: bool = False
     is_hidden_tier: bool = False
     used_bytes: int

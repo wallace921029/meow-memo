@@ -38,8 +38,8 @@ class FileAssetOut(BaseModel):
 class FileListSummaryOut(BaseModel):
     total_files: int = 0
     total_bytes: int = 0
-    max_file_bytes: int = 20 * 1024 * 1024
-    max_file_mb: int = 20
+    max_file_bytes: int = 10 * 1024 * 1024
+    max_file_mb: int = 10
     storage_backend: str = "local"
 
 
