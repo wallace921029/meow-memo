@@ -431,7 +431,9 @@ export default function KnowledgePage() {
           <div
             key={base?.id ?? "all"}
             className={`group relative flex w-full items-center gap-2 border border-transparent px-2.5 transition-colors ${
-              inDrawer ? "h-10 rounded-xl text-[13.5px]" : "h-8.5 rounded-[11px] text-[13px]"
+              inDrawer
+                ? "min-h-10 rounded-xl text-[13.5px]"
+                : "min-h-8.5 rounded-[11px] text-[13px]"
             } ${
               active
                 ? "font-semibold text-foreground"
@@ -448,7 +450,7 @@ export default function KnowledgePage() {
             <button
               type="button"
               onClick={() => selectBase(base?.id ?? null)}
-              className="relative z-10 flex h-full min-w-0 flex-1 items-center gap-2.5 text-left"
+              className="relative z-10 flex min-w-0 flex-1 items-center gap-2.5 self-stretch py-1.5 text-left"
             >
               <span className="flex size-3.5 shrink-0 items-center justify-center">
                 {base ? (
@@ -460,11 +462,16 @@ export default function KnowledgePage() {
                   <Layers className={`size-3.5 ${active ? "text-primary" : ""}`} />
                 )}
               </span>
-              <TruncatedText
-                text={base?.name ?? t("knowledge.all")}
-                side="right"
-                className="min-w-0 flex-1"
-              />
+              <span className="min-w-0 flex-1">
+                <TruncatedText text={base?.name ?? t("knowledge.all")} side="right" />
+                {base?.description && (
+                  <TruncatedText
+                    text={base.description}
+                    side="right"
+                    className="text-[11px] leading-4 font-normal text-muted-foreground/75"
+                  />
+                )}
+              </span>
               {base && (
                 <span className="shrink-0 text-[11px] text-muted-foreground/75 tabular-nums">
                   {base.document_count}
