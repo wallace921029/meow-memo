@@ -63,7 +63,6 @@ const STEP_ICONS: Record<WikiQueryStep["kind"], ComponentType<{ className?: stri
 
 /** Input, answers and follow-up questions, for the Wiki page and the workbench. */
 export function WikiAskPanel({ ask, config, autoFocus, ...actions }: WikiAskPanelProps) {
-  const { t } = useTranslation();
   const handlers = useStableHandlers<SourceActions>(actions);
   const lastTurn = useRef<HTMLDivElement>(null);
   const lastId = ask.turns.at(-1)?.id;
@@ -94,18 +93,25 @@ export function WikiAskPanel({ ask, config, autoFocus, ...actions }: WikiAskPane
         canSearchWeb={Boolean(config?.supports_web_search)}
         autoFocus={autoFocus}
       />
-      {ask.turns.length > 0 && (
-        <Button
-          size="sm"
-          variant="ghost"
-          className="-mt-2 ml-auto flex h-8 rounded-xl text-xs text-muted-foreground"
-          onClick={ask.reset}
-        >
-          <MessageSquarePlus className="size-3.5" />
-          {t("wiki.newConversation")}
-        </Button>
-      )}
     </div>
+  );
+}
+
+/** For the header around the panel, where it takes no room from the conversation. */
+export function NewConversationButton({ ask }: { ask: WikiAsk }) {
+  const { t } = useTranslation();
+  if (!ask.turns.length) return null;
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      className="h-8 shrink-0 rounded-xl px-2 text-xs text-muted-foreground"
+      aria-label={t("wiki.newConversation")}
+      onClick={ask.reset}
+    >
+      <MessageSquarePlus className="size-4" />
+      <span className="hidden sm:inline">{t("wiki.newConversation")}</span>
+    </Button>
   );
 }
 

@@ -1430,7 +1430,7 @@ export const en: TranslationSchema = {
       web_search: "Search the web for “{{label}}”",
       web_page: "Open page “{{label}}”",
     },
-    saveToWiki: "Save Answer to Wiki",
+    saveToWiki: "Save as page",
     savingToWiki: "Saving...",
     savedToWiki: "Saved to Wiki and indexed",
     suggestedTitle: "Page title",

@@ -45,7 +45,7 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
-import { WikiAskPanel } from "@/components/wiki/wiki-ask-panel";
+import { NewConversationButton, WikiAskPanel } from "@/components/wiki/wiki-ask-panel";
 import {
   KnowledgeBaseDocPicker,
   NoteTreePicker,
@@ -340,7 +340,7 @@ export function WikiWorkbenchDialog({
     >
       <ResponsiveModalHeader>
         <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <ResponsiveModalTitle className="flex items-center gap-2">
               <ActiveIcon className="size-4 shrink-0 text-primary" />
               <span className="truncate">{activeTabMeta.label}</span>
@@ -359,6 +359,7 @@ export function WikiWorkbenchDialog({
             </ResponsiveModalDescription>
           </div>
 
+          {tab === "query" && <NewConversationButton ask={wikiAsk} />}
           <DropdownMenu>
             <DropdownMenuTrigger
               aria-label={t("notes.moreActions")}

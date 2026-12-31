@@ -30,6 +30,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
+import { cn } from "@/lib/utils";
 import { describeCompiling } from "@/lib/wiki-automation";
 import { downloadNote } from "@/lib/export-note";
 import { parseFrontmatter, replaceFrontmatterBody } from "@/lib/frontmatter";
@@ -68,7 +69,7 @@ import {
   OrganizeTopicsDialog,
   RenameTopicDialog,
 } from "@/components/wiki/wiki-topic-dialogs";
-import { WikiAskPanel } from "@/components/wiki/wiki-ask-panel";
+import { NewConversationButton, WikiAskPanel } from "@/components/wiki/wiki-ask-panel";
 import { HeldSources } from "@/components/wiki/held-sources";
 import { WikiWorkbenchDialog } from "@/components/wiki/wiki-workbench-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -153,6 +154,8 @@ export default function WikiPage() {
 
   // Inline Q&A home state
   const wikiAsk = useWikiAsk();
+  // The overview makes room for the conversation until a new one begins.
+  const inConversation = wikiAsk.turns.length > 0;
 
   // Modals
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
@@ -754,6 +757,7 @@ export default function WikiPage() {
                 </Badge>
               )}
             </div>
+            <NewConversationButton ask={wikiAsk} />
             <div className="flex items-center gap-1 md:hidden">{moreMenu}</div>
           </div>
 
@@ -797,11 +801,13 @@ export default function WikiPage() {
               )}
 
               {/* Main Q&A Input Card */}
-              <div className="glass-card space-y-3 rounded-3xl p-5 sm:p-6">
-                <div>
-                  <h2 className="text-base font-semibold tracking-tight">{t("wiki.title")}</h2>
-                  <p className="mt-0.5 text-xs text-muted-foreground">{t("wiki.subtitle")}</p>
-                </div>
+              <div className={cn(!inConversation && "glass-card space-y-3 rounded-3xl p-5 sm:p-6")}>
+                {!inConversation && (
+                  <div>
+                    <h2 className="text-base font-semibold tracking-tight">{t("wiki.title")}</h2>
+                    <p className="mt-0.5 text-xs text-muted-foreground">{t("wiki.subtitle")}</p>
+                  </div>
+                )}
                 <WikiAskPanel
                   ask={wikiAsk}
                   config={config}
@@ -812,7 +818,7 @@ export default function WikiPage() {
               </div>
 
               {/* Stats & Quick Actions Strip */}
-              {automation && (
+              {automation && !inConversation && (
                 <div className="grid grid-cols-3 gap-2.5">
                   <button
                     type="button"
@@ -850,7 +856,7 @@ export default function WikiPage() {
               )}
 
               {/* Recent Wiki Pages or Empty State */}
-              {entries.length === 0 ? (
+              {inConversation ? null : entries.length === 0 ? (
                 <div className="flex flex-col items-center rounded-3xl border border-dashed border-border/80 bg-card/50 px-6 py-10 text-center">
                   <MeowEmptyCat variant="sleeping" size={64} className="mb-3 opacity-90" />
                   <h3 className="text-sm font-semibold">{t("wiki.pagesEmptyTitle")}</h3>
