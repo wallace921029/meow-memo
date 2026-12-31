@@ -33,6 +33,7 @@ import type {
 import { BaseSelect } from "@/components/knowledge/base-select";
 import { SidebarExpandLogoButton } from "@/components/layout/app-shell";
 import { MarkdownSlashEditor } from "@/components/notes/markdown-slash-editor";
+import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { Button } from "@/components/ui/button";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
 import { Spinner } from "@/components/ui/spinner";
@@ -154,6 +155,9 @@ function Editor({
     else void navigate("/knowledge", { replace: true });
   }, [docId, navigate]);
 
+  // Leaving unmounts the editor, so there is nothing to put back.
+  const { release, dialog: unsavedDialog } = useUnsavedChanges(dirty, () => setDirty(false));
+
   const canSave = Boolean(text.trim()) && dirty && !saving && !loading;
 
   const handleSave = useCallback(async () => {
@@ -198,6 +202,7 @@ function Editor({
         setDirty(false);
         setStatusMsg(t("notes.savedAt", { time: dayjs().format("HH:mm") }));
         toast.add({ title: t("knowledge.textAdded", { title: data.title }), type: "success" });
+        release();
         void navigate(`/knowledge/${data.id}/edit`, { replace: true });
       }
     } catch (err) {
@@ -205,7 +210,7 @@ function Editor({
     } finally {
       setSaving(false);
     }
-  }, [baseId, bases, docId, loading, navigate, onCreated, saving, t, tags, text, title]);
+  }, [baseId, bases, docId, loading, navigate, onCreated, release, saving, t, tags, text, title]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -627,6 +632,7 @@ function Editor({
           </div>
         )}
       </motion.div>
+      {unsavedDialog}
     </div>
   );
 }
