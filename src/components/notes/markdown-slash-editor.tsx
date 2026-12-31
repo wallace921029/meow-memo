@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -39,6 +40,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
+import { useStableHandlers } from "@/hooks/use-stable-handlers";
 
 interface SlashCommand {
   id: string;
@@ -521,7 +523,25 @@ function getCaretCoordinates(textarea: HTMLTextAreaElement, position: number) {
   return { top, left, lineHeight };
 }
 
-function measureVisualLineLayout(textarea: HTMLTextAreaElement, lines: LineMeta[]) {
+interface LineLayout {
+  heights: number[];
+  tops: number[];
+}
+
+/** Heights of measured lines by their text, valid for one width and font. */
+interface LineHeightCache {
+  key: string;
+  heights: Map<string, number>;
+}
+
+const MAX_CACHED_LINES = 5000;
+
+/** Measures only the lines whose text is not in the cache, which is one line while typing. */
+function measureVisualLineLayout(
+  textarea: HTMLTextAreaElement,
+  lines: LineMeta[],
+  cache: LineHeightCache,
+): LineLayout {
   const style = window.getComputedStyle(textarea);
   const lineHeight = parseFloat(style.lineHeight) || 28;
   const paddingTop = parseFloat(style.paddingTop) || 20;
@@ -534,46 +554,64 @@ function measureVisualLineLayout(textarea: HTMLTextAreaElement, lines: LineMeta[
     return { heights, tops };
   }
 
-  const mirror = document.createElement("div");
-  mirror.style.position = "absolute";
-  mirror.style.visibility = "hidden";
-  mirror.style.top = "0";
-  mirror.style.left = "-9999px";
-  mirror.style.width = `${contentWidth}px`;
-  mirror.style.fontFamily = style.fontFamily;
-  mirror.style.fontSize = style.fontSize;
-  mirror.style.fontWeight = style.fontWeight;
-  mirror.style.letterSpacing = style.letterSpacing;
-  mirror.style.lineHeight = style.lineHeight;
-  mirror.style.tabSize = style.tabSize;
-  mirror.style.whiteSpace = "pre-wrap";
-  mirror.style.overflowWrap = "break-word";
-  mirror.style.wordBreak = "break-word";
-
-  const frag = document.createDocumentFragment();
-  const divs: HTMLDivElement[] = [];
-  for (const l of lines) {
-    const d = document.createElement("div");
-    d.style.minHeight = `${lineHeight}px`;
-    d.textContent = l.text || "\u200b";
-    frag.appendChild(d);
-    divs.push(d);
+  const props = [
+    "fontFamily",
+    "fontSize",
+    "fontWeight",
+    "letterSpacing",
+    "lineHeight",
+    "tabSize",
+  ] as const;
+  const key = [contentWidth, ...props.map((prop) => style[prop])].join("|");
+  if (cache.key !== key || cache.heights.size > MAX_CACHED_LINES) {
+    cache.key = key;
+    cache.heights = new Map();
   }
-  mirror.appendChild(frag);
-  document.body.appendChild(mirror);
+
+  const unmeasured = [...new Set(lines.map((l) => l.text))].filter(
+    (text) => text && !cache.heights.has(text),
+  );
+  if (unmeasured.length > 0) {
+    const mirror = document.createElement("div");
+    mirror.style.position = "absolute";
+    mirror.style.visibility = "hidden";
+    mirror.style.top = "0";
+    mirror.style.left = "-9999px";
+    mirror.style.width = `${contentWidth}px`;
+    for (const prop of props) mirror.style[prop] = style[prop];
+    mirror.style.whiteSpace = "pre-wrap";
+    mirror.style.overflowWrap = "break-word";
+    mirror.style.wordBreak = "break-word";
+    for (const text of unmeasured) {
+      const row = document.createElement("div");
+      row.textContent = text;
+      mirror.appendChild(row);
+    }
+    document.body.appendChild(mirror);
+    unmeasured.forEach((text, i) => {
+      cache.heights.set(text, mirror.children[i].getBoundingClientRect().height);
+    });
+    document.body.removeChild(mirror);
+  }
 
   const heights: number[] = [];
   const tops: number[] = [];
   let acc = paddingTop;
-  for (const d of divs) {
-    const h = Math.max(lineHeight, d.getBoundingClientRect().height);
+  for (const line of lines) {
+    const h = Math.max(lineHeight, cache.heights.get(line.text) ?? 0);
     tops.push(acc);
     heights.push(h);
     acc += h;
   }
-
-  document.body.removeChild(mirror);
   return { heights, tops };
+}
+
+function isSameLayout(a: LineLayout, b: LineLayout): boolean {
+  return (
+    a.tops.length === b.tops.length &&
+    a.tops[0] === b.tops[0] &&
+    a.heights.every((h, i) => h === b.heights[i])
+  );
 }
 
 function detectSlashTrigger(text: string, caret: number): { startIndex: number; query: string } | null {
@@ -617,6 +655,77 @@ interface MarkdownSlashEditorProps {
   scrollToLineRef?: MutableRefObject<((payload: EditorScrollSyncPayload) => void) | null>;
 }
 
+const LineNumbers = memo(function LineNumbers({
+  heights,
+  activeLine,
+  onSelect,
+}: {
+  heights: number[];
+  activeLine: number;
+  onSelect: (lineIndex: number) => void;
+}) {
+  return heights.map((height, i) => (
+    <div
+      key={i}
+      style={{ height: `${height}px` }}
+      onClick={() => onSelect(i)}
+      className={`cursor-pointer tabular-nums transition-colors ${
+        i === activeLine
+          ? "font-semibold text-primary"
+          : "text-muted-foreground/45 hover:text-muted-foreground"
+      }`}
+    >
+      {i + 1}
+    </div>
+  ));
+});
+
+const BLOCK_ANCHORS = {
+  table: { icon: Table, tooltip: "editor.tableTooltip" },
+  todo: { icon: CheckSquare, tooltip: "editor.todoTooltip" },
+  ol: { icon: ListOrdered, tooltip: "editor.olTooltip" },
+  ul: { icon: List, tooltip: "editor.ulTooltip" },
+} as const;
+
+const BlockAnchor = memo(function BlockAnchor({
+  kind,
+  lineIndex,
+  top,
+  isOpen,
+  isActive,
+  onToggle,
+}: {
+  kind: BlockKind;
+  lineIndex: number;
+  top: number;
+  isOpen: boolean;
+  isActive: boolean;
+  onToggle: (kind: BlockKind, lineIndex: number, top: number) => void;
+}) {
+  const { t } = useTranslation();
+  const { icon: Icon, tooltip } = BLOCK_ANCHORS[kind];
+  return (
+    <SimpleTooltip content={t(tooltip)} side="right">
+      <button
+        type="button"
+        data-floating-anchor="true"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => onToggle(kind, lineIndex, top)}
+        style={{ top: `${top}px` }}
+        className={`absolute left-1.5 z-20 flex size-5.5 items-center justify-center rounded-lg transition-all sm:left-2 ${
+          isOpen
+            ? "bg-primary/20 text-primary shadow-2xs ring-1 ring-primary/35"
+            : isActive
+              ? "bg-accent text-accent-foreground hover:bg-primary/20"
+              : "text-primary/55 hover:bg-accent hover:text-accent-foreground"
+        }`}
+      >
+        <Icon className="size-3.5" />
+      </button>
+    </SimpleTooltip>
+  );
+});
+
 export function MarkdownSlashEditor({
   inputRef,
   onFiles,
@@ -649,10 +758,8 @@ export function MarkdownSlashEditor({
   const [activeIndex, setActiveIndex] = useState(0);
   const [caretPos, setCaretPos] = useState<number>(0);
   const [scrollTop, setScrollTop] = useState<number>(0);
-  const [lineLayout, setLineLayout] = useState<{ heights: number[]; tops: number[] }>({
-    heights: [],
-    tops: [],
-  });
+  const [lineLayout, setLineLayout] = useState<LineLayout>({ heights: [], tops: [] });
+  const lineHeightCacheRef = useRef<LineHeightCache>({ key: "", heights: new Map() });
   const [resizeTick, setResizeTick] = useState(0);
 
   const lines = useMemo(() => splitLinesWithOffsets(value), [value]);
@@ -682,7 +789,9 @@ export function MarkdownSlashEditor({
   useLayoutEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    setLineLayout(measureVisualLineLayout(ta, lines));
+    const next = measureVisualLineLayout(ta, lines, lineHeightCacheRef.current);
+    // Most keys leave every line as high as it was, so there is nothing to render again.
+    setLineLayout((prev) => (isSameLayout(prev, next) ? prev : next));
   }, [lines, resizeTick]);
 
   useEffect(() => {
@@ -1283,6 +1392,22 @@ export function MarkdownSlashEditor({
     onScrollSync({ line: fractionalLine, ratio, atTop, atBottom });
   };
 
+  const handlers = useStableHandlers({
+    selectLine: (lineIndex: number) => {
+      const line = lines[lineIndex];
+      if (line) applyEditAndCaret(value, line.start);
+    },
+    toggleBlockMenu: (kind: BlockKind, lineIndex: number, top: number) => {
+      if (blockMenu?.lineIndex === lineIndex) {
+        setBlockMenu(null);
+        return;
+      }
+      const maxTop = Math.max(8, (textPaneRef.current?.clientHeight ?? 9999) - 200);
+      setSlashState(null);
+      setBlockMenu({ lineIndex, kind, top: Math.min(Math.max(8, top), maxTop) });
+    },
+  });
+
   const blockMenuTable = useMemo(() => {
     if (!blockMenu || blockMenu.kind !== "table") return null;
     return detectTableAtLine(lines, blockMenu.lineIndex, caretPos);
@@ -1302,24 +1427,11 @@ export function MarkdownSlashEditor({
         aria-hidden="true"
         className="w-9 shrink-0 overflow-hidden border-r border-border/50 bg-secondary/40 pt-5 pr-2 pb-[calc(env(safe-area-inset-bottom)+24px)] text-right font-mono text-[11.5px] leading-7 select-none sm:w-10 sm:pt-6 sm:pr-2.5 md:pb-6"
       >
-        {lines.map((line, i) => {
-          const isCurrent = i === activeLineIndex;
-          const h = lineLayout.heights[i] ?? 28;
-          return (
-            <div
-              key={i}
-              style={{ height: `${h}px` }}
-              onClick={() => applyEditAndCaret(value, line.start)}
-              className={`cursor-pointer tabular-nums transition-colors ${
-                isCurrent
-                  ? "font-semibold text-primary"
-                  : "text-muted-foreground/45 hover:text-muted-foreground"
-              }`}
-            >
-              {i + 1}
-            </div>
-          );
-        })}
+        <LineNumbers
+          heights={lineLayout.heights}
+          activeLine={activeLineIndex}
+          onSelect={handlers.selectLine}
+        />
       </div>
 
       {/* Textarea Area + Floating Action Logos Directly Left of Actionable Text */}
@@ -1332,56 +1444,16 @@ export function MarkdownSlashEditor({
           const paneHeight = textPaneRef.current?.clientHeight ?? 9999;
           if (visualTop < -24 || visualTop > paneHeight) return null;
 
-          const isOpen = blockMenu?.lineIndex === anchor.lineIndex;
-          const Icon =
-            anchor.kind === "table"
-              ? Table
-              : anchor.kind === "todo"
-                ? CheckSquare
-                : anchor.kind === "ol"
-                  ? ListOrdered
-                  : List;
-
-          const titleText =
-            anchor.kind === "table"
-              ? t("editor.tableTooltip")
-              : anchor.kind === "todo"
-                ? t("editor.todoTooltip")
-                : anchor.kind === "ol"
-                  ? t("editor.olTooltip")
-                  : t("editor.ulTooltip");
-
           return (
-            <SimpleTooltip key={anchor.key} content={titleText} side="right">
-              <button
-                type="button"
-                data-floating-anchor="true"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  if (isOpen) {
-                    setBlockMenu(null);
-                    return;
-                  }
-                  const maxTop = Math.max(8, paneHeight - 200);
-                  setSlashState(null);
-                  setBlockMenu({
-                    lineIndex: anchor.lineIndex,
-                    kind: anchor.kind,
-                    top: Math.min(Math.max(8, visualTop), maxTop),
-                  });
-                }}
-                style={{ top: `${visualTop}px` }}
-                className={`absolute left-1.5 z-20 flex size-5.5 items-center justify-center rounded-lg transition-all sm:left-2 ${
-                  isOpen
-                    ? "bg-primary/20 text-primary shadow-2xs ring-1 ring-primary/35"
-                    : anchor.isActiveBlock
-                      ? "bg-accent text-accent-foreground hover:bg-primary/20"
-                      : "text-primary/55 hover:bg-accent hover:text-accent-foreground"
-                }`}
-              >
-                <Icon className="size-3.5" />
-              </button>
-            </SimpleTooltip>
+            <BlockAnchor
+              key={anchor.key}
+              kind={anchor.kind}
+              lineIndex={anchor.lineIndex}
+              top={visualTop}
+              isOpen={blockMenu?.lineIndex === anchor.lineIndex}
+              isActive={anchor.isActiveBlock}
+              onToggle={handlers.toggleBlockMenu}
+            />
           );
         })}
 

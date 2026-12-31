@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "@/components/ui/toast";
 import { useAuth } from "@/context/auth-context";
+import { useStableHandlers } from "@/hooks/use-stable-handlers";
 import { api, getApiError } from "@/lib/api";
 import { uploadFileAsset } from "@/lib/files";
 import { formatFileSizeLimit, getUserLevelMeta, MIB } from "@/lib/user-levels";
@@ -130,15 +131,27 @@ export function useAttachments(type: FileResourceType, id?: string, sharedDraft 
     return [];
   }
 
-  return {
-    ...page,
+  const handlers = useStableHandlers({
     add,
-    files: page.data?.items ?? [],
-    drafts,
     removeDraft: (index: number) => setDrafts((files) => files.filter((_, i) => i !== index)),
     saveDrafts: (resourceId: string) => upload(drafts, resourceId),
-    progress,
-    fromEditor,
-    maxMb,
-  };
+  });
+  const { data, loading, error, reload } = page;
+
+  // The same object until something in it changes, so that `memo` components can use it.
+  return useMemo(
+    () => ({
+      data,
+      loading,
+      error,
+      reload,
+      ...handlers,
+      files: data?.items ?? [],
+      drafts,
+      progress,
+      fromEditor,
+      maxMb,
+    }),
+    [data, loading, error, reload, handlers, drafts, progress, fromEditor, maxMb],
+  );
 }

@@ -13,9 +13,6 @@ import {
   Save,
   SlidersHorizontal,
 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkFrontmatter from "remark-frontmatter";
-import remarkGfm from "remark-gfm";
 import { api, getApiError } from "@/lib/api";
 import { parseFrontmatter } from "@/lib/frontmatter";
 import {
@@ -31,6 +28,7 @@ import type {
   KnowledgeDocumentContent,
 } from "@/types/api";
 import { BaseSelect } from "@/components/knowledge/base-select";
+import { DocumentPreview } from "@/components/knowledge/document-preview";
 import { SidebarExpandLogoButton } from "@/components/layout/app-shell";
 import { MarkdownSlashEditor } from "@/components/notes/markdown-slash-editor";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
@@ -612,22 +610,7 @@ function Editor({
                   : ""
               }
             >
-              {text.trim() ? (
-                <ReactMarkdown
-                  remarkPlugins={[remarkGfm, remarkFrontmatter]}
-                  components={{
-                    a: ({ node: _node, ...props }) => (
-                      <a target="_blank" rel="noreferrer noopener" {...props} />
-                    ),
-                  }}
-                >
-                  {text}
-                </ReactMarkdown>
-              ) : (
-                <p className="py-12 text-center text-xs text-muted-foreground">
-                  {t("knowledge.editorPreviewEmpty")}
-                </p>
-              )}
+              <DocumentPreview text={text} />
             </div>
           </div>
         )}

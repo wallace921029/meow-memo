@@ -3,52 +3,13 @@ import { useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { AnimatePresence, motion } from "motion/react";
-import ReactMarkdown from "react-markdown";
-import remarkFrontmatter from "remark-frontmatter";
-import remarkGfm from "remark-gfm";
-import {
-  AlertTriangle,
-  ArrowLeft,
-  Bot,
-  ChevronRight,
-  Columns2,
-  Download,
-  Edit3,
-  ExternalLink,
-  Eye,
-  FileArchive,
-  FileText,
-  Folder,
-  FolderInput,
-  FolderOpen,
-  FolderPlus,
-  Globe,
-  GripVertical,
-  History,
-  ImagePlus,
-  LoaderCircle,
-  ListTree,
-  MoreHorizontal,
-  Pencil,
-  Pin,
-  PinOff,
-  Plus,
-  Save,
-  Search,
-  Share2,
-  SlidersHorizontal,
-  Trash2,
-  Upload,
-  Users,
-  X,
-} from "lucide-react";
+import { ExternalLink, FolderPlus, ListTree, Plus, X } from "lucide-react";
 import axios from "axios";
 import { useAuth } from "@/context/auth-context";
 import { SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import { api, getApiError } from "@/lib/api";
 import { downloadNote } from "@/lib/export-note";
 import { formatFileSizeLimit, getUserLevelMeta, MIB } from "@/lib/user-levels";
-import { preprocessWikilinks, WIKI_KB_SCHEME, WIKI_NOTE_SCHEME } from "@/lib/wikilinks";
 import {
   coerceMetaInputValue,
   parseFrontmatter,
@@ -66,61 +27,40 @@ import type {
   NoteSummary,
   UserBrief,
 } from "@/types/api";
-import { NoteLinksPanel } from "@/components/wiki/note-links-panel";
-import { NoteRevisionsDialog } from "@/components/wiki/note-revisions-dialog";
 import {
   detectWikilinkQuery,
   WikilinkAutocomplete,
   type WikiAutocompleteMatch,
 } from "@/components/wiki/wikilink-autocomplete";
-import { CatAvatar } from "@/components/ui/cat-avatar";
-import { CollaboratorsDialog } from "@/components/collaboration/collaborators-dialog";
 import { Button } from "@/components/ui/button";
-import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { EmbeddingBadge } from "@/components/ui/embedding-badge";
-import { GroupTree } from "@/components/ui/group-tree";
-import { Input } from "@/components/ui/input";
 import { MeowEmptyCat } from "@/components/ui/meow-logo";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
 import { toast } from "@/components/ui/toast";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { TruncatedText } from "@/components/ui/truncated-tooltip";
-import {
-  SidebarExpandLogoButton,
-  SidebarPortal,
-} from "@/components/layout/app-shell";
+import { SidebarExpandLogoButton } from "@/components/layout/app-shell";
 import { useHideMobileDock } from "@/components/layout/shell-sidebar-context";
-import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Label } from "@/components/ui/label";
 import {
   MarkdownSlashEditor,
   type EditorScrollSyncPayload,
 } from "@/components/notes/markdown-slash-editor";
-import { NoteAttachments } from "@/components/files/attachment-panel";
-import { useIsMobile } from "@/hooks/use-mobile";
+import {
+  NoteDialogs,
+  type NoteConflict,
+  type NoteDialogsActions,
+} from "@/components/notes/note-dialogs";
+import {
+  NoteHeader,
+  type EditorViewMode,
+  type NoteHeaderActions,
+} from "@/components/notes/note-header";
+import { NotePreview, type NotePreviewActions } from "@/components/notes/note-preview";
+import { NotesSidebar, type NotesSidebarActions } from "@/components/notes/notes-sidebar";
 import { markIndexed, useEmbeddingProgress } from "@/hooks/use-embedding-progress";
+import { useStableHandlers } from "@/hooks/use-stable-handlers";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { useAttachments } from "@/components/files/use-attachments";
 import { markdownFiles } from "@/components/files/markdown-files";
 import { buildMarkdownReference } from "@/lib/files";
-import { NoteShareDialog } from "@/components/notes/note-share-dialog";
-
-type EditorViewMode = "edit" | "split" | "preview";
 
 interface OutlineHeading {
   line: number;
@@ -227,14 +167,6 @@ function buildGroupNameMap(groups: NoteGroup[], map = new Map<string, string>())
   return map;
 }
 
-function countSubtreeNotes(group: NoteGroup, notesByGroup: Map<string | null, NoteSummary[]>): number {
-  let count = (notesByGroup.get(group.id) || []).length;
-  for (const child of group.children) {
-    count += countSubtreeNotes(child, notesByGroup);
-  }
-  return count;
-}
-
 export default function NotesPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -244,7 +176,6 @@ export default function NotesPage() {
 
   const [groups, setGroups] = useState<NoteGroup[]>([]);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
-  const [listQuery, setListQuery] = useState("");
 
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [loadingList, setLoadingList] = useState(true);
@@ -281,6 +212,7 @@ export default function NotesPage() {
     () => (frontmatter.hasFrontmatter ? frontmatter.body.replace(/^\r?\n+/, "") : content),
     [frontmatter, content],
   );
+  const derivedTitle = useMemo(() => deriveTitleFromContent(content), [content]);
   const outlineHeadings = useMemo(() => extractMarkdownHeadings(editorBody), [editorBody]);
   const minOutlineLevel = useMemo(
     () =>
@@ -393,12 +325,7 @@ export default function NotesPage() {
     myRole?: AccessRole;
   } | null>(null);
   const [collabGroupTarget, setCollabGroupTarget] = useState<NoteGroup | null>(null);
-  const [conflictState, setConflictState] = useState<{
-    currentVersion: number;
-    updatedAt: string;
-    lastEditedBy: UserBrief | null;
-    latestNote: Note;
-  } | null>(null);
+  const [conflictState, setConflictState] = useState<NoteConflict | null>(null);
 
   // Note quick-action dialogs (Move & Rename from sidebar ... menu)
   const [moveNoteTarget, setMoveNoteTarget] = useState<NoteSummary | null>(null);
@@ -406,13 +333,7 @@ export default function NotesPage() {
   const [renameNoteTarget, setRenameNoteTarget] = useState<NoteSummary | null>(null);
   const [renameNoteTitle, setRenameNoteTitle] = useState("");
 
-  // Drag-and-drop state
-  const [draggingNoteId, setDraggingNoteId] = useState<string | null>(null);
-  const [dropTarget, setDropTarget] = useState<string | null>(null); // groupId or "__root__"
-
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const titleInputRef = useRef<HTMLInputElement | null>(null);
-  const [titleTooltipOpen, setTitleTooltipOpen] = useState(false);
   const importTargetGroupRef = useRef<string | null>(null);
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
   const editorScrollToLineRef = useRef<((payload: EditorScrollSyncPayload) => void) | null>(null);
@@ -597,53 +518,6 @@ export default function NotesPage() {
 
   const groupNameMap = useMemo(() => buildGroupNameMap(groups), [groups]);
 
-  const { ownGroups, sharedGroups, sharedGroupIds } = useMemo(() => {
-    const shared: NoteGroup[] = [];
-    const sharedIds = new Set<string>();
-
-    const collectSubtreeIds = (node: NoteGroup) => {
-      sharedIds.add(node.id);
-      node.children.forEach(collectSubtreeIds);
-    };
-
-    const walk = (nodes: NoteGroup[]): NoteGroup[] => {
-      const kept: NoteGroup[] = [];
-      for (const g of nodes) {
-        const isCollab = Boolean(g.is_shared_with_me || (g.collaborator_count ?? 0) > 0);
-        if (isCollab) {
-          shared.push(g);
-          collectSubtreeIds(g);
-        } else {
-          const nextChildren = walk(g.children);
-          kept.push(nextChildren === g.children ? g : { ...g, children: nextChildren });
-        }
-      }
-      return kept;
-    };
-
-    return { ownGroups: walk(groups), sharedGroups: shared, sharedGroupIds: sharedIds };
-  }, [groups]);
-
-  const { notesByGroup, sharedStandaloneNotes } = useMemo(() => {
-    const map = new Map<string | null, NoteSummary[]>();
-    const standaloneShared: NoteSummary[] = [];
-    for (const n of notes) {
-      const inSharedGroup = Boolean(n.group_id && sharedGroupIds.has(n.group_id));
-      const isCollabNote = Boolean(n.is_shared_with_me || (n.collaborator_count ?? 0) > 0);
-      if (!inSharedGroup && isCollabNote) {
-        standaloneShared.push(n);
-        continue;
-      }
-      const key = n.group_id || null;
-      const arr = map.get(key) || [];
-      arr.push(n);
-      map.set(key, arr);
-    }
-    return { notesByGroup: map, sharedStandaloneNotes: standaloneShared };
-  }, [notes, sharedGroupIds]);
-
-  const pinnedNotes = useMemo(() => notes.filter((n) => n.is_pinned), [notes]);
-  const ownRootNotes = useMemo(() => notesByGroup.get(null) || [], [notesByGroup]);
   const isReadOnlyNote = activeNote?.my_role === "viewer";
   const attachments = useAttachments("note", activeNote?.id);
   const fileRenderers = useMemo(
@@ -652,7 +526,6 @@ export default function NotesPage() {
     [attachments.data],
   );
   const reloadFiles = attachments.reload;
-  const imageInput = useRef<HTMLInputElement>(null);
   const bodyInput = useRef<HTMLTextAreaElement>(null);
 
   function insertAttachments(files: FileAsset[], input = bodyInput.current) {
@@ -689,89 +562,17 @@ export default function NotesPage() {
     if (input.isConnected) insertAttachments(uploaded, input);
   }
 
-  const isMobile = useIsMobile();
   // Reflect an image inserted from the panel while the draft is still unsaved.
-  const visibleAttachments = attachments.files.filter(
-    (file) => !insertedImages.has(file.id) || !editorBody.includes(buildMarkdownReference(file)),
-  );
-  const attachmentButton = activeNote && (
-    <>
-      {!isReadOnlyNote && viewMode !== "preview" && (
-        <>
-          <input
-            ref={imageInput}
-            type="file"
-            hidden
-            multiple
-            accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp,image/x-icon"
-            onChange={({ currentTarget }) => {
-              if (currentTarget.files?.length) void uploadToEditor(currentTarget.files);
-              currentTarget.value = "";
-            }}
-          />
-          <SimpleTooltip content={t("files.insertImage")} side="bottom">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              className="shrink-0 rounded-xl text-muted-foreground"
-              aria-label={t("files.insertImage")}
-              disabled={attachments.progress !== null}
-              onClick={() => imageInput.current?.click()}
-            >
-              {attachments.fromEditor ? (
-                <LoaderCircle className="size-4 animate-spin" />
-              ) : (
-                <ImagePlus className="size-4" />
-              )}
-            </Button>
-          </SimpleTooltip>
-        </>
-      )}
-      <NoteAttachments
-        key={activeNote.id}
-        mobile={isMobile}
-        attachments={{ ...attachments, files: visibleAttachments }}
-        shared={activeNote.is_shared}
-        readOnly={isReadOnlyNote}
-        onInsert={viewMode === "preview" ? undefined : (asset) => insertAttachments([asset])}
-      />
-    </>
-  );
-
-  const canDeleteActiveNote =
-    activeNote?.my_role === "owner" ||
-    (activeNote?.my_role === "editor" && Boolean(activeNote?.group_id));
-  const draggingNote = useMemo(
-    () => (draggingNoteId ? notes.find((n) => n.id === draggingNoteId) || null : null),
-    [draggingNoteId, notes],
-  );
-
-  const isFiltering = Boolean(listQuery.trim());
-  const filteredNotes = useMemo(() => {
-    if (!isFiltering) return notes;
-    const tokens = listQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const tagTokens = tokens.filter((t) => t.startsWith("#")).map((t) => t.slice(1));
-    const textTokens = tokens.filter((t) => !t.startsWith("#"));
-
-    return notes.filter((n) => {
-      for (const tagQ of tagTokens) {
-        if (!tagQ) {
-          if (n.tags.length === 0) return false;
-        } else if (!n.tags.some((t) => t.toLowerCase().includes(tagQ))) {
-          return false;
-        }
-      }
-      for (const word of textTokens) {
-        const hit =
-          n.title.toLowerCase().includes(word) ||
-          n.excerpt.toLowerCase().includes(word) ||
-          n.tags.some((t) => t.toLowerCase().includes(word));
-        if (!hit) return false;
-      }
-      return true;
-    });
-  }, [notes, isFiltering, listQuery]);
+  const hiddenAttachmentIds = attachments.files
+    .filter(
+      (file) => insertedImages.has(file.id) && editorBody.includes(buildMarkdownReference(file)),
+    )
+    .map((file) => file.id)
+    .join();
+  const visibleAttachments = useMemo(() => {
+    const hidden = new Set(hiddenAttachmentIds.split(","));
+    return { ...attachments, files: attachments.files.filter((file) => !hidden.has(file.id)) };
+  }, [attachments, hiddenAttachmentIds]);
 
   const loadGroups = useCallback(async () => {
     const res = await api.get<NoteGroup[]>("/note-groups", {
@@ -1298,648 +1099,151 @@ export default function NotesPage() {
     setSearchParams({});
   };
 
-  const renderNoteRow = (n: NoteSummary, showPinIcon = false) => {
-    const selected = n.id === selectedNoteId;
-    const isDragging = draggingNoteId === n.id;
-
-    return (
-      <div
-        key={`${showPinIcon ? "pin-" : ""}${n.id}`}
-        draggable
-        onDragStart={(e) => {
-          setDraggingNoteId(n.id);
-          e.dataTransfer.setData("text/plain", n.id);
-          e.dataTransfer.effectAllowed = "move";
-        }}
-        onDragEnd={() => {
-          setDraggingNoteId(null);
-          setDropTarget(null);
-        }}
-        className={`group relative flex w-full items-center gap-1.5 rounded-[11px] border border-transparent px-2.5 py-1.5 transition-colors ${
-          isDragging ? "opacity-45" : ""
-        } ${
-          selected
-            ? "font-semibold text-foreground"
-            : "text-muted-foreground hover:bg-foreground/[0.045] hover:text-foreground"
-        }`}
-      >
-        {selected && (
-          <motion.span
-            layoutId={showPinIcon ? "active-pin-note-pill" : "active-note-row-pill"}
-            transition={SPRING_SNAPPY}
-            className="glass-active-row pointer-events-none absolute inset-0 rounded-[11px]"
-          />
-        )}
-        <button
-          type="button"
-          onClick={() => selectNote(n.id)}
-          className="relative z-10 flex min-w-0 flex-1 items-center gap-2 text-left"
-        >
-          <span className="relative flex size-4 shrink-0 items-center justify-center">
-            <GripVertical className="hidden size-3.5 cursor-grab text-muted-foreground/45 md:group-hover:block" />
-            <EmbeddingBadge
-              status={n.embedding_status}
-              side="right"
-              className="md:group-hover:hidden"
-              fallback={
-                showPinIcon ? (
-                  <Pin
-                    className={`size-3.5 md:group-hover:hidden ${
-                      selected ? "text-primary" : "text-primary/75"
-                    }`}
-                  />
-                ) : (
-                  <FileText
-                    className={`size-3.5 md:group-hover:hidden ${
-                      selected ? "text-primary" : "text-muted-foreground/70"
-                    }`}
-                  />
-                )
-              }
-            />
-          </span>
-          <TruncatedText
-            text={n.title}
-            side="right"
-            className="min-w-0 flex-1 text-[13.5px] leading-6 md:text-[13px]"
-          />
-          {showPinIcon && (n.is_shared_with_me || (n.collaborator_count ?? 0) > 0) && (
-            <SimpleTooltip
-              content={
-                n.is_shared_with_me && n.owner
-                  ? t("collab.sharedByShort", { name: n.owner.display_name })
-                  : t("collab.collaboratingTooltip", { count: n.collaborator_count ?? 0 })
-              }
-              side="right"
-            >
-              <span className="shrink-0 text-primary/80">
-                <Users className="size-3" />
-              </span>
-            </SimpleTooltip>
-          )}
-          {n.is_shared && (
-            <SimpleTooltip content={t("notes.sharedBadge")} side="right">
-              <span className="shrink-0 text-emerald-500/85">
-                <Globe className="size-3" />
-              </span>
-            </SimpleTooltip>
-          )}
-          {n.source_type === "mcp" && (
-            <SimpleTooltip
-              content={t("notes.aiTooltip", { label: n.source_label || "MCP" })}
-              side="right"
-            >
-              <span className="shrink-0 text-violet-600/80 dark:text-violet-400">
-                <Bot className="size-3" />
-              </span>
-            </SimpleTooltip>
-          )}
-        </button>
-
-        {/* Fixed-size right slot so hovering never shifts row height or width */}
-        <div className="relative z-10 flex h-6 w-9 shrink-0 items-center justify-end">
-          <span className="hidden text-[11px] text-muted-foreground/65 tabular-nums transition-opacity md:inline md:group-hover:opacity-0 md:group-focus-within:opacity-0 group-has-[[data-popup-open]]:opacity-0">
-            {dayjs(n.updated_at).format("MM/DD")}
-          </span>
-
-          <DropdownMenu>
-            <SimpleTooltip content={t("notes.noteActions")} side="right">
-              <DropdownMenuTrigger
-                onClick={(e) => e.stopPropagation()}
-                className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-opacity outline-none hover:bg-foreground/[0.08] hover:text-foreground md:absolute md:right-0 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 data-[popup-open]:opacity-100"
-              >
-                <MoreHorizontal className="size-3.5" />
-              </DropdownMenuTrigger>
-            </SimpleTooltip>
-            <DropdownMenuContent align="end" className="w-44">
-              {n.my_role !== "viewer" && (
-                <>
-                  <DropdownMenuItem onClick={() => openRenameNoteDialog(n)}>
-                    <Pencil className="size-3.5" />
-                    {t("notes.rename")}
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => void handleTogglePinNote(n)}>
-                    {n.is_pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
-                    {n.is_pinned ? t("notes.unpinNote") : t("notes.pinNote")}
-                  </DropdownMenuItem>
-                  {n.my_role === "owner" && (
-                    <DropdownMenuItem onClick={() => openMoveNoteDialog(n)}>
-                      <FolderInput className="size-3.5" />
-                      {t("notes.moveToGroupMenu")}
-                    </DropdownMenuItem>
-                  )}
-                </>
-              )}
-              <DropdownMenuItem
-                onClick={() => setShareDialogNote({ id: n.id, title: n.title, myRole: n.my_role })}
-              >
-                <Share2 className="size-3.5" />
-                {t("notes.shareNote")}
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => void handleExportNoteById(n.id, n.title)}>
-                <Download className="size-3.5" />
-                {t("notes.exportMd")}
-              </DropdownMenuItem>
-              {(n.my_role === "owner" || (n.my_role === "editor" && Boolean(n.group_id))) && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    variant="destructive"
-                    onClick={() => void handleDeleteNoteById(n.id)}
-                  >
-                    <Trash2 className="size-3.5" />
-                    {t("notes.moveToTrash")}
-                  </DropdownMenuItem>
-                </>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </div>
-    );
-  };
-
-  const renderGroupBranch = (nodes: NoteGroup[]) =>
-    nodes.map((group) => {
-      const expanded = expandedIds.has(group.id);
-      const directNotes = notesByGroup.get(group.id) || [];
-      const totalCount = countSubtreeNotes(group, notesByGroup);
-      const isDropOver = dropTarget === group.id;
-
-      return (
-        <div
-          key={group.id}
-          className="select-none"
-          onDragOver={(e) => {
-            if (!draggingNoteId) return;
-            e.preventDefault();
-            e.stopPropagation();
-            e.dataTransfer.dropEffect = "move";
-            if (dropTarget !== group.id) setDropTarget(group.id);
-          }}
-          onDragLeave={(e) => {
-            if (!draggingNoteId) return;
-            e.stopPropagation();
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-              if (dropTarget === group.id) setDropTarget(null);
-            }
-          }}
-          onDrop={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            const noteId = draggingNoteId || e.dataTransfer.getData("text/plain");
-            setDraggingNoteId(null);
-            setDropTarget(null);
-            if (noteId) {
-              void handleMoveNoteToGroup(noteId, group.id);
-            }
-          }}
-        >
-          {/* Folder Row */}
-          <div
-            className={`group flex items-center gap-1 rounded-[10px] px-2 py-2 transition-all md:py-1.5 ${
-              isDropOver
-                ? "bg-accent ring-1 ring-primary/50"
-                : "hover:bg-foreground/[0.045]"
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => toggleGroupExpand(group.id)}
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-            >
-              <motion.span
-                animate={{ rotate: expanded ? 90 : 0 }}
-                transition={SPRING_SNAPPY}
-                className="flex size-4 shrink-0 items-center justify-center text-muted-foreground/70"
-              >
-                <ChevronRight className="size-3.5" />
-              </motion.span>
-              {expanded || isDropOver ? (
-                <FolderOpen className="size-4 shrink-0 text-primary" />
-              ) : (
-                <Folder className="size-4 shrink-0 text-primary/75" />
-              )}
-              <TruncatedText
-                text={group.name}
-                side="right"
-                className="min-w-0 flex-1 text-[13.5px] font-medium text-foreground/90 md:text-[13px]"
-              />
-            </button>
-
-            {isDropOver ? (
-              <span className="shrink-0 rounded-md bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                {t("notes.dropToMoveIn")}
-              </span>
-            ) : (
-              /* Fixed-size right slot: count aligned right, swapped to actions on hover (same as notes) */
-              <div className="relative flex h-6 w-12.5 shrink-0 items-center justify-end">
-                {totalCount > 0 && (
-                  <span className="hidden pr-0.5 text-[11px] text-muted-foreground/65 tabular-nums transition-opacity md:inline md:group-hover:opacity-0 md:group-focus-within:opacity-0 group-has-[[data-popup-open]]:opacity-0">
-                    {totalCount}
-                  </span>
-                )}
-
-                <div className="flex items-center gap-0.5 transition-opacity md:absolute md:right-0 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 group-has-[[data-popup-open]]:opacity-100">
-                  {group.my_role !== "viewer" && (
-                    <SimpleTooltip content={t("notes.newNoteInGroup")} side="top">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleCreateNote(group.id);
-                        }}
-                        className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/[0.07] hover:text-foreground"
-                      >
-                        <Plus className="size-3.5" />
-                      </button>
-                    </SimpleTooltip>
-                  )}
-
-                  <DropdownMenu>
-                    <SimpleTooltip content={t("notes.groupActions")} side="right">
-                      <DropdownMenuTrigger
-                        onClick={(e) => e.stopPropagation()}
-                        className="flex size-6 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-foreground/[0.07] hover:text-foreground"
-                      >
-                        <MoreHorizontal className="size-3.5" />
-                      </DropdownMenuTrigger>
-                    </SimpleTooltip>
-                    <DropdownMenuContent align="end" className="w-44">
-                      {group.my_role !== "viewer" && (
-                        <>
-                          <DropdownMenuItem onClick={() => handleCreateNote(group.id)}>
-                            <Plus className="size-3.5" />
-                            {t("notes.newNote")}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => openCreateGroup(group.id)}>
-                            <FolderPlus className="size-3.5" />
-                            {t("notes.newSubgroup")}
-                          </DropdownMenuItem>
-                          {group.my_role === "owner" && (
-                            <DropdownMenuItem onClick={() => triggerImport(group.id)}>
-                              <Upload className="size-3.5" />
-                              {t("notes.importMdHere")}
-                            </DropdownMenuItem>
-                          )}
-                          <DropdownMenuSeparator />
-                        </>
-                      )}
-                      {(group.my_role === "owner" ||
-                        (group.my_role === "editor" && Boolean(group.parent_id))) && (
-                        <DropdownMenuItem onClick={() => openRenameGroup(group)}>
-                          <Pencil className="size-3.5" />
-                          {t("notes.rename")}
-                        </DropdownMenuItem>
-                      )}
-                      <DropdownMenuItem onClick={() => setCollabGroupTarget(group)}>
-                        <Users className="size-3.5" />
-                        {t("collab.folderCollaborators")}
-                      </DropdownMenuItem>
-                      {(group.my_role === "owner" ||
-                        (group.my_role === "editor" && Boolean(group.parent_id))) && (
-                        <>
-                          <DropdownMenuSeparator />
-                          <DropdownMenuItem
-                            variant="destructive"
-                            onClick={() => setDeleteGroupTarget(group)}
-                          >
-                            <Trash2 className="size-3.5" />
-                            {t("notes.deleteGroup")}
-                          </DropdownMenuItem>
-                        </>
-                      )}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Indented Children & Direct Notes with Hairline Tree Guide */}
-          <AnimatePresence initial={false}>
-            {expanded && (
-              <motion.div
-                initial={{ height: 0, opacity: 0, y: -6 }}
-                animate={{ height: "auto", opacity: 1, y: 0 }}
-                exit={{ height: 0, opacity: 0, y: -6 }}
-                transition={SPRING_GENTLE}
-                className="overflow-hidden"
-              >
-                <div className="mt-0.5 ml-3.5 space-y-0.5 border-l border-border/70 pl-2">
-                  {group.children.length > 0 && renderGroupBranch(group.children)}
-                  {directNotes.map((n) => renderNoteRow(n))}
-                  {group.children.length === 0 && directNotes.length === 0 && (
-                    <button
-                      type="button"
-                      onClick={() => handleCreateNote(group.id)}
-                      className="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground/65 transition-colors hover:bg-foreground/[0.03] hover:text-foreground"
-                    >
-                      <Plus className="size-3" />
-                      {t("notes.emptyGroupHint")}
-                    </button>
-                  )}
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </div>
+  const previewActions = useStableHandlers<NotePreviewActions>({
+    openNoteRef: openWikilinkNote,
+    openKnowledgeRef: openWikilinkKb,
+    openNote: (noteId) => {
+      if (notes.length > 0 && !notes.some((n) => n.id === noteId)) {
+        navigate(`/wiki?id=${noteId}`);
+      } else {
+        selectNote(noteId);
+      }
+    },
+    openKnowledgeDoc: (docId) => navigate(`/knowledge/${docId}`),
+    createMissingNote: (missingTitle) => handleCreateNote(groupId || null, missingTitle),
+    toggleTask: (line) => {
+      const bodyLines = editorBody.split("\n");
+      const idx = line - 1;
+      if (idx < 0 || idx >= bodyLines.length) return;
+      bodyLines[idx] = bodyLines[idx].replace(
+        /^((?:\s*>)*\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\])/,
+        (_, p1: string, state: string, p3: string) =>
+          `${p1}${state.toLowerCase() === "x" ? " " : "x"}${p3}`,
       );
-    });
+      setContent(replaceFrontmatterBody(content, bodyLines.join("\n")));
+      setDirty(true);
+    },
+  });
 
-  const sidebarTreeContent = (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Compact Single-Row Search & New Note Controls */}
-      <div className="flex items-center gap-1.5 px-1 pb-2.5 md:px-0">
-        <div className="glass-pill flex h-8.5 min-w-0 flex-1 items-center gap-2 rounded-[11px] px-2.5 transition-colors focus-within:border-primary/60">
-          <Search className="size-3.5 shrink-0 text-muted-foreground/75" />
-          <input
-            placeholder={t("notes.filterPlaceholder")}
-            value={listQuery}
-            onChange={(e) => setListQuery(e.target.value)}
-            className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground/70"
-          />
-          {listQuery && (
-            <button
-              type="button"
-              onClick={() => setListQuery("")}
-              className="shrink-0 text-muted-foreground hover:text-foreground"
-            >
-              <X className="size-3.5" />
-            </button>
-          )}
-        </div>
+  const headerActions = useStableHandlers<NoteHeaderActions>({
+    back: handleBackToList,
+    save: () => void handleSave(),
+    editTitle: (nextTitle) => {
+      setTitle(nextTitle);
+      setDirty(true);
+    },
+    togglePin: () => {
+      setIsPinned(!isPinned);
+      setDirty(true);
+    },
+    move: () => {
+      if (activeNote) openMoveNoteDialog({ ...activeNote, excerpt: "" });
+    },
+    share: () => {
+      if (!activeNote) return;
+      setShareDialogNote({
+        id: activeNote.id,
+        title: title.trim() || activeNote.title,
+        myRole: activeNote.my_role,
+      });
+    },
+    exportNote: () => void handleExportSingle(),
+    deleteNote: () => void handleDeleteNote(),
+    openRevisions: () => setRevisionsOpen(true),
+    setViewMode,
+    toggleMeta: () => setMetaExpanded((prev) => !prev),
+    toggleOutline: () => setOutlineOpen((prev) => !prev),
+    uploadToEditor: (files) => void uploadToEditor(files),
+    insertAttachment: (asset) => insertAttachments([asset]),
+  });
 
-        <SimpleTooltip content={t("notes.newNote")} side="bottom">
-          <Button
-            size="icon-sm"
-            className="size-8.5 shrink-0 rounded-[11px] shadow-2xs"
-            onClick={() => handleCreateNote(null)}
-          >
-            <Plus className="size-4" />
-          </Button>
-        </SimpleTooltip>
+  const dialogActions = useStableHandlers<NoteDialogsActions>({
+    closeMove: () => setMoveNoteTarget(null),
+    setMoveDestGroupId,
+    confirmMove: () => void handleConfirmMoveNote(),
+    closeRename: () => setRenameNoteTarget(null),
+    setRenameNoteTitle,
+    confirmRename: () => void handleConfirmRenameNote(),
+    setGroupDialogOpen,
+    setGroupDialogName,
+    submitGroup: () => void handleGroupDialogSubmit(),
+    closeDeleteGroup: () => setDeleteGroupTarget(null),
+    deleteGroup: (group) => void handleDeleteGroup(group),
+    closeShare: () => setShareDialogNote(null),
+    shareStatusChanged: (nid, isSharedActive) => {
+      setNotes((prev) =>
+        prev.map((item) => (item.id === nid ? { ...item, is_shared: isSharedActive } : item)),
+      );
+      setActiveNote((prev) =>
+        prev && prev.id === nid ? { ...prev, is_shared: isSharedActive } : prev,
+      );
+    },
+    noteCollaboratorsChanged: (nid, data) => {
+      const count = data.collaborators.length;
+      setNotes((prev) =>
+        prev.map((item) => (item.id === nid ? { ...item, collaborator_count: count } : item)),
+      );
+      setActiveNote((prev) =>
+        prev && prev.id === nid ? { ...prev, collaborator_count: count } : prev,
+      );
+    },
+    leftShare: (nid) => {
+      if (selectedNoteId === nid) closeMissingNote();
+      void Promise.all([loadNotes(), loadGroups()]);
+    },
+    closeCollaborators: () => setCollabGroupTarget(null),
+    collaboratorsChanged: () => void loadGroups(),
+    leftGroup: () => {
+      closeMissingNote();
+      void Promise.all([loadNotes(), loadGroups()]);
+    },
+    closeConflict: () => setConflictState(null),
+    loadLatest: () => {
+      if (!conflictState) return;
+      const latest = conflictState.latestNote;
+      setActiveNote(latest);
+      setTitle(latest.title);
+      setContent(latest.content);
+      setGroupId(latest.group_id || "");
+      setIsPinned(latest.is_pinned);
+      setDirty(false);
+      setInsertedImages(new Set());
+      reloadFiles();
+      setConflictState(null);
+    },
+    forceSave: () => void handleSave(true),
+    setRevisionsOpen,
+    restored: (updated) => {
+      setActiveNote(updated);
+      setTitle(updated.title);
+      setContent(updated.content);
+      setDirty(false);
+      void Promise.all([loadNotes(), loadGroups()]);
+      api
+        .get<NoteLinksResponse>(`/notes/${updated.id}/links`)
+        .then(({ data }) => setNoteLinks(data))
+        .catch(() => {});
+    },
+  });
 
-        <DropdownMenu>
-          <SimpleTooltip content={t("notes.moreActions")} side="bottom">
-            <DropdownMenuTrigger className="flex size-8.5 shrink-0 items-center justify-center rounded-[11px] text-muted-foreground transition-colors outline-none hover:bg-foreground/[0.06] hover:text-foreground">
-              <MoreHorizontal className="size-4" />
-            </DropdownMenuTrigger>
-          </SimpleTooltip>
-          <DropdownMenuContent align="end" className="w-48">
-            <DropdownMenuItem onClick={() => openCreateGroup(null)}>
-              <FolderPlus className="size-3.5" />
-              {t("notes.newGroup")}
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={() => triggerImport(null)}>
-              <Upload className="size-3.5" />
-              {t("notes.importMd")}
-            </DropdownMenuItem>
-            <DropdownMenuItem onClick={() => void handleExportAll()}>
-              <FileArchive className="size-3.5" />
-              {t("notes.exportAllZip")}
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
-
-      {/* Unified Tree / Filtered Search Results */}
-      <motion.div layoutScroll className="flex-1 overflow-y-auto pr-0.5 pb-24 md:pb-4">
-        {loadingList ? (
-          <div className="py-12 text-center text-xs text-muted-foreground">
-            {t("common.loading")}
-          </div>
-        ) : isFiltering ? (
-          <div className="space-y-1 pt-1">
-            <div className="flex items-center justify-between px-2 pb-1 text-[11px] text-muted-foreground">
-              <span>{t("notes.matchResults", { count: filteredNotes.length })}</span>
-              <button
-                type="button"
-                onClick={() => setListQuery("")}
-                className="text-primary hover:underline"
-              >
-                {t("notes.backToTree")}
-              </button>
-            </div>
-            {filteredNotes.length === 0 ? (
-              <div className="py-10 text-center text-xs text-muted-foreground">
-                {t("notes.noMatchingNotes")}
-              </div>
-            ) : (
-              filteredNotes.map((n) => {
-                const selected = n.id === selectedNoteId;
-                const gName = n.group_id ? groupNameMap.get(n.group_id) : null;
-                return (
-                  <button
-                    key={n.id}
-                    type="button"
-                    onClick={() => selectNote(n.id)}
-                    className={`flex w-full flex-col gap-1 rounded-xl px-2.5 py-2 text-left transition-colors ${
-                      selected
-                        ? "bg-card text-foreground shadow-xs"
-                        : "hover:bg-foreground/[0.045]"
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5">
-                      <EmbeddingBadge
-                        status={n.embedding_status}
-                        side="right"
-                        className="size-3.5"
-                        fallback={
-                          <FileText
-                            className={`size-3.5 shrink-0 ${
-                              selected ? "text-primary" : "text-muted-foreground/70"
-                            }`}
-                          />
-                        }
-                      />
-                      <TruncatedText
-                        text={n.title}
-                        side="right"
-                        className="min-w-0 flex-1 text-[13px] font-medium"
-                      />
-                      {gName && (
-                        <span className="ml-auto shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                          {gName}
-                        </span>
-                      )}
-                    </div>
-                    {n.excerpt && (
-                      <p className="line-clamp-1 pl-5 text-[11.5px] text-muted-foreground">
-                        {n.excerpt}
-                      </p>
-                    )}
-                  </button>
-                );
-              })
-            )}
-          </div>
-        ) : (
-          <div className="space-y-4 pt-0.5">
-            {pinnedNotes.length > 0 && (
-              <div className="space-y-0.5">
-                <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
-                  {t("notes.pinnedSection")}
-                </div>
-                {pinnedNotes.map((n) => renderNoteRow(n, true))}
-              </div>
-            )}
-
-            <div className="space-y-0.5">
-              <div className="flex items-center justify-between px-2.5 pb-1">
-                <span className="text-[11px] font-semibold tracking-wide text-muted-foreground/75">
-                  {t("notes.directorySection")}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => openCreateGroup(null)}
-                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-foreground/[0.05] hover:text-foreground"
-                >
-                  <FolderPlus className="size-3" />
-                  {t("notes.groupShort")}
-                </button>
-              </div>
-
-              {ownGroups.length === 0 && ownRootNotes.length === 0 ? (
-                <div className="flex flex-col items-center px-3 py-10 text-center">
-                  <MeowEmptyCat variant="writing" size={48} className="mb-2 opacity-85" />
-                  <div className="text-xs font-medium text-foreground/80">
-                    {t("notes.emptyNotesTitle")}
-                  </div>
-                  <p className="mt-1 text-[11px] text-muted-foreground">
-                    {t("notes.emptyNotesDesc")}
-                  </p>
-                </div>
-              ) : (
-                <>
-                  {renderGroupBranch(ownGroups)}
-
-                  <div
-                    onDragOver={(e) => {
-                      if (!draggingNoteId) return;
-                      e.preventDefault();
-                      e.dataTransfer.dropEffect = "move";
-                      if (dropTarget !== "__root__") setDropTarget("__root__");
-                    }}
-                    onDragLeave={(e) => {
-                      if (!draggingNoteId) return;
-                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                        if (dropTarget === "__root__") setDropTarget(null);
-                      }
-                    }}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      const noteId = draggingNoteId || e.dataTransfer.getData("text/plain");
-                      setDraggingNoteId(null);
-                      setDropTarget(null);
-                      if (noteId) {
-                        void handleMoveNoteToGroup(noteId, null);
-                      }
-                    }}
-                    className={`min-h-10 rounded-xl transition-all ${
-                      ownGroups.length > 0 ? "mt-2 border-t border-border/50 pt-2" : ""
-                    } ${dropTarget === "__root__" ? "bg-accent ring-1 ring-primary/45" : ""}`}
-                  >
-                    {draggingNote?.group_id && (
-                      <div
-                        className={`mb-1.5 rounded-lg border border-dashed px-2.5 py-1.5 text-center text-[11px] transition-colors ${
-                          dropTarget === "__root__"
-                            ? "border-primary bg-accent font-medium text-accent-foreground"
-                            : "border-border text-muted-foreground"
-                        }`}
-                      >
-                        {t("notes.dropToMoveIn")} · {t("common.rootDirectory")}
-                      </div>
-                    )}
-                    <div className="space-y-0.5">{ownRootNotes.map((n) => renderNoteRow(n))}</div>
-                  </div>
-                </>
-              )}
-            </div>
-
-            {(sharedGroups.length > 0 || sharedStandaloneNotes.length > 0) && (
-              <div className="space-y-0.5 border-t border-border/50 pt-3">
-                <div className="flex items-center gap-1.5 px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/75">
-                  <Users className="size-3 text-primary/80" />
-                  <span>{t("collab.sharedWithMeSection")}</span>
-                </div>
-                {sharedGroups.length > 0 && renderGroupBranch(sharedGroups)}
-                {sharedStandaloneNotes.length > 0 && (
-                  <div className="space-y-0.5">
-                    {sharedStandaloneNotes.map((n) => renderNoteRow(n))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-      </motion.div>
-    </div>
-  );
-
-  const openShareDialog = () => {
-    if (!activeNote) return;
-    setShareDialogNote({
-      id: activeNote.id,
-      title: title.trim() || activeNote.title,
-      myRole: activeNote.my_role,
-    });
-  };
-
-  const isActiveNoteShared = Boolean(
-    activeNote?.is_shared ||
-      activeNote?.is_shared_with_me ||
-      (activeNote?.collaborator_count ?? 0) > 0,
-  );
-
-  /** Actions of the open note, the same on mobile and desktop. */
-  const noteMenu = (
-    <DropdownMenu>
-      <DropdownMenuTrigger
-        aria-label={t("notes.moreNoteActions")}
-        className="flex size-8 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors outline-none hover:bg-foreground/[0.06] hover:text-foreground"
-      >
-        <MoreHorizontal className="size-4" />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-44">
-        {!isReadOnlyNote && (
-          <DropdownMenuItem
-            onClick={() => {
-              setIsPinned(!isPinned);
-              setDirty(true);
-            }}
-          >
-            {isPinned ? <PinOff className="size-3.5 text-primary" /> : <Pin className="size-3.5" />}
-            {isPinned ? t("notes.unpinNote") : t("notes.pinNote")}
-          </DropdownMenuItem>
-        )}
-        {activeNote?.my_role === "owner" && (
-          <DropdownMenuItem onClick={() => openMoveNoteDialog({ ...activeNote, excerpt: "" })}>
-            <FolderInput className="size-3.5" />
-            {t("notes.moveToGroupMenu")}
-          </DropdownMenuItem>
-        )}
-        <DropdownMenuItem onClick={openShareDialog}>
-          <Share2 className={`size-3.5 ${isActiveNoteShared ? "text-primary" : ""}`} />
-          {t("notes.shareNote")}
-        </DropdownMenuItem>
-        <DropdownMenuItem onClick={() => void handleExportSingle()}>
-          <Download className="size-3.5" />
-          {t("notes.exportMd")}
-        </DropdownMenuItem>
-        {canDeleteActiveNote && (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem variant="destructive" onClick={() => void handleDeleteNote()}>
-              <Trash2 className="size-3.5" />
-              {t("notes.moveToTrash")}
-            </DropdownMenuItem>
-          </>
-        )}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
+  const sidebarActions = useStableHandlers<NotesSidebarActions>({
+    selectNote,
+    createNote: handleCreateNote,
+    renameNote: openRenameNoteDialog,
+    togglePinNote: (note) => void handleTogglePinNote(note),
+    moveNote: openMoveNoteDialog,
+    moveNoteToGroup: (noteId, target) => void handleMoveNoteToGroup(noteId, target),
+    shareNote: (n) => setShareDialogNote({ id: n.id, title: n.title, myRole: n.my_role }),
+    exportNote: (note) => void handleExportNoteById(note.id, note.title),
+    deleteNote: (note) => void handleDeleteNoteById(note.id),
+    toggleGroup: toggleGroupExpand,
+    createGroup: openCreateGroup,
+    renameGroup: openRenameGroup,
+    shareGroup: setCollabGroupTarget,
+    deleteGroup: setDeleteGroupTarget,
+    importNotes: triggerImport,
+    exportAll: () => void handleExportAll(),
+  });
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-transparent">
@@ -1954,14 +1258,15 @@ export default function NotesPage() {
       />
 
       {/* Desktop: Portal Unified Tree straight into AppShell's single floating sidebar */}
-      <SidebarPortal>{sidebarTreeContent}</SidebarPortal>
-
-      {/* Mobile List View (shown when no note is open on small screens) */}
-      {!selectedNoteId && (
-        <div className="flex h-full w-full flex-col bg-transparent p-3 md:hidden">
-          {sidebarTreeContent}
-        </div>
-      )}
+      <NotesSidebar
+        groups={groups}
+        groupNameMap={groupNameMap}
+        notes={notes}
+        loading={loadingList}
+        selectedNoteId={selectedNoteId}
+        expandedIds={expandedIds}
+        actions={sidebarActions}
+      />
 
       {/* Main Editorial Document Canvas */}
       <section
@@ -2001,389 +1306,22 @@ export default function NotesPage() {
           </div>
         ) : (
           <>
-            {/* Mobile Dedicated Two-Row Header (Prevents Compression & Button Overlap) */}
-            <div className="flex shrink-0 flex-col border-b border-border/60 md:hidden">
-              {/* Mobile Row 1: Navigation + Mode Switcher + Compact Actions */}
-              <div className="flex h-11 items-center justify-between gap-1.5 px-3">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="-ml-1.5 h-8 shrink-0 gap-1 rounded-xl px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
-                  onClick={handleBackToList}
-                >
-                  <ArrowLeft className="size-4" />
-                  <span>{t("notes.backToDirectory")}</span>
-                </Button>
-
-                <div className="flex shrink-0 items-center gap-1">
-                  {/* Mobile Edit / Preview Switcher */}
-                  <div className="glass-pill flex rounded-[10px] p-0.5">
-                    {(
-                      [
-                        { id: "edit", label: t("notes.viewEdit"), icon: Edit3 },
-                        { id: "preview", label: t("notes.viewPreview"), icon: Eye },
-                      ] as const
-                    ).map(({ id, label, icon: Icon }) => {
-                      const active =
-                        id === "edit"
-                          ? viewMode === "edit" || viewMode === "split"
-                          : viewMode === id;
-                      return (
-                        <button
-                          key={id}
-                          type="button"
-                          onClick={() => setViewMode(id)}
-                          className={`relative inline-flex items-center gap-1 rounded-[7px] px-2 py-1 text-[11.5px] font-medium transition-colors ${
-                            active ? "text-foreground" : "text-muted-foreground"
-                          }`}
-                        >
-                          {active && (
-                            <motion.span
-                              layoutId="notes-view-mode-pill-mobile"
-                              transition={SPRING_SNAPPY}
-                              className="glass-active-row absolute inset-0 rounded-[7px]"
-                            />
-                          )}
-                          <Icon className="relative z-10 size-3" />
-                          <span className="relative z-10">{label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {/* Mobile Meta Toggle */}
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={metaExpanded ? t("notes.metaHide") : t("notes.metaShow")}
-                    className={`size-8 shrink-0 rounded-xl transition-colors ${
-                      metaExpanded
-                        ? "bg-accent text-accent-foreground hover:bg-accent/80"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                    onClick={() => setMetaExpanded((prev) => !prev)}
-                  >
-                    <SlidersHorizontal className="size-3.5" />
-                  </Button>
-
-                  {noteMenu}
-
-                  {/* Mobile Primary Save Action */}
-                  {!isReadOnlyNote && (
-                    <Button
-                      size="sm"
-                      className="h-8 shrink-0 rounded-[10px] px-2.5 text-xs"
-                      disabled={saving || attachments.progress !== null || !dirty}
-                      onClick={() => void handleSave()}
-                    >
-                      <Save className="size-3.5" />
-                      <span>
-                        {saving
-                          ? t("common.saving")
-                          : dirty
-                            ? t("common.save")
-                            : t("common.saved")}
-                      </span>
-                    </Button>
-                  )}
-                </div>
-              </div>
-
-              {/* Mobile Row 2: Dedicated Full-Width Group Breadcrumb + Editable Title */}
-              <div className="flex flex-col gap-0.5 px-3.5 pt-0.5 pb-2.5">
-                {currentGroupTrail.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (activeNote) {
-                        openMoveNoteDialog({ ...activeNote, excerpt: "" });
-                      }
-                    }}
-                    className="inline-flex max-w-full items-center gap-1 self-start rounded-md px-1 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-foreground/[0.045] hover:text-foreground"
-                  >
-                    <Folder className="size-3 shrink-0 text-primary/75" />
-                    <span className="truncate">{currentGroupTrail.join(" / ")}</span>
-                  </button>
-                )}
-
-                <div className="flex min-w-0 items-center gap-2">
-                  <span
-                    className={`size-2 shrink-0 rounded-full ${
-                      saving
-                        ? "animate-pulse bg-primary"
-                        : dirty
-                          ? "bg-amber-400"
-                          : "bg-emerald-500"
-                    }`}
-                  />
-                  <input
-                    value={title}
-                    onChange={(e) => {
-                      setTitle(e.target.value);
-                      setDirty(true);
-                    }}
-                    placeholder={deriveTitleFromContent(content) || t("notes.untitledPlaceholder")}
-                    className="min-w-0 flex-1 rounded-lg bg-transparent py-0.5 text-[15px] leading-snug font-semibold text-foreground transition-colors outline-none placeholder:font-normal placeholder:text-muted-foreground/55 focus:bg-secondary/80 focus:px-2"
-                  />
-                  <EmbeddingBadge status={activeNote?.embedding_status} side="bottom" />
-                  {isMobile && (
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      aria-label={t("wiki.revisionsTitle")}
-                      className="rounded-xl text-muted-foreground"
-                      onClick={() => setRevisionsOpen(true)}
-                    >
-                      <History className="size-4" />
-                    </Button>
-                  )}
-                  {isMobile && attachmentButton}
-                </div>
-              </div>
-            </div>
-
-            {/* Desktop Ultra-Clean Single-Row Sheet Top Bar */}
-            <div className="@container/toolbar hidden h-12.5 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3 md:flex lg:px-5">
-              <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                {/* Collapsed Sidebar Mini Logo -> Hover to Expand */}
-                <SidebarExpandLogoButton />
-
-                {/* Editable File Breadcrumb Path: Group / [Editable Note Title] */}
-                <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs">
-                  <SimpleTooltip
-                    content={
-                      saving
-                        ? t("common.saving")
-                        : dirty
-                          ? t("notes.unsavedHint")
-                          : statusMsg || t("common.saved")
-                    }
-                    side="bottom"
-                  >
-                    <span
-                      className={`size-1.75 shrink-0 rounded-full ${
-                        saving
-                          ? "animate-pulse bg-primary"
-                          : dirty
-                            ? "bg-amber-400"
-                            : "bg-emerald-500"
-                      }`}
-                    />
-                  </SimpleTooltip>
-                  <div className="flex min-w-0 flex-1 items-center gap-1">
-                    {currentGroupTrail.map((seg, idx) => (
-                      <span
-                        key={`${seg}-${idx}`}
-                        className="hidden min-w-0 items-center gap-1 text-muted-foreground @4xl/toolbar:inline-flex"
-                      >
-                        <TruncatedText text={seg} side="bottom" className="max-w-28" />
-                        <span className="text-muted-foreground/45">/</span>
-                      </span>
-                    ))}
-                    <Tooltip
-                      open={titleTooltipOpen}
-                      onOpenChange={(nextOpen) => {
-                        if (!nextOpen) {
-                          setTitleTooltipOpen(false);
-                          return;
-                        }
-                        const el = titleInputRef.current;
-                        const displayTitle = title || deriveTitleFromContent(content);
-                        if (el && displayTitle && el.scrollWidth > el.clientWidth + 1) {
-                          setTitleTooltipOpen(true);
-                        } else {
-                          setTitleTooltipOpen(false);
-                        }
-                      }}
-                    >
-                      <TooltipTrigger
-                        render={
-                          <input
-                            ref={titleInputRef}
-                            value={title}
-                            onChange={(e) => {
-                              setTitle(e.target.value);
-                              setDirty(true);
-                              setTitleTooltipOpen(false);
-                            }}
-                            placeholder={
-                              deriveTitleFromContent(content) || t("notes.untitledPlaceholder")
-                            }
-                            className="min-w-16 flex-1 truncate rounded-lg bg-transparent px-1.5 py-0.5 text-sm font-semibold text-foreground transition-colors outline-none placeholder:font-normal placeholder:text-muted-foreground/55 hover:bg-foreground/[0.045] focus:bg-secondary"
-                          />
-                        }
-                      />
-                      <TooltipContent side="bottom" sideOffset={6} className="max-w-sm break-words">
-                        {title || deriveTitleFromContent(content)}
-                      </TooltipContent>
-                    </Tooltip>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex shrink-0 items-center gap-0.5 @xl/toolbar:gap-1.5">
-                {/* Markdown View Mode Switcher */}
-                <div className="glass-pill flex rounded-[11px] p-0.5">
-                  {(
-                    [
-                      { id: "edit", label: t("notes.viewEdit"), icon: Edit3 },
-                      { id: "split", label: t("notes.viewSplit"), icon: Columns2 },
-                      { id: "preview", label: t("notes.viewPreview"), icon: Eye },
-                    ] as const
-                  ).map(({ id, label, icon: Icon }) => {
-                    const active = viewMode === id;
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-label={label}
-                        title={label}
-                        aria-pressed={active}
-                        onClick={() => setViewMode(id)}
-                        className={`relative inline-flex items-center gap-1 rounded-[8px] px-2 py-1 @2xl/toolbar:px-2.5 text-[11.5px] font-medium transition-colors ${
-                          active ? "text-foreground" : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {active && (
-                          <motion.span
-                            layoutId="notes-view-mode-pill-desktop"
-                            transition={SPRING_SNAPPY}
-                            className="glass-active-row absolute inset-0 rounded-[8px]"
-                          />
-                        )}
-                        <Icon className="relative z-10 size-3" />
-                        <span className="relative z-10 hidden @2xl/toolbar:inline">{label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {viewMode === "preview" && (
-                  <SimpleTooltip
-                    content={outlineOpen ? t("notes.outlineHide") : t("notes.outlineShow")}
-                    side="bottom"
-                  >
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className={`inline-flex h-7.5 rounded-[9px] px-2 text-xs @3xl/toolbar:px-2.5 transition-colors ${
-                        outlineOpen
-                          ? "bg-accent text-accent-foreground hover:bg-accent/80"
-                          : "text-muted-foreground hover:text-foreground"
-                      }`}
-                      onClick={() => setOutlineOpen((prev) => !prev)}
-                    >
-                      <ListTree className="size-3.5" />
-                      <span className="hidden @3xl/toolbar:inline">{t("notes.outlineTitle")}</span>
-                    </Button>
-                  </SimpleTooltip>
-                )}
-
-                <EmbeddingBadge status={activeNote?.embedding_status} side="bottom" />
-
-                <SimpleTooltip content={t("wiki.revisionsTitle")} side="bottom">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    aria-label={t("wiki.revisionsTitle")}
-                    className="h-7.5 rounded-[9px] px-2 text-xs text-muted-foreground transition-colors hover:text-foreground"
-                    onClick={() => setRevisionsOpen(true)}
-                  >
-                    <History className="size-3.5" />
-                  </Button>
-                </SimpleTooltip>
-
-                <SimpleTooltip
-                  content={metaExpanded ? t("notes.metaHide") : t("notes.metaShow")}
-                  side="bottom"
-                >
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    aria-label={metaExpanded ? t("notes.metaHide") : t("notes.metaShow")}
-                    className={`h-7.5 rounded-[9px] px-2 text-xs transition-colors ${
-                      metaExpanded
-                        ? "bg-accent text-accent-foreground hover:bg-accent/80"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                    onClick={() => setMetaExpanded((prev) => !prev)}
-                  >
-                    <SlidersHorizontal className="size-3.5" />
-                  </Button>
-                </SimpleTooltip>
-
-                {!isMobile && attachmentButton}
-                {noteMenu}
-                {isReadOnlyNote ? (
-                  <span className="inline-flex h-7.5 items-center gap-1 rounded-[9px] bg-secondary px-2.5 text-xs font-medium text-muted-foreground">
-                    <Eye className="size-3.5" />
-                    {t("collab.readOnlyBadge")}
-                  </span>
-                ) : (
-                  <Button
-                    size="sm"
-                    aria-label={dirty ? t("common.save") : t("common.saved")}
-                    className="h-8 shrink-0 rounded-[10px] px-2 text-xs @xl/toolbar:px-3"
-                    disabled={saving || attachments.progress !== null || !dirty}
-                    onClick={() => void handleSave()}
-                  >
-                    <Save className="size-3.5" />
-                    <span className="hidden @xl/toolbar:inline">{dirty ? t("common.save") : t("common.saved")}</span>
-                  </Button>
-                )}
-              </div>
-            </div>
-
-            {/* Collaboration Attribution Strip (shown when shared with friends) */}
-            {activeNote &&
-              (activeNote.is_shared_with_me || (activeNote.collaborator_count ?? 0) > 0) && (
-                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/50 bg-primary/[0.045] px-4 py-1.5 text-[11.5px] md:px-5">
-                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-muted-foreground">
-                    <span className="inline-flex items-center gap-1 font-medium text-primary">
-                      <Users className="size-3.5" />
-                      {activeNote.is_shared_with_me && activeNote.owner
-                        ? t("collab.sharedByShort", { name: activeNote.owner.display_name })
-                        : t("collab.collaboratingTooltip", {
-                            count: activeNote.collaborator_count ?? 0,
-                          })}
-                    </span>
-                    {activeNote.is_shared_with_me && (
-                      <span className="rounded-full bg-background/80 px-2 py-0.5 text-[10.5px] font-medium text-foreground">
-                        {activeNote.my_role === "viewer"
-                          ? t("collab.roleViewer")
-                          : t("collab.roleEditor")}
-                      </span>
-                    )}
-                    {activeNote.last_edited_by && (
-                      <span className="inline-flex items-center gap-1.5">
-                        <CatAvatar
-                          preset={activeNote.last_edited_by.avatar}
-                          className="size-4 shrink-0"
-                        />
-                        <span>
-                          {t("collab.lastEditedBy", {
-                            name: activeNote.last_edited_by.display_name,
-                            time: dayjs(activeNote.updated_at).format("MM-DD HH:mm"),
-                          })}
-                        </span>
-                      </span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setShareDialogNote({
-                        id: activeNote.id,
-                        title: title.trim() || activeNote.title,
-                        myRole: activeNote.my_role,
-                      })
-                    }
-                    className="shrink-0 text-[11px] font-medium text-primary hover:underline"
-                  >
-                    {t("collab.manageMembersBtn")}
-                  </button>
-                </div>
-              )}
+            <NoteHeader
+              note={activeNote}
+              title={title}
+              derivedTitle={derivedTitle}
+              groupTrail={currentGroupTrail}
+              attachments={visibleAttachments}
+              isPinned={isPinned}
+              readOnly={isReadOnlyNote}
+              dirty={dirty}
+              saving={saving}
+              statusMsg={statusMsg}
+              viewMode={viewMode}
+              metaExpanded={metaExpanded}
+              outlineOpen={outlineOpen}
+              actions={headerActions}
+            />
 
             {/* Generous Left-Aligned Meta Properties Strip (0px when collapsed) */}
             <AnimatePresence initial={false}>
@@ -2669,153 +1607,14 @@ export default function NotesPage() {
                         : ""
                     }
                   >
-                  {editorBody.trim() ? (
-                    <ReactMarkdown
-                      remarkPlugins={[remarkGfm, remarkFrontmatter]}
-                      components={{
-                        ...fileRenderers,
-                        a: ({ href, children, ...props }) => {
-                          if (href?.startsWith(WIKI_NOTE_SCHEME)) {
-                            const ref = decodeURIComponent(href.slice(WIKI_NOTE_SCHEME.length));
-                            const outlink = noteLinks?.outlinks.find(
-                              (l) =>
-                                l.target_type === "note" &&
-                                (l.target_ref.toLowerCase() === ref.toLowerCase() ||
-                                  l.target_note_id === ref),
-                            );
-                            const existsLocally =
-                              Boolean(outlink && !outlink.is_broken) ||
-                              notes.some(
-                                (n) =>
-                                  n.id === ref ||
-                                  n.title.trim().toLowerCase() === ref.trim().toLowerCase(),
-                              );
-                            return (
-                              <button
-                                type="button"
-                                onClick={() => openWikilinkNote(ref)}
-                                className={`mx-0.5 inline-flex items-center rounded-md border px-1.5 py-0.5 text-[12.5px] font-medium align-baseline transition-colors ${
-                                  existsLocally
-                                    ? "border-violet-500/35 bg-violet-500/10 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
-                                    : "border-dashed border-rose-500/45 bg-rose-500/8 text-rose-700 hover:bg-rose-500/15 dark:text-rose-300"
-                                }`}
-                              >
-                                {children}
-                              </button>
-                            );
-                          }
-                          if (href?.startsWith(WIKI_KB_SCHEME)) {
-                            const ref = decodeURIComponent(href.slice(WIKI_KB_SCHEME.length));
-                            return (
-                              <button
-                                type="button"
-                                onClick={() => openWikilinkKb(ref)}
-                                className="mx-0.5 inline-flex items-center rounded-md border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-[12.5px] font-medium text-cyan-700 align-baseline transition-colors hover:bg-cyan-500/20 dark:text-cyan-300"
-                              >
-                                {children}
-                              </button>
-                            );
-                          }
-                          const FallbackA = fileRenderers.a;
-                          if (typeof FallbackA === "function") {
-                            return (
-                              <FallbackA href={href} {...props}>
-                                {children}
-                              </FallbackA>
-                            );
-                          }
-                          return (
-                            <a href={href} target="_blank" rel="noreferrer" {...props}>
-                              {children}
-                            </a>
-                          );
-                        },
-                        h1: ({ node, ...props }) => (
-                          <h1 data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        h2: ({ node, ...props }) => (
-                          <h2 data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        h3: ({ node, ...props }) => (
-                          <h3 data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        h4: ({ node, ...props }) => (
-                          <h4 data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        p: ({ node, ...props }) => (
-                          <p data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        ul: ({ node, ...props }) => (
-                          <ul data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        ol: ({ node, ...props }) => (
-                          <ol data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        li: ({ node, ...props }) => (
-                          <li data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        blockquote: ({ node, ...props }) => (
-                          <blockquote data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        pre: ({ node, ...props }) => (
-                          <pre data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        table: ({ node, ...props }) => (
-                          <table data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        tr: ({ node, ...props }) => (
-                          <tr data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        hr: ({ node, ...props }) => (
-                          <hr data-source-line={node?.position?.start?.line} {...props} />
-                        ),
-                        input(props) {
-                          if (props.type !== "checkbox") return <input {...props} />;
-                          const sourceLine = props.node?.position?.start?.line;
-                          return (
-                            <input
-                              type="checkbox"
-                              checked={Boolean(props.checked)}
-                              onChange={() => {
-                                if (!sourceLine) return;
-                                const bodyLines = editorBody.split("\n");
-                                const idx = sourceLine - 1;
-                                if (idx < 0 || idx >= bodyLines.length) return;
-                                bodyLines[idx] = bodyLines[idx].replace(
-                                  /^(\s*-\s+\[)([ xX])(\])/,
-                                  (_, p1: string, state: string, p3: string) =>
-                                    `${p1}${state.toLowerCase() === "x" ? " " : "x"}${p3}`,
-                                );
-                                setContent(replaceFrontmatterBody(content, bodyLines.join("\n")));
-                                setDirty(true);
-                              }}
-                              className="mr-1.5 size-3.5 cursor-pointer accent-primary align-middle"
-                            />
-                          );
-                        },
-                      }}
-                    >
-                      {preprocessWikilinks(editorBody)}
-                    </ReactMarkdown>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">{t("notes.noPreviewContent")}</p>
-                  )}
-                  <NoteLinksPanel
-                    links={noteLinks}
-                    onOpenNote={(targetId) => {
-                      if (notes.length > 0 && !notes.some((n) => n.id === targetId)) {
-                        navigate(`/wiki?id=${targetId}`);
-                      } else {
-                        selectNote(targetId);
-                      }
-                    }}
-                    onOpenKnowledgeDoc={(docId) => navigate(`/knowledge/${docId}`)}
-                    onCreateMissingNote={
-                      isReadOnlyNote
-                        ? undefined
-                        : (missingTitle) => handleCreateNote(groupId || null, missingTitle)
-                    }
-                  />
+                    <NotePreview
+                      body={editorBody}
+                      fileRenderers={fileRenderers}
+                      notes={notes}
+                      links={noteLinks}
+                      readOnly={isReadOnlyNote}
+                      actions={previewActions}
+                    />
                   </div>
                 </div>
               )}
@@ -2892,247 +1691,24 @@ export default function NotesPage() {
         )}
       </section>
 
-      {/* Move Note to Group Dialog (shadcn/ui Collapsible Tree) */}
-      <Dialog
-        open={Boolean(moveNoteTarget)}
-        onOpenChange={(open) => !open && setMoveNoteTarget(null)}
-      >
-        <DialogContent className="sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{t("notes.moveDialogTitle")}</DialogTitle>
-            <DialogDescription>
-              {t("notes.moveDialogDesc", { title: moveNoteTarget?.title || "" })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogBody>
-            <GroupTree
-              key={moveNoteTarget?.id || "move-tree"}
-              groups={groups}
-              selectedGroupId={moveDestGroupId}
-              onSelect={setMoveDestGroupId}
-            />
-          </DialogBody>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              className="rounded-xl"
-              onClick={() => setMoveNoteTarget(null)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button className="rounded-xl" onClick={() => void handleConfirmMoveNote()}>
-              {t("notes.confirmMove")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Rename Note Dialog */}
-      <Dialog
-        open={Boolean(renameNoteTarget)}
-        onOpenChange={(open) => !open && setRenameNoteTarget(null)}
-      >
-        <DialogContent className="sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{t("notes.renameDialogTitle")}</DialogTitle>
-            <DialogDescription>{t("notes.renameDialogDesc")}</DialogDescription>
-          </DialogHeader>
-          <DialogBody className="space-y-2">
-            <Label htmlFor="rename-note-input">{t("notes.noteTitleLabel")}</Label>
-            <Input
-              id="rename-note-input"
-              autoFocus
-              value={renameNoteTitle}
-              onChange={(e) => setRenameNoteTitle(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void handleConfirmRenameNote();
-              }}
-              className="rounded-xl"
-            />
-          </DialogBody>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              className="rounded-xl"
-              onClick={() => setRenameNoteTarget(null)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button className="rounded-xl" onClick={() => void handleConfirmRenameNote()}>
-              {t("common.save")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Group Create/Rename Dialog */}
-      <Dialog open={groupDialogOpen} onOpenChange={setGroupDialogOpen}>
-        <DialogContent className="sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>
-              {groupDialogMode === "create"
-                ? t("notes.groupDialogCreateTitle")
-                : t("notes.groupDialogRenameTitle")}
-            </DialogTitle>
-            <DialogDescription>
-              {groupDialogMode === "create"
-                ? groupDialogParentId
-                  ? t("notes.groupDialogCreateSubDesc")
-                  : t("notes.groupDialogCreateRootDesc")
-                : t("notes.groupDialogRenameDesc")}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogBody className="space-y-2">
-            <Label htmlFor="group-name">{t("notes.groupNameLabel")}</Label>
-            <Input
-              id="group-name"
-              autoFocus
-              value={groupDialogName}
-              onChange={(e) => setGroupDialogName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void handleGroupDialogSubmit();
-              }}
-              placeholder={t("notes.groupNamePlaceholder")}
-              className="rounded-xl"
-            />
-          </DialogBody>
-          <DialogFooter>
-            <Button variant="outline" className="rounded-xl" onClick={() => setGroupDialogOpen(false)}>
-              {t("common.cancel")}
-            </Button>
-            <Button className="rounded-xl" onClick={() => void handleGroupDialogSubmit()}>
-              {t("common.confirm")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <ConfirmDialog
-        open={Boolean(deleteGroupTarget)}
-        onOpenChange={(open) => !open && setDeleteGroupTarget(null)}
-        title={t("notes.deleteGroupTitle")}
-        description={t("notes.deleteGroupDesc", { name: deleteGroupTarget?.name || "" })}
-        confirmLabel={t("notes.confirmDelete")}
-        destructive
-        onConfirm={() => {
-          if (deleteGroupTarget) void handleDeleteGroup(deleteGroupTarget);
-        }}
-      />
-
-      <NoteShareDialog
-        open={Boolean(shareDialogNote)}
-        onOpenChange={(open) => !open && setShareDialogNote(null)}
-        noteId={shareDialogNote?.id ?? null}
-        noteTitle={shareDialogNote?.title ?? ""}
-        myRole={shareDialogNote?.myRole ?? "owner"}
-        onShareStatusChanged={(nid, isSharedActive) => {
-          setNotes((prev) =>
-            prev.map((item) => (item.id === nid ? { ...item, is_shared: isSharedActive } : item)),
-          );
-          setActiveNote((prev) =>
-            prev && prev.id === nid ? { ...prev, is_shared: isSharedActive } : prev,
-          );
-        }}
-        onCollaboratorsChanged={(nid, data) => {
-          const count = data.collaborators.length;
-          setNotes((prev) =>
-            prev.map((item) => (item.id === nid ? { ...item, collaborator_count: count } : item)),
-          );
-          setActiveNote((prev) =>
-            prev && prev.id === nid ? { ...prev, collaborator_count: count } : prev,
-          );
-        }}
-        onLeftShare={(nid) => {
-          if (selectedNoteId === nid) closeMissingNote();
-          void Promise.all([loadNotes(), loadGroups()]);
-        }}
-      />
-
-      <CollaboratorsDialog
-        open={Boolean(collabGroupTarget)}
-        onOpenChange={(open) => !open && setCollabGroupTarget(null)}
-        resourceType="note_group"
-        resourceId={collabGroupTarget?.id ?? null}
-        resourceTitle={collabGroupTarget?.name ?? ""}
-        onChanged={() => void loadGroups()}
-        onLeft={() => {
-          closeMissingNote();
-          void Promise.all([loadNotes(), loadGroups()]);
-        }}
-      />
-
-      {/* Optimistic Locking Conflict Dialog */}
-      <Dialog
-        open={Boolean(conflictState)}
-        onOpenChange={(open) => !open && setConflictState(null)}
-      >
-        <DialogContent className="rounded-2xl sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-amber-600 dark:text-amber-400">
-              <AlertTriangle className="size-4.5" />
-              {t("collab.conflictTitle")}
-            </DialogTitle>
-            <DialogDescription className="text-xs leading-relaxed">
-              {t("collab.conflictDesc", {
-                name:
-                  conflictState?.lastEditedBy?.display_name ?? t("collab.anotherCollaborator"),
-                time: conflictState
-                  ? dayjs(conflictState.updatedAt).format("YYYY-MM-DD HH:mm:ss")
-                  : "",
-              })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter className="gap-2 sm:justify-end">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="rounded-xl text-xs"
-              onClick={() => {
-                if (!conflictState) return;
-                const latest = conflictState.latestNote;
-                setActiveNote(latest);
-                setTitle(latest.title);
-                setContent(latest.content);
-                setGroupId(latest.group_id || "");
-                setIsPinned(latest.is_pinned);
-                setDirty(false);
-                setInsertedImages(new Set());
-                reloadFiles();
-                setConflictState(null);
-              }}
-            >
-              {t("collab.loadLatestBtn")}
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              className="rounded-xl text-xs"
-              onClick={() => void handleSave(true)}
-            >
-              {t("collab.forceOverwriteBtn")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <NoteRevisionsDialog
-        open={revisionsOpen}
-        onOpenChange={setRevisionsOpen}
+      <NoteDialogs
         note={activeNote}
         readOnly={isReadOnlyNote}
-        onRestored={(updated) => {
-          setActiveNote(updated);
-          setTitle(updated.title);
-          setContent(updated.content);
-          setDirty(false);
-          void Promise.all([loadNotes(), loadGroups()]);
-          api
-            .get<NoteLinksResponse>(`/notes/${updated.id}/links`)
-            .then(({ data }) => setNoteLinks(data))
-            .catch(() => {});
-        }}
+        groups={groups}
+        moveNoteTarget={moveNoteTarget}
+        moveDestGroupId={moveDestGroupId}
+        renameNoteTarget={renameNoteTarget}
+        renameNoteTitle={renameNoteTitle}
+        groupDialogOpen={groupDialogOpen}
+        groupDialogMode={groupDialogMode}
+        groupDialogParentId={groupDialogParentId}
+        groupDialogName={groupDialogName}
+        deleteGroupTarget={deleteGroupTarget}
+        shareDialogNote={shareDialogNote}
+        collabGroupTarget={collabGroupTarget}
+        conflictState={conflictState}
+        revisionsOpen={revisionsOpen}
+        actions={dialogActions}
       />
 
       {unsavedChanges.dialog}
