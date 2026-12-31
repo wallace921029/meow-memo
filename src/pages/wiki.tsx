@@ -1,3 +1,4 @@
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -58,11 +59,8 @@ import { MarkdownSlashEditor } from "@/components/notes/markdown-slash-editor";
 import { NoteShareDialog } from "@/components/notes/note-share-dialog";
 import { NoteLinksPanel } from "@/components/wiki/note-links-panel";
 import { NoteRevisionsDialog } from "@/components/wiki/note-revisions-dialog";
-import {
-  detectWikilinkQuery,
-  WikilinkAutocomplete,
-  type WikiAutocompleteMatch,
-} from "@/components/wiki/wikilink-autocomplete";
+import { WikilinkAutocomplete } from "@/components/wiki/wikilink-autocomplete";
+import { detectWikilinkQuery, type WikiAutocompleteMatch } from "@/components/wiki/wikilink-query";
 import { WikiPageList } from "@/components/wiki/wiki-page-list";
 import {
   MoveToTopicDialog,
@@ -140,7 +138,7 @@ export default function WikiPage() {
   // Active Wiki page state
   const [activeNote, setActiveNote] = useState<Note | null>(null);
   const [noteLinks, setNoteLinks] = useState<NoteLinksResponse | null>(null);
-  const [loadingNote, setLoadingNote] = useState(false);
+  const [loadingNote, setLoadingNote] = useState(!!selectedId);
   const [editing, setEditing] = useState(false);
   const [creating, setCreating] = useState(false);
   // The new entry to open in the editor once it is loaded.
@@ -173,14 +171,14 @@ export default function WikiPage() {
     setWorkbenchOpen(true);
   };
 
-  const loadWorkspace = useCallback(async () => {
+  const loadWorkspace = useCallback(async (signal?: AbortSignal) => {
     try {
       const [cfgRes, autoRes, wikiPages, groupsRes, notesRes] = await Promise.all([
-        api.get<WikiConfig>("/wiki/config"),
-        api.get<AutomationStatus>("/wiki/automation"),
-        fetchWikiPages(),
-        api.get<NoteGroup[]>("/note-groups", { params: { wiki_only: true } }),
-        api.get<NoteSummary[]>("/notes", { params: { limit: 300 } }),
+        api.get<WikiConfig>("/wiki/config", { signal }),
+        api.get<AutomationStatus>("/wiki/automation", { signal }),
+        fetchWikiPages({}, signal),
+        api.get<NoteGroup[]>("/note-groups", { signal, params: { wiki_only: true } }),
+        api.get<NoteSummary[]>("/notes", { signal, params: { limit: 300 } }),
       ]);
       setConfig(cfgRes.data);
       setAutomation(autoRes.data);
@@ -188,15 +186,14 @@ export default function WikiPage() {
       setTopics(readTopics(groupsRes.data));
       setAllNotes(notesRes.data);
     } catch (err) {
+      if (signal?.aborted) return;
       toast.add({ title: getApiError(err), type: "error" });
     } finally {
-      setLoadingList(false);
+      if (!signal?.aborted) setLoadingList(false);
     }
   }, []);
 
-  useEffect(() => {
-    void loadWorkspace();
-  }, [loadWorkspace]);
+  useAbortableLoad(loadWorkspace);
 
   // Poll automation status while background auto-wiki is actively running
   useEffect(() => {
@@ -213,13 +210,14 @@ export default function WikiPage() {
     setActiveNote((prev) => prev && markIndexed([prev], ids)[0]);
   });
 
-  const loadNoteDetail = useCallback(async (id: string) => {
-    setLoadingNote(true);
+  const loadNoteDetail = useCallback(async (id: string, signal?: AbortSignal) => {
+    if (!signal) setLoadingNote(true);
     try {
       const [noteRes, linksRes] = await Promise.all([
-        api.get<Note>(`/notes/${id}`),
-        api.get<NoteLinksResponse>(`/notes/${id}/links`).catch(() => ({ data: null })),
+        api.get<Note>(`/notes/${id}`, { signal }),
+        api.get<NoteLinksResponse>(`/notes/${id}/links`, { signal }).catch(() => ({ data: null })),
       ]);
+      if (signal?.aborted) return;
       setActiveNote(noteRes.data);
       setNoteLinks(linksRes.data);
       setDraftTitle(noteRes.data.title);
@@ -228,23 +226,28 @@ export default function WikiPage() {
       setEditing(editOnLoadId.current === id);
       if (editOnLoadId.current === id) editOnLoadId.current = null;
     } catch (err) {
+      if (signal?.aborted) return;
       toast.add({ title: getApiError(err), type: "error" });
       setActiveNote(null);
     } finally {
-      setLoadingNote(false);
+      if (!signal?.aborted) setLoadingNote(false);
     }
   }, []);
 
-  useEffect(() => {
-    if (selectedId) {
-      void loadNoteDetail(selectedId);
-    } else {
-      setActiveNote(null);
-      setNoteLinks(null);
-      setEditing(false);
-      setDirty(false);
-    }
+  const [previousId, setPreviousId] = useState(selectedId);
+  if (previousId !== selectedId) {
+    setPreviousId(selectedId);
+    setActiveNote(null);
+    setNoteLinks(null);
+    setDirty(false);
+    setLoadingNote(!!selectedId);
+    setEditing(false);
+  }
+
+  const loadSelection = useCallback(async (signal: AbortSignal) => {
+    if (selectedId) await loadNoteDetail(selectedId, signal);
   }, [selectedId, loadNoteDetail]);
+  useAbortableLoad(loadSelection);
 
   const leaveEditor = () => {
     if (activeNote) {

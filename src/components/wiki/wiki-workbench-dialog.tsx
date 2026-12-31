@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import {
@@ -133,14 +134,14 @@ export function WikiWorkbenchDialog({
   const [cfgSchema, setCfgSchema] = useState("");
   const [savingCfg, setSavingCfg] = useState(false);
 
-  const loadBasics = useCallback(async () => {
+  const loadBasics = useCallback(async (signal?: AbortSignal) => {
     try {
       const [cfgRes, grpRes, baseRes, docRes, noteRes] = await Promise.all([
-        api.get<WikiConfig>("/wiki/config"),
-        api.get<NoteGroup[]>("/note-groups"),
-        api.get<KnowledgeBase[]>("/knowledge/bases"),
-        api.get<KnowledgeDocumentPage>("/knowledge/documents", { params: { limit: 100 } }),
-        api.get<NoteSummary[]>("/notes", { params: { limit: 300, exclude_wiki: true } }),
+        api.get<WikiConfig>("/wiki/config", { signal }),
+        api.get<NoteGroup[]>("/note-groups", { signal }),
+        api.get<KnowledgeBase[]>("/knowledge/bases", { signal }),
+        api.get<KnowledgeDocumentPage>("/knowledge/documents", { signal, params: { limit: 100 } }),
+        api.get<NoteSummary[]>("/notes", { signal, params: { limit: 300, exclude_wiki: true } }),
       ]);
       setConfig(cfgRes.data);
       setCfgGroupId(cfgRes.data.wiki_group_id ?? "__auto__");
@@ -150,14 +151,17 @@ export function WikiWorkbenchDialog({
       setDocs(docRes.data.items.filter((d) => d.status === "ready"));
       setNotes(noteRes.data);
     } catch (err) {
+      if (signal?.aborted) return;
       toast.add({ title: getApiError(err), type: "error" });
     }
   }, []);
 
-  const runLint = useCallback(async (useLlm = false) => {
+  const runLint = useCallback(async (useLlm = false, signal?: AbortSignal) => {
     const controller = new AbortController();
     lintAbortRef.current?.abort();
     lintAbortRef.current = controller;
+    const cancel = () => controller.abort();
+    signal?.addEventListener("abort", cancel);
     setLinting(true);
     setLintProgress(null);
     const issues: WikiLintReport["semantic_issues"] = [];
@@ -175,8 +179,9 @@ export function WikiWorkbenchDialog({
         if (cursor) setLintProgress({ done: data.checked_entries, total: data.total_entries });
       } while (cursor);
     } catch (err) {
-      if (!controller.signal.aborted) toast.add({ title: getApiError(err), type: "error" });
+      if (!signal?.aborted && !controller.signal.aborted) toast.add({ title: getApiError(err), type: "error" });
     } finally {
+      signal?.removeEventListener("abort", cancel);
       if (lintAbortRef.current === controller) {
         lintAbortRef.current = null;
         setLinting(false);
@@ -185,14 +190,18 @@ export function WikiWorkbenchDialog({
     }
   }, []);
 
-  useEffect(() => {
-    if (!open) return;
-    setTab(initialTab);
-    if (initialNoteIds?.length) setSelectedNoteIds(initialNoteIds);
-    setCompileResult(null);
-    void loadBasics();
-    if (initialTab === "lint") void runLint(false);
-  }, [open, initialTab, initialNoteIds, loadBasics, runLint]);
+  const [wasOpen, setWasOpen] = useState(false);
+  if (wasOpen !== open) {
+    setWasOpen(open);
+    if (open) {
+      setTab(initialTab);
+      if (initialNoteIds?.length) setSelectedNoteIds(initialNoteIds);
+      setCompileResult(null);
+    }
+  }
+  useAbortableLoad(loadBasics, open);
+  const loadLint = useCallback((signal: AbortSignal) => runLint(false, signal), [runLint]);
+  useAbortableLoad(loadLint, open && initialTab === "lint");
 
   const refusedSources = compileResult?.progress.filter((s) => s.refused_parts > 0) ?? [];
   const flatGroups = useMemo(() => flattenGroups(groups), [groups]);

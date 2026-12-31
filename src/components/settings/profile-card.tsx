@@ -4,7 +4,7 @@ import { AtSign, CalendarDays, ChevronRight, Crown, Mail, Pencil } from "lucide-
 import { cn } from "cn";
 import type { User } from "@/types/api";
 import { CatAvatar } from "@/components/ui/cat-avatar";
-import { buttonVariants } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button-variants";
 import { ProfileCover } from "./profile-cover";
 import { AccountBadges, AccountFacts, AccountNames } from "./account-summary";
 import { UserLevelBadge } from "./user-level-badge";

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
+import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { AnimatePresence, motion } from "motion/react";
@@ -67,21 +68,20 @@ export default function TrashPage() {
   const [purgeTarget, setPurgeTarget] = useState<TrashItem | null>(null);
   const [emptyConfirmOpen, setEmptyConfirmOpen] = useState(false);
 
-  const loadTrash = useCallback(async () => {
-    setLoading(true);
+  const loadTrash = useCallback(async (signal?: AbortSignal) => {
+    if (!signal) setLoading(true);
     try {
-      const res = await api.get<TrashItem[]>("/trash");
+      const res = await api.get<TrashItem[]>("/trash", { signal });
       setItems(res.data);
     } catch (err) {
+      if (signal?.aborted) return;
       toast.add({ title: getApiError(err, t("trash.loadFailed")), type: "error" });
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [t]);
 
-  useEffect(() => {
-    void loadTrash();
-  }, [loadTrash]);
+  useAbortableLoad(loadTrash);
 
   const handleRestore = async (item: TrashItem) => {
     try {

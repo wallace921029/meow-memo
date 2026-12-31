@@ -1,3 +1,4 @@
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useOutlet } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -40,19 +41,18 @@ import type {
 } from "@/types/api";
 import { BaseDialog } from "@/components/knowledge/base-dialog";
 import { BaseSelect } from "@/components/knowledge/base-select";
-import {
-  detectKnowledgeFileKind,
-  getKnowledgeDocKind,
-  KnowledgeDocIcon,
-} from "@/components/knowledge/document-icon";
+import { KnowledgeDocIcon } from "@/components/knowledge/document-icon";
+import { detectKnowledgeFileKind, getKnowledgeDocKind } from "@/components/knowledge/document-kind";
 import { DocumentMenu } from "@/components/knowledge/document-menu";
-import { DocumentStatus, isProcessing } from "@/components/knowledge/document-status";
+import { DocumentStatus } from "@/components/knowledge/document-status";
+import { isProcessing } from "@/components/knowledge/indexing";
 import { FailedReasonModal } from "@/components/knowledge/failed-reason-modal";
 import { ImportUrlSheet } from "@/components/knowledge/import-url-sheet";
-import { getListDotClass, getListDotStyle } from "@/components/todos/todo-editor";
+import { getListDotClass, getListDotStyle } from "@/components/todos/todo-meta";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
 import { SettingsPagination } from "@/components/settings/settings-pagination";
-import { Button, buttonVariants } from "@/components/ui/button";
+import { Button } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button-variants";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   DropdownMenu,
@@ -107,8 +107,12 @@ export default function KnowledgePage() {
   const [documents, setDocuments] = useState<KnowledgeDocumentPage | null>(null);
   const [page, setPage] = useState(1);
   const [query, setQuery] = useState("");
-  const [result, setResult] = useState<KnowledgeSearchResponse | null>(null);
-  const [searchError, setSearchError] = useState<string | null>(null);
+  const [search, setSearch] = useState<{
+    query: string;
+    baseId: string | null;
+    result?: KnowledgeSearchResponse;
+    error?: string;
+  } | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [addSheetOpen, setAddSheetOpen] = useState(false);
   const [sheetTargetBaseId, setSheetTargetBaseId] = useState<string | null>(null);
@@ -134,12 +138,13 @@ export default function KnowledgePage() {
 
   /** Quiet reloads happen in the background and keep what is shown when they fail. */
   const load = useCallback(
-    async (quiet = false) => {
+    async (quiet = false, signal?: AbortSignal) => {
       const seq = ++requestSeq.current;
       try {
         const [baseList, documentPage] = await Promise.all([
-          api.get<KnowledgeBase[]>("/knowledge/bases"),
+          api.get<KnowledgeBase[]>("/knowledge/bases", { signal }),
           api.get<KnowledgeDocumentPage>("/knowledge/documents", {
+            signal,
             params: {
               base_id: baseId ?? undefined,
               status: statusFilter === "all" ? undefined : statusFilter,
@@ -153,7 +158,7 @@ export default function KnowledgePage() {
         setDocuments(documentPage.data);
         if (page > 1 && documentPage.data.items.length === 0) setPage(page - 1);
       } catch (err) {
-        if (seq === requestSeq.current && !quiet) {
+        if (!signal?.aborted && seq === requestSeq.current && !quiet) {
           toast.add({ title: getApiError(err, t("knowledge.loadFailed")), type: "error" });
         }
       }
@@ -161,9 +166,8 @@ export default function KnowledgePage() {
     [baseId, page, statusFilter, t],
   );
 
-  useEffect(() => {
-    void load(reading);
-  }, [load, reading]);
+  const loadPage = useCallback((signal: AbortSignal) => load(reading, signal), [load, reading]);
+  useAbortableLoad(loadPage);
 
   const processing = !reading && Boolean(documents?.items.some(isProcessing));
   useEffect(() => {
@@ -184,12 +188,11 @@ export default function KnowledgePage() {
   }, [processing, load]);
 
   const trimmedQuery = query.trim();
+  const currentSearch = search?.query === trimmedQuery && search.baseId === baseId ? search : null;
+  const result = currentSearch?.result ?? null;
+  const searchError = currentSearch?.error ?? null;
   useEffect(() => {
-    setSearchError(null);
-    if (!trimmedQuery) {
-      setResult(null);
-      return;
-    }
+    if (!trimmedQuery) return;
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
@@ -197,9 +200,9 @@ export default function KnowledgePage() {
           params: { q: trimmedQuery, base_id: baseId ?? undefined, limit: 20 },
           signal: controller.signal,
         });
-        setResult(data);
+        setSearch({ query: trimmedQuery, baseId, result: data });
       } catch (err) {
-        if (!controller.signal.aborted) setSearchError(getApiError(err));
+        if (!controller.signal.aborted) setSearch({ query: trimmedQuery, baseId, error: getApiError(err) });
       }
     }, 350);
     return () => {

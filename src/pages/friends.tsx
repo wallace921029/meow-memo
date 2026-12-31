@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
+import { useCallback, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
@@ -64,25 +65,24 @@ export default function FriendsPage() {
   // Unfriend Confirm
   const [removeTarget, setRemoveTarget] = useState<FriendItem | null>(null);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const loadAll = useCallback(async (signal?: AbortSignal) => {
+    if (!signal) setLoading(true);
     try {
       const [friendsRes, reqRes] = await Promise.all([
-        api.get<FriendItem[]>("/friends"),
-        api.get<FriendRequest[]>("/friends/requests"),
+        api.get<FriendItem[]>("/friends", { signal }),
+        api.get<FriendRequest[]>("/friends/requests", { signal }),
       ]);
       setFriends(friendsRes.data);
       setRequests(reqRes.data);
     } catch (err) {
+      if (signal?.aborted) return;
       toast.add({ title: getApiError(err, t("friends.loadFailed")), type: "error" });
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [t]);
 
-  useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+  useAbortableLoad(loadAll);
 
   const incomingPending = useMemo(
     () => requests.filter((r) => r.direction === "incoming" && r.status === "pending"),

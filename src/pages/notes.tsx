@@ -1,3 +1,4 @@
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
 import { NotePlans } from "@/components/notes/note-plans";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router";
@@ -29,11 +30,8 @@ import type {
   NoteSummary,
   UserBrief,
 } from "@/types/api";
-import {
-  detectWikilinkQuery,
-  WikilinkAutocomplete,
-  type WikiAutocompleteMatch,
-} from "@/components/wiki/wikilink-autocomplete";
+import { WikilinkAutocomplete } from "@/components/wiki/wikilink-autocomplete";
+import { detectWikilinkQuery, type WikiAutocompleteMatch } from "@/components/wiki/wikilink-query";
 import { Button } from "@/components/ui/button";
 import { MeowEmptyCat } from "@/components/ui/meow-logo";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
@@ -151,7 +149,7 @@ function buildGroupNameMap(groups: NoteGroup[], map = new Map<string, string>())
 }
 
 export default function NotesPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const { user, refreshMe } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -164,7 +162,7 @@ export default function NotesPage() {
   const [loadingList, setLoadingList] = useState(true);
   useHideMobileDock(Boolean(selectedNoteId));
   const [activeNote, setActiveNote] = useState<Note | null>(null);
-  const [loadingNote, setLoadingNote] = useState(false);
+  const [loadingNote, setLoadingNote] = useState(!!selectedNoteId);
 
   // Draft editor fields
   const [title, setTitle] = useState("");
@@ -203,10 +201,11 @@ export default function NotesPage() {
   );
 
   // Default keys (tags, status, created) always exist alongside any custom frontmatter keys
+  const createdAt = activeNote?.created_at;
   const displayMetaEntries = useMemo<FrontmatterEntry[]>(() => {
     const existingMap = new Map(frontmatter.entries.map((e) => [e.key, e]));
-    const fallbackCreated = activeNote?.created_at
-      ? dayjs(activeNote.created_at).format("YYYY-MM-DD")
+    const fallbackCreated = createdAt
+      ? dayjs(createdAt).format("YYYY-MM-DD")
       : dayjs().format("YYYY-MM-DD");
 
     const tagsEntry: FrontmatterEntry = existingMap.get("tags") ?? {
@@ -231,7 +230,7 @@ export default function NotesPage() {
 
     const customEntries = frontmatter.entries.filter((e) => !DEFAULT_META_KEYS.has(e.key));
     return [tagsEntry, statusEntry, createdEntry, ...customEntries];
-  }, [frontmatter.entries, activeNote?.created_at]);
+  }, [frontmatter.entries, createdAt]);
 
   const applyFrontmatterMutation = (nextContent: string, changedKey?: string, nextVal?: unknown) => {
     setContent(nextContent);
@@ -556,24 +555,30 @@ export default function NotesPage() {
     return { ...attachments, files: attachments.files.filter((file) => !hidden.has(file.id)) };
   }, [attachments, hiddenAttachmentIds]);
 
-  const loadGroups = useCallback(async () => {
-    const res = await api.get<NoteGroup[]>("/note-groups", {
-      params: { exclude_wiki: true },
-    });
-    setGroups(res.data);
-  }, []);
+  const loadGroups = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const res = await api.get<NoteGroup[]>("/note-groups", {
+        params: { exclude_wiki: true },
+        signal,
+      });
+      setGroups(res.data);
+    } catch (err) {
+      if (!signal?.aborted) setStatusMsg(getApiError(err, t("notes.loadListFailed")));
+    }
+  }, [t]);
 
-  const loadNotes = useCallback(async () => {
-    setLoadingList(true);
+  const loadNotes = useCallback(async (signal?: AbortSignal) => {
+    if (!signal) setLoadingList(true);
     try {
       const res = await api.get<NoteSummary[]>("/notes", {
+        signal,
         params: { limit: 500, exclude_wiki: true },
       });
       setNotes(res.data);
     } catch (err) {
-      setStatusMsg(getApiError(err, t("notes.loadListFailed")));
+      if (!signal?.aborted) setStatusMsg(getApiError(err, t("notes.loadListFailed")));
     } finally {
-      setLoadingList(false);
+      if (!signal?.aborted) setLoadingList(false);
     }
   }, [t]);
 
@@ -610,13 +615,13 @@ export default function NotesPage() {
   };
 
   const loadNoteDetail = useCallback(
-    async (id: string) => {
-      setLoadingNote(true);
+    async (id: string, signal: AbortSignal) => {
       try {
         const [res, linksRes] = await Promise.all([
-          api.get<Note>(`/notes/${id}`),
-          api.get<NoteLinksResponse>(`/notes/${id}/links`).catch(() => ({ data: null })),
+          api.get<Note>(`/notes/${id}`, { signal }),
+          api.get<NoteLinksResponse>(`/notes/${id}/links`, { signal }).catch(() => ({ data: null })),
         ]);
+        if (signal.aborted) return;
         const n = res.data;
         setNoteLinks(linksRes.data);
         setActiveNote(n);
@@ -636,41 +641,51 @@ export default function NotesPage() {
           }
         }
       } catch (err) {
-        setStatusMsg(getApiError(err, t("notes.loadNoteFailed")));
+        if (signal.aborted) return;
+        setStatusMsg(getApiError(err, i18n.t("notes.loadNoteFailed")));
         setActiveNote(null);
       } finally {
-        setLoadingNote(false);
+        if (!signal.aborted) setLoadingNote(false);
       }
     },
-    [t, fillEditor],
+    [i18n, fillEditor],
   );
 
-  useEffect(() => {
-    void loadGroups();
-    void loadNotes();
-  }, [loadGroups, loadNotes]);
+  useAbortableLoad(loadGroups);
+  useAbortableLoad(loadNotes);
 
   // Silent auto-refresh on window focus when there are no unsaved edits
   useEffect(() => {
+    let pending: AbortController | undefined;
     const onFocus = () => {
-      void loadGroups();
-      void loadNotes();
-      if (selectedNoteId && !dirty) {
-        void loadNoteDetail(selectedNoteId);
+      pending?.abort();
+      pending = new AbortController();
+      void loadGroups(pending.signal);
+      void loadNotes(pending.signal);
+      if (selectedNoteId && !dirty && !loadingNote) {
+        void loadNoteDetail(selectedNoteId, pending.signal);
       }
     };
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [loadGroups, loadNotes, loadNoteDetail, selectedNoteId, dirty]);
+    return () => {
+      pending?.abort();
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [loadGroups, loadNotes, loadNoteDetail, selectedNoteId, dirty, loadingNote]);
 
-  useEffect(() => {
-    if (selectedNoteId) {
-      void loadNoteDetail(selectedNoteId);
-    } else {
-      setActiveNote(null);
-      setDirty(false);
-    }
+  const [previousId, setPreviousId] = useState(selectedNoteId);
+  if (previousId !== selectedNoteId) {
+    setPreviousId(selectedNoteId);
+    setActiveNote(null);
+    setNoteLinks(null);
+    setDirty(false);
+    setLoadingNote(!!selectedNoteId);
+  }
+
+  const loadSelection = useCallback(async (signal: AbortSignal) => {
+    if (selectedNoteId) await loadNoteDetail(selectedNoteId, signal);
   }, [selectedNoteId, loadNoteDetail]);
+  useAbortableLoad(loadSelection);
 
   const handleSave = useCallback(
     async (forceOverwrite = false) => {

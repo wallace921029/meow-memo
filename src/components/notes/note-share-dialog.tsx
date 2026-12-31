@@ -58,7 +58,12 @@ interface NoteShareDialogProps {
   onLeftShare?: (noteId: string) => void;
 }
 
-export function NoteShareDialog({
+export function NoteShareDialog(props: NoteShareDialogProps) {
+  if (!props.open) return null;
+  return <NoteShareDialogContent key={[props.noteId, props.defaultTab, props.myRole].join(":")} {...props} />;
+}
+
+function NoteShareDialogContent({
   open,
   onOpenChange,
   noteId,
@@ -78,22 +83,14 @@ export function NoteShareDialog({
     isOwner ? defaultTab : "friends",
   );
   const [share, setShare] = useState<NoteShare | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(activeTab === "public");
   const [busy, setBusy] = useState(false);
   const [passwordInput, setPasswordInput] = useState("");
   const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
 
   useEffect(() => {
-    if (open) {
-      setActiveTab(isOwner ? defaultTab : "friends");
-    }
-  }, [open, defaultTab, isOwner]);
-
-  useEffect(() => {
     if (!open || !noteId || !isOwner || activeTab !== "public") return;
     let cancelled = false;
-    setLoading(true);
-    setPasswordInput("");
     api
       .get<NoteShare | null>(`/notes/${noteId}/share`)
       .then((res) => {
@@ -196,7 +193,12 @@ export function NoteShareDialog({
         <button
           type="button"
           disabled={!isOwner}
-          onClick={() => setActiveTab("public")}
+          onClick={() => {
+            if (activeTab === "public") return;
+            setLoading(true);
+            setPasswordInput("");
+            setActiveTab("public");
+          }}
           className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition-all sm:py-1.5 ${
             activeTab === "public"
               ? "bg-background text-foreground shadow-xs"

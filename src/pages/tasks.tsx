@@ -1,3 +1,4 @@
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
 import { covers } from "@/components/tasks/plan-covers";
 import { PlanAgenda, PlanHeader, type PlanView } from "@/components/tasks/plan-views";
 import { LinkedNotePicker } from "@/components/memories/linked-note-picker";
@@ -52,19 +53,9 @@ import type {
 import { CollaboratorsDialog } from "@/components/collaboration/collaborators-dialog";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
-import {
-
-  TASK_ISSUE_TYPE_META,
-  TASK_PRIORITY_META,
-  TaskEditor,
-} from "@/components/tasks/task-editor";
-import {
-  TODO_LIST_COLORS,
-  getListDotClass,
-  getListDotStyle,
-  isCustomHexColor,
-  resolveListHex,
-} from "@/components/todos/todo-editor";
+import { TaskEditor } from "@/components/tasks/task-editor";
+import { TASK_ISSUE_TYPE_META, TASK_PRIORITY_META } from "@/components/tasks/task-meta";
+import { TODO_LIST_COLORS, getListDotClass, getListDotStyle, isCustomHexColor, resolveListHex } from "@/components/todos/todo-meta";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { MeowEmptyCat } from "@/components/ui/meow-logo";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
@@ -128,7 +119,8 @@ export default function TasksPage() {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(() =>
     requestedProjectId || readSavedProjectId(),
   );
-  const [board, setBoard] = useState<TaskBoard | null>(null);
+  const [loadedBoard, setBoard] = useState<TaskBoard | null>(null);
+  const board = loadedBoard?.project.id === selectedProjectId ? loadedBoard : null;
   const [loadingProjects, setLoadingProjects] = useState(true);
   const [loadingBoard, setLoadingBoard] = useState(false);
 
@@ -201,9 +193,9 @@ export default function TasksPage() {
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
-  const loadProjects = useCallback(async () => {
+  const loadProjects = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await api.get<TaskProject[]>("/task-projects");
+      const res = await api.get<TaskProject[]>("/task-projects", { signal });
       setProjects(res.data);
       setSelectedProjectId((prev) => {
         if (requestedProjectId && res.data.some((p) => p.id === requestedProjectId)) {
@@ -213,14 +205,15 @@ export default function TasksPage() {
         return res.data.find(p => !p.archived_at)?.id ?? res.data[0]?.id ?? null;
       });
     } catch (err) {
+      if (signal?.aborted) return;
       toast.add({ title: getApiError(err, t("tasks.loadFailed")), type: "error" });
     } finally {
-      setLoadingProjects(false);
+      if (!signal?.aborted) setLoadingProjects(false);
     }
   }, [requestedProjectId, t]);
 
   const loadBoard = useCallback(
-    async (projectId: string, silent = false) => {
+    async (projectId: string, silent = false, signal?: AbortSignal) => {
       const seq = ++boardSeqRef.current;
       if (!silent) setLoadingBoard(true);
       try {
@@ -231,14 +224,14 @@ export default function TasksPage() {
         if (typeFilter !== "all") params.issue_type = typeFilter;
         if (priorityFilter !== "all") params.priority = priorityFilter;
         if (debouncedQuery) params.q = debouncedQuery;
-        const res = await api.get<TaskBoard>(`/task-projects/${projectId}/board`, { params });
-        if (seq !== boardSeqRef.current) return;
+        const res = await api.get<TaskBoard>(`/task-projects/${projectId}/board`, { params, signal });
+        if (signal?.aborted || seq !== boardSeqRef.current) return;
         setBoard(res.data);
         setProjects((prev) =>
           prev.map((p) => (p.id === res.data.project.id ? res.data.project : p)),
         );
       } catch (err) {
-        if (seq !== boardSeqRef.current) return;
+        if (signal?.aborted || seq !== boardSeqRef.current) return;
         toast.add({ title: getApiError(err, t("tasks.loadFailed")), type: "error" });
       } finally {
         if (seq === boardSeqRef.current) setLoadingBoard(false);
@@ -247,25 +240,18 @@ export default function TasksPage() {
     [debouncedQuery, priorityFilter, typeFilter, t],
   );
 
-  useEffect(() => {
-    if (!showingBoard) return;
-    void loadProjects();
-  }, [loadProjects, showingBoard]);
+  useAbortableLoad(loadProjects, showingBoard);
 
-  useEffect(() => {
-    if (!selectedProjectId) {
-      boardSeqRef.current += 1;
-      setBoard(null);
-      return;
-    }
+  const loadSelectedBoard = useCallback(async (signal: AbortSignal) => {
+    if (!selectedProjectId) return;
     try {
       localStorage.setItem(ACTIVE_PROJECT_KEY, selectedProjectId);
     } catch {
-      // ignore storage errors
+      // Storage can be unavailable in private browsing.
     }
-    if (!showingBoard) return;
-    void loadBoard(selectedProjectId);
-  }, [loadBoard, selectedProjectId, showingBoard]);
+    await loadBoard(selectedProjectId, false, signal);
+  }, [loadBoard, selectedProjectId]);
+  useAbortableLoad(loadSelectedBoard, showingBoard);
 
   // Sync mobile active lane when board changes
   const activeMobileLaneId = useMemo(() => {

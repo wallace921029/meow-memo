@@ -4,16 +4,7 @@ import type { KnowledgeDocument } from "@/types/api";
 import { EmbeddingBadge } from "@/components/ui/embedding-badge";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
 import { Spinner } from "@/components/ui/spinner";
-
-export function isProcessing(document: KnowledgeDocument): boolean {
-  return ["pending", "parsing", "indexing"].includes(document.status);
-}
-
-/** Passages that could have a vector but do not. `semantic`: a model is in use. */
-export function missingVectors(document: KnowledgeDocument, semantic: boolean): number {
-  if (!semantic || document.status !== "ready") return 0;
-  return document.passage_count - document.indexed_count;
-}
+import { isProcessing, missingVectors } from "./indexing";
 
 /** Inline title-row status indicator: spinner while processing, unified 14px icon for failed / vectorized. */
 export function DocumentStatus({

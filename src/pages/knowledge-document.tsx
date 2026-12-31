@@ -1,3 +1,4 @@
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -30,10 +31,12 @@ import type {
   KnowledgePassagePage,
 } from "@/types/api";
 import { ExcerptDialog } from "@/components/knowledge/excerpt-dialog";
-import { getKnowledgeDocKind, KnowledgeDocIcon } from "@/components/knowledge/document-icon";
+import { KnowledgeDocIcon } from "@/components/knowledge/document-icon";
+import { getKnowledgeDocKind } from "@/components/knowledge/document-kind";
 import { PageJump } from "@/components/knowledge/page-jump";
 import { DocumentMenu } from "@/components/knowledge/document-menu";
-import { DocumentStatus, isProcessing } from "@/components/knowledge/document-status";
+import { DocumentStatus } from "@/components/knowledge/document-status";
+import { isProcessing } from "@/components/knowledge/indexing";
 import { FailedReasonModal } from "@/components/knowledge/failed-reason-modal";
 import { SourceFileViewer } from "@/components/knowledge/source-file-viewer";
 import { SourceWebViewer } from "@/components/knowledge/source-web-viewer";
@@ -179,7 +182,7 @@ function Reader({
   const [semantic, setSemantic] = useState(false);
   const [bases, setBases] = useState<KnowledgeBase[]>([]);
   const [content, setContent] = useState<KnowledgePassagePage | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState(startPage ?? 1);
   const [viewMode, setViewMode] = useState<"text" | "source">("text");
@@ -197,13 +200,13 @@ function Reader({
 
   const url = `/knowledge/documents/${documentId}`;
 
-  const loadDocument = useCallback(async () => {
+  const loadDocument = useCallback(async (signal?: AbortSignal) => {
     try {
       const [own, baseList, anyDocument, citeRes] = await Promise.all([
-        api.get<KnowledgeDocument>(url),
-        api.get<KnowledgeBase[]>("/knowledge/bases"),
-        api.get<KnowledgeDocumentPage>("/knowledge/documents", { params: { limit: 1 } }),
-        api.get<KnowledgeCitationItem[]>(`${url}/citations`).catch(() => ({ data: [] })),
+        api.get<KnowledgeDocument>(url, { signal }),
+        api.get<KnowledgeBase[]>("/knowledge/bases", { signal }),
+        api.get<KnowledgeDocumentPage>("/knowledge/documents", { signal, params: { limit: 1 } }),
+        api.get<KnowledgeCitationItem[]>(`${url}/citations`, { signal }).catch(() => ({ data: [] })),
       ]);
       setDocument(own.data);
       setBases(baseList.data);
@@ -217,7 +220,7 @@ function Reader({
         setViewMode("source");
       }
     } catch (err) {
-      setFailed(getApiError(err));
+      if (!signal?.aborted) setFailed(getApiError(err));
     }
   }, [url, viewChosen]);
 
@@ -235,15 +238,16 @@ function Reader({
   };
 
   const loadPassages = useCallback(
-    async (start: number, limit: number, page?: number) => {
-      if (loadingRef.current) return;
+    async (start: number, limit: number, page?: number, signal?: AbortSignal) => {
+      if (loadingRef.current && !signal) return;
       loadingRef.current = true;
-      setLoading(true);
+      if (!signal) setLoading(true);
       const scroller = scrollRef.current;
       const fromBottom = scroller ? scroller.scrollHeight - scroller.scrollTop : 0;
       let earlier = false;
       try {
         const { data } = await api.get<KnowledgePassagePage>(`${url}/passages`, {
+          signal,
           params: page ? { page, limit } : { start, limit },
         });
         setContent((current) => {
@@ -259,20 +263,23 @@ function Reader({
           if (earlier && scroller) scroller.scrollTop = scroller.scrollHeight - fromBottom;
         });
       } catch (err) {
-        toast.add({ title: getApiError(err), type: "error" });
+        if (!signal?.aborted) toast.add({ title: getApiError(err), type: "error" });
       } finally {
-        loadingRef.current = false;
-        setLoading(false);
+        if (!signal?.aborted) {
+          loadingRef.current = false;
+          setLoading(false);
+        }
       }
     },
     [url],
   );
 
-  useEffect(() => {
-    void loadDocument();
-    if (startPage && target === null) void loadPassages(0, STEP, startPage);
-    else void loadPassages(target === null ? 0 : Math.max(0, target - CONTEXT), STEP);
-  }, [loadDocument, loadPassages, target, startPage]);
+  useAbortableLoad(loadDocument);
+  const loadInitialPassages = useCallback((signal: AbortSignal) => {
+    const start = target === null ? 0 : Math.max(0, target - CONTEXT);
+    return loadPassages(start, STEP, target === null ? startPage ?? undefined : undefined, signal);
+  }, [loadPassages, target, startPage]);
+  useAbortableLoad(loadInitialPassages);
 
   const loaded = content !== null;
   useEffect(() => {

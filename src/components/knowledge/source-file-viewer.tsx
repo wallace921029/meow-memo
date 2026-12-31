@@ -4,10 +4,8 @@ import { Check, Copy, Download } from "lucide-react";
 import { formatBytes } from "@/lib/user-levels";
 import type { KnowledgeDocument } from "@/types/api";
 import { useCopyText } from "@/hooks/use-copy-text";
-import {
-  detectKnowledgeFileKind,
-  KnowledgeDocIcon,
-} from "@/components/knowledge/document-icon";
+import { KnowledgeDocIcon } from "@/components/knowledge/document-icon";
+import { detectKnowledgeFileKind } from "@/components/knowledge/document-kind";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 
@@ -39,28 +37,26 @@ export function SourceFileViewer({
     ext === ".txt" ||
     file.mime_type.startsWith("text/");
 
-  const [rawText, setRawText] = useState<string | null>(null);
-  const [loadingText, setLoadingText] = useState(false);
-  const [textError, setTextError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{ url: string; text?: string; error?: string } | null>(null);
+  const loadingText = preview?.url !== file.signed_url;
+  const rawText = preview?.text ?? "";
+  const textError = preview?.error;
 
   useEffect(() => {
     if (!isPlainText) return;
     const controller = new AbortController();
-    setLoadingText(true);
-    setTextError(null);
     fetch(file.signed_url, { signal: controller.signal })
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.text();
       })
-      .then((content) => setRawText(content))
+      .then((text) => {
+        if (!controller.signal.aborted) setPreview({ url: file.signed_url, text });
+      })
       .catch((err) => {
         if (!controller.signal.aborted) {
-          setTextError(err instanceof Error ? err.message : t("knowledge.sourceLoadFailed"));
+          setPreview({ url: file.signed_url, error: err instanceof Error ? err.message : t("knowledge.sourceLoadFailed") });
         }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoadingText(false);
       });
     return () => controller.abort();
   }, [file.signed_url, isPlainText, t]);

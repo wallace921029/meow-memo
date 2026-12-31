@@ -3,22 +3,7 @@ import { useTranslation } from "react-i18next";
 import { BookOpen, FileText } from "lucide-react";
 import { api } from "@/lib/api";
 import type { KnowledgeDocument, KnowledgeDocumentPage, NoteSummary } from "@/types/api";
-
-export interface WikiAutocompleteMatch {
-  query: string;
-  startIndex: number;
-  endIndex: number;
-}
-
-/** Detect an open `[[query` token immediately preceding the caret. */
-export function detectWikilinkQuery(text: string, caret: number): WikiAutocompleteMatch | null {
-  const before = text.slice(0, caret);
-  const openIdx = before.lastIndexOf("[[");
-  if (openIdx === -1) return null;
-  const inside = before.slice(openIdx + 2);
-  if (inside.includes("]]") || inside.includes("\n") || inside.length > 80) return null;
-  return { query: inside, startIndex: openIdx, endIndex: caret };
-}
+import type { WikiAutocompleteMatch } from "./wikilink-query";
 
 interface WikilinkAutocompleteProps {
   match: WikiAutocompleteMatch | null;
@@ -37,7 +22,6 @@ export function WikilinkAutocomplete({
 }: WikilinkAutocompleteProps) {
   const { t } = useTranslation();
   const [kbDocs, setKbDocs] = useState<KnowledgeDocument[]>([]);
-  const [activeIndex, setActiveIndex] = useState(0);
 
   useEffect(() => {
     if (!match) return;
@@ -91,9 +75,8 @@ export function WikilinkAutocomplete({
     return [...noteItems, ...kbItems];
   }, [match, notes, kbDocs, currentNoteId]);
 
-  useEffect(() => {
-    setActiveIndex(0);
-  }, [match?.query, items.length]);
+  const [cursor, setCursor] = useState({ match, length: items.length, index: 0 });
+  const activeIndex = cursor.match === match && cursor.length === items.length ? cursor.index : 0;
 
   useEffect(() => {
     if (!match) return;
@@ -103,10 +86,10 @@ export function WikilinkAutocomplete({
         onClose();
       } else if (e.key === "ArrowDown" && items.length > 0) {
         e.preventDefault();
-        setActiveIndex((i) => (i + 1) % items.length);
+        setCursor({ match, length: items.length, index: (activeIndex + 1) % items.length });
       } else if (e.key === "ArrowUp" && items.length > 0) {
         e.preventDefault();
-        setActiveIndex((i) => (i - 1 + items.length) % items.length);
+        setCursor({ match, length: items.length, index: (activeIndex - 1 + items.length) % items.length });
       } else if ((e.key === "Enter" || e.key === "Tab") && items.length > 0) {
         e.preventDefault();
         const picked = items[activeIndex] ?? items[0];

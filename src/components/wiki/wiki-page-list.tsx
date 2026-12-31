@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { ChevronRight, FileText, Globe, MoreHorizontal, PenLine, Sparkles, Trash2 } from "lucide-react";
@@ -45,7 +45,6 @@ export function WikiPageList({
   onOrganize,
 }: WikiPageListProps) {
   const { t } = useTranslation();
-  const [openKeys, setOpenKeys] = useState<ReadonlySet<string>>(new Set());
 
   const sections = useMemo(() => groupByTopic(pages, topics), [pages, topics]);
   const hasTopics = sections.some((section) => section.topic);
@@ -54,9 +53,12 @@ export function WikiPageList({
   const selectedKey = selectedPage && (topicOf(topics, selectedPage)?.id ?? UNSORTED);
 
   // The topic of the open entry unfolds. Others stay as they are, so no row moves under the cursor.
-  useEffect(() => {
-    if (selectedKey) setOpenKeys((prev) => new Set(prev).add(selectedKey));
-  }, [selectedKey, selectedId]);
+  const [openKeys, setOpenKeys] = useState<ReadonlySet<string>>(() => new Set(selectedKey ? [selectedKey] : []));
+  const [selection, setSelection] = useState({ selectedId, selectedKey });
+  if (selection.selectedId !== selectedId || selection.selectedKey !== selectedKey) {
+    setSelection({ selectedId, selectedKey });
+    if (selectedKey && !openKeys.has(selectedKey)) setOpenKeys(new Set(openKeys).add(selectedKey));
+  }
 
   const toggle = (key: string) =>
     setOpenKeys((prev) => {

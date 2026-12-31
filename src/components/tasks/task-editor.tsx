@@ -2,23 +2,17 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import {
-  Bookmark,
-  Bug,
   Calendar,
-  CheckSquare,
   ChevronLeft,
-  Flag,
-  Flame,
   Plus,
   Trash2,
   UserCheck,
   X,
-  Zap,
 } from "lucide-react";
 import { AttachmentPanel } from "@/components/files/attachment-panel";
 import { useAttachments } from "@/components/files/use-attachments";
 import { LinkedNotePicker } from "@/components/memories/linked-note-picker";
-import { getListDotClass, getListDotStyle } from "@/components/todos/todo-editor";
+import { getListDotClass, getListDotStyle } from "@/components/todos/todo-meta";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -45,76 +39,7 @@ import type {
   TaskSubtaskStatus,
   UserBrief,
 } from "@/types/api";
-
-export const TASK_ISSUE_TYPE_META: Record<
-  TaskIssueType,
-  { icon: typeof CheckSquare; iconClass: string; badgeClass: string; labelKey: string }
-> = {
-  story: {
-    icon: Bookmark,
-    iconClass: "text-emerald-500",
-    badgeClass: "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
-    labelKey: "tasks.typeStory",
-  },
-  task: {
-    icon: CheckSquare,
-    iconClass: "text-sky-500",
-    badgeClass: "bg-sky-500/12 text-sky-700 dark:text-sky-300",
-    labelKey: "tasks.typeTask",
-  },
-  bug: {
-    icon: Bug,
-    iconClass: "text-rose-500",
-    badgeClass: "bg-rose-500/12 text-rose-700 dark:text-rose-300",
-    labelKey: "tasks.typeBug",
-  },
-  epic: {
-    icon: Zap,
-    iconClass: "text-violet-500",
-    badgeClass: "bg-violet-500/12 text-violet-700 dark:text-violet-300",
-    labelKey: "tasks.typeEpic",
-  },
-};
-
-export const TASK_PRIORITY_META: Record<
-  TaskPriority,
-  {
-    icon: typeof Flag;
-    iconClass: string;
-    badgeClass: string;
-    activeTextClass: string;
-    labelKey: string;
-  }
-> = {
-  urgent: {
-    icon: Flame,
-    iconClass: "fill-red-500/30 text-red-500",
-    badgeClass: "bg-red-500/15 text-red-600 dark:text-red-400",
-    activeTextClass: "aria-pressed:text-red-600 dark:aria-pressed:text-red-400",
-    labelKey: "tasks.priorityUrgent",
-  },
-  high: {
-    icon: Flag,
-    iconClass: "fill-rose-500/25 text-rose-500",
-    badgeClass: "bg-rose-500/12 text-rose-600 dark:text-rose-400",
-    activeTextClass: "aria-pressed:text-rose-600 dark:aria-pressed:text-rose-400",
-    labelKey: "tasks.priorityHigh",
-  },
-  medium: {
-    icon: Flag,
-    iconClass: "fill-amber-500/25 text-amber-500",
-    badgeClass: "bg-amber-500/12 text-amber-700 dark:text-amber-400",
-    activeTextClass: "aria-pressed:text-amber-600 dark:aria-pressed:text-amber-400",
-    labelKey: "tasks.priorityMedium",
-  },
-  low: {
-    icon: Flag,
-    iconClass: "fill-sky-500/20 text-sky-500",
-    badgeClass: "bg-sky-500/12 text-sky-600 dark:text-sky-400",
-    activeTextClass: "aria-pressed:text-sky-600 dark:aria-pressed:text-sky-400",
-    labelKey: "tasks.priorityLow",
-  },
-};
+import { TASK_ISSUE_TYPE_META, TASK_PRIORITY_META } from "./task-meta";
 
 const SUBTASK_STATUS_STYLE: Record<TaskSubtaskStatus, { badge: string; labelKey: string }> = {
   todo: {

@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { cn } from "cn";
 import type { KnowledgeBase } from "@/types/api";
-import { getListDotClass, getListDotStyle } from "@/components/todos/todo-editor";
+import { getListDotClass, getListDotStyle } from "@/components/todos/todo-meta";
 import {
   Select,
   SelectContent,

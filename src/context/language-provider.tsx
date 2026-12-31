@@ -1,7 +1,5 @@
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useMemo,
   useState,
@@ -14,14 +12,7 @@ import i18n, {
   type LanguagePreference,
   type ResolvedLanguage,
 } from "@/i18n";
-
-interface LanguageContextValue {
-  language: LanguagePreference;
-  resolvedLanguage: ResolvedLanguage;
-  setLanguage: (next: LanguagePreference) => void;
-}
-
-const LanguageContext = createContext<LanguageContextValue | null>(null);
+import { LanguageContext } from "./language-context";
 
 export function LanguageProvider({ children }: { children: ReactNode }) {
   const [language, setLanguageState] = useState<LanguagePreference>(readStoredLanguagePreference);
@@ -60,12 +51,4 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
   );
 
   return <LanguageContext.Provider value={value}>{children}</LanguageContext.Provider>;
-}
-
-export function useLanguage() {
-  const ctx = useContext(LanguageContext);
-  if (!ctx) {
-    throw new Error("useLanguage must be used within LanguageProvider");
-  }
-  return ctx;
 }

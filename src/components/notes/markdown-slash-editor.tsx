@@ -786,6 +786,7 @@ export function MarkdownSlashEditor({
   const [blockMenu, setBlockMenu] = useState<BlockMenuState | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
   const [caretPos, setCaretPos] = useState<number>(0);
+  const [paneHeight, setPaneHeight] = useState(Infinity);
   const [scrollTop, setScrollTop] = useState<number>(0);
   const [lineLayout, setLineLayout] = useState<LineLayout>({ heights: [], tops: [] });
   const lineHeightCacheRef = useRef<LineHeightCache>({ key: "", heights: new Map() });
@@ -829,6 +830,7 @@ export function MarkdownSlashEditor({
     const ta = textareaRef.current;
     if (!ta || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
+      setPaneHeight(textPaneRef.current?.clientHeight ?? ta.clientHeight);
       setResizeTick((t) => t + 1);
     });
     observer.observe(ta);
@@ -975,7 +977,7 @@ export function MarkdownSlashEditor({
         withDemo ? cellStart + demoCells[0].length : cellStart,
       );
     },
-    [applyEditAndCaret],
+    [applyEditAndCaret, t],
   );
 
   const handleTableAddColumn = useCallback(
@@ -1003,7 +1005,7 @@ export function MarkdownSlashEditor({
       setBlockMenu(null);
       applyEditAndCaret(nextText, cellStart, cellStart + colHeader.length);
     },
-    [applyEditAndCaret],
+    [applyEditAndCaret, t],
   );
 
   const handleTableDeleteRow = useCallback(
@@ -1095,7 +1097,7 @@ export function MarkdownSlashEditor({
       const selStart = line.end + prefix.length;
       applyEditAndCaret(nextText, selStart, selStart + demoLabel.length);
     },
-    [lines, value, applyEditAndCaret],
+    [lines, value, applyEditAndCaret, t],
   );
 
   const handleToggleTodoAtLine = useCallback(
@@ -1501,7 +1503,6 @@ export function MarkdownSlashEditor({
           const rawTop = lineLayout.tops[anchor.lineIndex];
           if (rawTop === undefined) return null;
           const visualTop = rawTop - scrollTop + 4;
-          const paneHeight = textPaneRef.current?.clientHeight ?? 9999;
           if (visualTop < -24 || visualTop > paneHeight) return null;
 
           return (

@@ -1,3 +1,5 @@
+import { useDebouncedSearch } from "@/hooks/use-debounced-search";
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useOutlet, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -170,8 +172,7 @@ export default function MemoriesPage() {
   const [viewFilter, setViewFilter] = useState<"active" | "expired" | "promoted" | "archived">(
     "active",
   );
-  const [searchQuery, setSearchQuery] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [searchQuery, setSearchQuery, debouncedQuery] = useDebouncedSearch();
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
 
@@ -207,16 +208,6 @@ export default function MemoriesPage() {
   useEffect(() => {
     loadedCountRef.current = memories.length;
   }, [memories.length]);
-
-  useEffect(() => {
-    const trimmed = searchQuery.trim();
-    if (!trimmed) {
-      setDebouncedQuery("");
-      return;
-    }
-    const timer = window.setTimeout(() => setDebouncedQuery(trimmed), 250);
-    return () => window.clearTimeout(timer);
-  }, [searchQuery]);
 
   function openEditor(memory?: Memory) {
     if (isMobile) {
@@ -259,10 +250,12 @@ export default function MemoriesPage() {
       offset,
       limit = PAGE_SIZE,
       append = false,
+      signal,
     }: {
       offset: number;
       limit?: number;
       append?: boolean;
+      signal?: AbortSignal;
     }) => {
       const seq = ++requestSeqRef.current;
       if (append) {
@@ -274,9 +267,10 @@ export default function MemoriesPage() {
       }
       try {
         const res = await api.get<MemoryPage>("/memories/page", {
+          signal,
           params: buildFilterParams(offset, limit),
         });
-        if (seq !== requestSeqRef.current) return;
+        if (signal?.aborted || seq !== requestSeqRef.current) return;
         const data = res.data;
         setTotal(data.total);
         setHasMore(data.has_more);
@@ -295,11 +289,11 @@ export default function MemoriesPage() {
           }
         }
       } catch (err) {
-        if (seq !== requestSeqRef.current) return;
+        if (signal?.aborted || seq !== requestSeqRef.current) return;
         if (append) setLoadMoreError(true);
         toast.add({ title: getApiError(err, t("memories.loadFailed")), type: "error" });
       } finally {
-        if (seq === requestSeqRef.current) {
+        if (!signal?.aborted && seq === requestSeqRef.current) {
           if (append) setLoadingMore(false);
           else setLoading(false);
         }
@@ -319,14 +313,10 @@ export default function MemoriesPage() {
     }
   }, [fetchMemoriesPage, isMobile, page]);
 
-  useEffect(() => {
-    if (!showingList) return;
-    if (isMobile) {
-      void fetchMemoriesPage({ offset: 0, limit: PAGE_SIZE, append: false });
-    } else {
-      void fetchMemoriesPage({ offset: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE, append: false });
-    }
-  }, [fetchMemoriesPage, isMobile, page, showingList]);
+  const loadPage = useCallback((signal: AbortSignal) => {
+    return fetchMemoriesPage({ offset: isMobile ? 0 : (page - 1) * PAGE_SIZE, signal });
+  }, [fetchMemoriesPage, isMobile, page]);
+  useAbortableLoad(loadPage, showingList);
 
   const loadMore = useCallback(() => {
     if (!isMobile || !hasMore || loading || loadingMore) return;

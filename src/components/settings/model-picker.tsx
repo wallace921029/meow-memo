@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, LoaderCircle, RefreshCw, Search } from "lucide-react";
 import { AutoHeight } from "@/components/ui/auto-height";
@@ -83,7 +83,7 @@ export function ModelPicker<T extends { id: string }>({
   const query = filter.source === source ? filter.text : "";
 
   const fetchModels = useCallback(
-    async (silent: boolean) => {
+    async () => {
       const id = ++latest.current;
       setPending(source);
       setFailure(null);
@@ -102,17 +102,33 @@ export function ModelPicker<T extends { id: string }>({
       }
       if (id !== latest.current) return;
       setPending(null);
-      if (problem && !silent) setFailure({ source, text: problem });
+      if (problem) setFailure({ source, text: problem });
     },
     [source, endpoint, request, t],
   );
 
+  // Typing credentials must not fetch a new list. Only the source triggers auto-discovery.
+  const getRequest = useEffectEvent(() => autoFetch ? { endpoint, request } : null);
+  const [previousSource, setPreviousSource] = useState(source);
+  if (previousSource !== source) {
+    setPreviousSource(source);
+    setPending(autoFetch ? source : null);
+    setFailure(null);
+  }
   useEffect(() => {
-    // An answer that is still on its way belongs to the former source.
-    latest.current += 1;
-    if (autoFetch) void fetchModels(true);
-    // Only a new source fetches by itself, not every change of the key.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const params = getRequest();
+    const id = ++latest.current;
+    if (!params) return;
+    const controller = new AbortController();
+    api.post<RemoteModels<T>>(params.endpoint, params.request, { signal: controller.signal })
+      .then(({ data }) => {
+        if (id === latest.current && data.ok) setList({ source, models: data.models });
+      })
+      .catch(() => { /* Automatic discovery is optional. A manual retry shows errors. */ })
+      .finally(() => {
+        if (id === latest.current && !controller.signal.aborted) setPending(null);
+      });
+    return () => controller.abort();
   }, [source]);
 
   const options = useMemo<ModelOption[]>(() => {
@@ -138,7 +154,7 @@ export function ModelPicker<T extends { id: string }>({
           <button
             type="button"
             disabled={!canFetch || fetching}
-            onClick={() => void fetchModels(false)}
+            onClick={() => void fetchModels()}
             className="inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11.5px] font-medium text-primary transition-colors hover:bg-primary/10 disabled:opacity-45"
           >
             {fetching ? (

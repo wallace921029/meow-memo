@@ -26,7 +26,12 @@ interface NoteRevisionsDialogProps {
   onRestored: (updated: Note) => void;
 }
 
-export function NoteRevisionsDialog({
+export function NoteRevisionsDialog(props: NoteRevisionsDialogProps) {
+  if (!props.open) return null;
+  return <NoteRevisionsDialogContent key={props.note?.id} {...props} />;
+}
+
+function NoteRevisionsDialogContent({
   open,
   onOpenChange,
   note,
@@ -36,16 +41,14 @@ export function NoteRevisionsDialog({
   const { t } = useTranslation();
   const isMobile = useIsMobile();
   const [revisions, setRevisions] = useState<NoteRevisionItem[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [mobileViewingDiff, setMobileViewingDiff] = useState(false);
   const [restoring, setRestoring] = useState(false);
 
   useEffect(() => {
-    if (!open || !note) return;
+    if (!open || !note?.id) return;
     let cancelled = false;
-    setLoading(true);
-    setMobileViewingDiff(false);
     api
       .get<NoteRevisionItem[]>(`/notes/${note.id}/revisions`)
       .then(({ data }) => {
@@ -62,7 +65,7 @@ export function NoteRevisionsDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, note]);
+  }, [open, note?.id]);
 
   const selected = useMemo(
     () => revisions.find((r) => r.id === selectedId) ?? revisions[0] ?? null,

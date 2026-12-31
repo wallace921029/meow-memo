@@ -1,3 +1,4 @@
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
@@ -182,11 +183,7 @@ export default function InviteCodesPage() {
     [page, filters],
   );
 
-  useEffect(() => {
-    const controller = new AbortController();
-    void loadCodes(controller.signal);
-    return () => controller.abort();
-  }, [loadCodes]);
+  useAbortableLoad(loadCodes);
 
   const handleRegistrationChange = async (next: boolean) => {
     setSavingRegistration(true);

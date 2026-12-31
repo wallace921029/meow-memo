@@ -1,24 +1,12 @@
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useState,
   type ReactNode,
 } from "react";
-
-export type ThemePreference = "system" | "light" | "dark";
-export type ResolvedTheme = "light" | "dark";
-
-interface ThemeContextValue {
-  theme: ThemePreference;
-  resolvedTheme: ResolvedTheme;
-  setTheme: (next: ThemePreference) => void;
-}
+import { ThemeContext, type ResolvedTheme, type ThemePreference } from "./theme-context";
 
 const STORAGE_KEY = "meow_memo_theme";
-
-const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 function readSavedPreference(): ThemePreference {
   if (typeof window === "undefined") return "system";
@@ -83,10 +71,4 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       {children}
     </ThemeContext.Provider>
   );
-}
-
-export function useTheme() {
-  const ctx = useContext(ThemeContext);
-  if (!ctx) throw new Error("useTheme must be used within ThemeProvider");
-  return ctx;
 }

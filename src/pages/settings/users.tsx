@@ -1,3 +1,4 @@
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
@@ -93,7 +94,7 @@ export default function UsersAdminPage() {
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  const loadUsers = useCallback(async () => {
+  const loadUsers = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     try {
       const params: Record<string, string | number> = {
@@ -103,20 +104,19 @@ export default function UsersAdminPage() {
       if (debouncedQuery) params.q = debouncedQuery;
       if (levelFilter !== "all") params.level = Number(levelFilter);
 
-      const res = await api.get<AdminUsersPage>("/admin/users", { params });
+      const res = await api.get<AdminUsersPage>("/admin/users", { params, signal });
       setUsers(res.data.items);
       setTotal(res.data.total);
       setSummary(res.data.summary);
     } catch (err) {
+      if (signal?.aborted) return;
       toast.add({ title: getApiError(err, t("common.requestFailed")), type: "error" });
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [page, debouncedQuery, levelFilter, t]);
 
-  useEffect(() => {
-    void loadUsers();
-  }, [loadUsers]);
+  useAbortableLoad(loadUsers);
 
   const selectedUser = selectedUserId
     ? users.find((item) => item.id === selectedUserId) ?? null

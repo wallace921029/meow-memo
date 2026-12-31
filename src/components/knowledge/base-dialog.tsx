@@ -3,13 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Check } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
 import type { KnowledgeBase } from "@/types/api";
-import {
-  getListDotClass,
-  getListDotStyle,
-  isCustomHexColor,
-  resolveListHex,
-  TODO_LIST_COLORS,
-} from "@/components/todos/todo-editor";
+import { getListDotClass, getListDotStyle, isCustomHexColor, resolveListHex, TODO_LIST_COLORS } from "@/components/todos/todo-meta";
 import { Button } from "@/components/ui/button";
 import {
   ResponsiveModal,

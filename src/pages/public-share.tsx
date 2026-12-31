@@ -1,3 +1,4 @@
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -121,10 +122,10 @@ export default function PublicSharePage() {
     [data?.attachments, data?.inline_images],
   );
 
-  const loadShare = useCallback(async () => {
+  const loadShare = useCallback(async (signal?: AbortSignal) => {
     if (!shareToken.trim()) {
       setErrorKind("not_found");
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
       return;
     }
     setLoading(true);
@@ -139,10 +140,11 @@ export default function PublicSharePage() {
     try {
       const res = await publicApi.get<PublicNoteShare>(
         `/public/shares/${encodeURIComponent(shareToken)}`,
-        savedAccess ? { headers: { "X-Share-Token": savedAccess } } : undefined,
+        { signal, headers: savedAccess ? { "X-Share-Token": savedAccess } : undefined },
       );
       setData(res.data);
     } catch (err) {
+      if (signal?.aborted) return;
       if (axios.isAxiosError(err)) {
         if (err.response?.status === 410) {
           setErrorKind("expired");
@@ -155,13 +157,11 @@ export default function PublicSharePage() {
         setErrorKind("error");
       }
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [shareToken]);
 
-  useEffect(() => {
-    void loadShare();
-  }, [loadShare]);
+  useAbortableLoad(loadShare);
 
   useEffect(() => {
     if (data?.title) {

@@ -1,3 +1,5 @@
+import { useDebouncedSearch } from "@/hooks/use-debounced-search";
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate, useOutlet, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -41,15 +43,8 @@ import type {
 import { CollaboratorsDialog } from "@/components/collaboration/collaborators-dialog";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
-import {
-  getListDotClass,
-  getListDotStyle,
-  isCustomHexColor,
-  PRIORITY_META,
-  resolveListHex,
-  TODO_LIST_COLORS,
-  TodoEditor,
-} from "@/components/todos/todo-editor";
+import { TodoEditor } from "@/components/todos/todo-editor";
+import { getListDotClass, getListDotStyle, isCustomHexColor, PRIORITY_META, resolveListHex, TODO_LIST_COLORS } from "@/components/todos/todo-meta";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { MeowEmptyCat } from "@/components/ui/meow-logo";
 import {
@@ -126,8 +121,7 @@ export default function TodosPage() {
   const [selectedListId, setSelectedListId] = useState<string | null>(null);
   const [priorityFilter, setPriorityFilter] = useState<"all" | TodoPriority>("all");
   const [showCompletedInList, setShowCompletedInList] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [searchQuery, setSearchQuery, debouncedQuery] = useDebouncedSearch();
 
   // Data
   const [lists, setLists] = useState<TodoList[]>([]);
@@ -196,19 +190,9 @@ export default function TodosPage() {
     loadedCountRef.current = todos.length;
   }, [todos.length]);
 
-  useEffect(() => {
-    const trimmed = searchQuery.trim();
-    if (!trimmed) {
-      setDebouncedQuery("");
-      return;
-    }
-    const timer = window.setTimeout(() => setDebouncedQuery(trimmed), 250);
-    return () => window.clearTimeout(timer);
-  }, [searchQuery]);
-
-  const loadLists = useCallback(async () => {
+  const loadLists = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await api.get<TodoList[]>("/todo-lists");
+      const res = await api.get<TodoList[]>("/todo-lists", { signal });
       setLists(res.data);
     } catch {
       // ignore background list count failure
@@ -274,10 +258,12 @@ export default function TodosPage() {
       offset,
       limit = PAGE_SIZE,
       append = false,
+      signal,
     }: {
       offset: number;
       limit?: number;
       append?: boolean;
+      signal?: AbortSignal;
     }) => {
       const seq = ++requestSeqRef.current;
       if (append) {
@@ -289,9 +275,10 @@ export default function TodosPage() {
       }
       try {
         const res = await api.get<TodoPage>("/todos", {
+          signal,
           params: buildQueryParams(offset, limit),
         });
-        if (seq !== requestSeqRef.current) return;
+        if (signal?.aborted || seq !== requestSeqRef.current) return;
         const data = res.data;
         setTotal(data.total);
         setHasMore(data.has_more);
@@ -310,11 +297,11 @@ export default function TodosPage() {
           }
         }
       } catch (err) {
-        if (seq !== requestSeqRef.current) return;
+        if (signal?.aborted || seq !== requestSeqRef.current) return;
         if (append) setLoadMoreError(true);
         toast.add({ title: getApiError(err, t("todos.loadFailed")), type: "error" });
       } finally {
-        if (seq === requestSeqRef.current) {
+        if (!signal?.aborted && seq === requestSeqRef.current) {
           if (append) setLoadingMore(false);
           else setLoading(false);
         }
@@ -334,15 +321,11 @@ export default function TodosPage() {
     await Promise.all([req, loadLists()]);
   }, [fetchTodosPage, isMobile, loadLists, page]);
 
-  useEffect(() => {
-    if (!showingList) return;
-    void loadLists();
-    if (isMobile) {
-      void fetchTodosPage({ offset: 0, limit: PAGE_SIZE, append: false });
-    } else {
-      void fetchTodosPage({ offset: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE, append: false });
-    }
-  }, [fetchTodosPage, isMobile, loadLists, page, showingList]);
+  useAbortableLoad(loadLists, showingList);
+  const loadPage = useCallback((signal: AbortSignal) => {
+    return fetchTodosPage({ offset: isMobile ? 0 : (page - 1) * PAGE_SIZE, signal });
+  }, [fetchTodosPage, isMobile, page]);
+  useAbortableLoad(loadPage, showingList);
 
   useEffect(() => {
     if (!showingList) return;

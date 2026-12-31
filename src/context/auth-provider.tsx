@@ -1,8 +1,6 @@
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
 import {
-  createContext,
   useCallback,
-  useContext,
-  useEffect,
   useMemo,
   useState,
   type ReactNode,
@@ -10,43 +8,31 @@ import {
 import { api, clearAuthTokens, getAccessToken, setAuthTokens } from "@/lib/api";
 import { forgetConversation } from "@/lib/wiki-conversation";
 import type { AuthTokenResponse, User, UserProfile } from "@/types/api";
-
-interface AuthContextValue {
-  user: User | null;
-  loading: boolean;
-  login: (identifier: string, password: string) => Promise<void>;
-  register: (email: string, password: string, inviteCode?: string) => Promise<void>;
-  logout: () => void;
-  refreshMe: () => Promise<void>;
-  updateProfile: (profile: UserProfile) => Promise<void>;
-}
-
-const AuthContext = createContext<AuthContextValue | null>(null);
+import { AuthContext } from "./auth-context";
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !!getAccessToken());
 
-  const refreshMe = useCallback(async () => {
+  const refreshMe = useCallback(async (signal?: AbortSignal) => {
     if (!getAccessToken()) {
       setUser(null);
       setLoading(false);
       return;
     }
     try {
-      const res = await api.get<User>("/auth/me");
+      const res = await api.get<User>("/auth/me", { signal });
       setUser(res.data);
     } catch {
+      if (signal?.aborted) return;
       clearAuthTokens();
       setUser(null);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    void refreshMe();
-  }, [refreshMe]);
+  useAbortableLoad(refreshMe, loading);
 
   const login = useCallback(async (identifier: string, password: string) => {
     const res = await api.post<AuthTokenResponse>("/auth/login", { identifier, password });
@@ -84,12 +70,4 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
-}
-
-export function useAuth(): AuthContextValue {
-  const ctx = useContext(AuthContext);
-  if (!ctx) {
-    throw new Error("useAuth must be used inside AuthProvider");
-  }
-  return ctx;
 }

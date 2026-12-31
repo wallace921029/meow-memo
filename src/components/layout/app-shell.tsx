@@ -1,3 +1,4 @@
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
 import {
   useCallback,
   useEffect,
@@ -214,17 +215,17 @@ export function AppShell() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [pendingFriendsCount, setPendingFriendsCount] = useState(0);
 
-  const loadFriendSummary = useCallback(async () => {
+  const loadFriendSummary = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await api.get<FriendSummary>("/friends/summary");
+      const res = await api.get<FriendSummary>("/friends/summary", { signal });
       setPendingFriendsCount(res.data.pending_incoming_count);
     } catch {
       // ignore background poll errors
     }
   }, []);
 
+  useAbortableLoad(loadFriendSummary);
   useEffect(() => {
-    void loadFriendSummary();
     const onFocus = () => void loadFriendSummary();
     const onUpdated = () => void loadFriendSummary();
     const timer = window.setInterval(() => void loadFriendSummary(), 30000);

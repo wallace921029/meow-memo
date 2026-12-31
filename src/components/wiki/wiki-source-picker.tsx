@@ -10,7 +10,7 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { getListDotClass, getListDotStyle } from "@/components/todos/todo-editor";
+import { getListDotClass, getListDotStyle } from "@/components/todos/todo-meta";
 import type { KnowledgeBase, KnowledgeDocument, NoteGroup, NoteSummary } from "@/types/api";
 
 interface KnowledgeBaseDocPickerProps {

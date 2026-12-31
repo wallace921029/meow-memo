@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useAbortableLoad } from "@/hooks/use-abortable-load";
+import { useCallback, useMemo, useState } from "react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { Crown, FolderGit2, LogOut, Trash2, UserPlus, Users } from "lucide-react";
@@ -48,27 +49,25 @@ export function CollaboratorsPanel({
   const [inviteRole, setInviteRole] = useState<CollaboratorRole>("editor");
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
 
-  const fetchData = useCallback(async () => {
+  const fetchData = useCallback(async (signal?: AbortSignal) => {
     if (!resourceId) return;
     setLoading(true);
     try {
       const [collabRes, friendsRes] = await Promise.all([
-        api.get<ResourceCollaborators>(`/collaborations/${resourceType}/${resourceId}`),
-        api.get<FriendItem[]>("/friends"),
+        api.get<ResourceCollaborators>(`/collaborations/${resourceType}/${resourceId}`, { signal }),
+        api.get<FriendItem[]>("/friends", { signal }),
       ]);
       setData(collabRes.data);
       setFriends(friendsRes.data);
     } catch (err) {
+      if (signal?.aborted) return;
       toast.add({ title: getApiError(err, t("collab.loadFailed")), type: "error" });
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [resourceId, resourceType, t]);
 
-  useEffect(() => {
-    if (!active || !resourceId) return;
-    void fetchData();
-  }, [active, resourceId, fetchData]);
+  useAbortableLoad(fetchData, active && !!resourceId);
 
   const isOwner = data?.my_role === "owner";
 
