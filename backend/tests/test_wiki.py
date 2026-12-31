@@ -5,8 +5,14 @@ from __future__ import annotations
 import json
 
 import pytest
+from fastapi import HTTPException
+from sqlalchemy import func, select
 
+from app.core import database
 from app.core.security import VALID_MCP_SCOPES
+from app.models.models import EmbeddingChunk
+from app.services import embedding as embedding_service
+from app.services import knowledge_worker
 from app.services import llm as llm_service
 from app.services.wiki_links import extract_wikilinks
 from tests.conftest import register_and_headers
@@ -344,3 +350,279 @@ async def test_llm_config_and_wiki_compile_query_lint_and_mcp(client, monkeypatc
     cite_by_title = {c["title"]: c["is_wiki"] for c in cites_after}
     assert cite_by_title["手写随笔"] is False
     assert cite_by_title["FastAPI 异步最佳实践"] is True
+
+
+EMBEDDING_MODEL = {
+    "provider": "openrouter", "api_key": "sk-or-v1-abc", "model": "openai/text-embedding-3-small"
+}
+
+
+async def _setup_wiki(client, monkeypatch, username: str, *, embedding: bool = True):
+    """An account with models that answer locally. Returns the headers, prompts and embedded texts."""
+    headers, _ = await register_and_headers(client, username, f"{username}@example.com")
+    prompts: list[str] = []
+    embedded: list[str] = []
+
+    async def by_topic(target, texts, timeout=12.0):
+        embedded.extend(texts)
+        return [[1.0, 0.0] if "咖啡" in text else [0.0, 1.0] for text in texts]
+
+    async def complete(db, tenant_id, messages, **kwargs):
+        prompts.append(messages[-1]["content"])
+        if "operations" not in messages[0]["content"]:
+            return json.dumps({"suggested_title": "答", "answer": "答案"}, ensure_ascii=False)
+        operation = {"action": "create", "title": "新词条", "content": "关于数据库的正文"}
+        return json.dumps({"summary": "s", "operations": [operation]}, ensure_ascii=False)
+
+    monkeypatch.setattr(embedding_service, "fetch_embeddings", by_topic)
+    monkeypatch.setattr(llm_service, "chat_completion", complete)
+    llm = {"provider": "openai", "api_key": "sk-test-key-12345678", "model": "m"}
+    resp = await client.post("/api/v1/settings/llm/models", json=llm, headers=headers)
+    assert resp.status_code == 201, resp.text
+    if embedding:
+        resp = await client.post(
+            "/api/v1/settings/embedding/models", json=EMBEDDING_MODEL, headers=headers
+        )
+        assert resp.status_code == 201, resp.text
+    return headers, prompts, embedded
+
+
+async def _add_note(client, headers, title: str, content: str, **fields) -> dict:
+    body = {"title": title, "content": content, **fields}
+    resp = await client.post("/api/v1/notes", json=body, headers=headers)
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+async def _compile(client, headers, **sources) -> dict:
+    resp = await client.post("/api/v1/wiki/compile", json=sources, headers=headers)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+async def test_wiki_index_and_log_are_not_embedded_or_retrieved(client, monkeypatch):
+    headers, prompts, embedded = await _setup_wiki(client, monkeypatch, "sys_pages")
+    source = await _add_note(client, headers, "素材", "关于数据库的素材")
+    compiled = await _compile(client, headers, note_ids=[source["id"]])
+
+    # Only the source and the new entry have vectors.
+    assert not any("总目录" in text or "变更日志" in text for text in embedded)
+    for key in ("index_note_id", "log_note_id"):
+        page = (await client.get(f"/api/v1/notes/{compiled[key]}", headers=headers)).json()
+        assert page["embedding_status"] == "disabled"
+    overview = (await client.get("/api/v1/settings/embedding", headers=headers)).json()
+    assert (overview["indexed_count"], overview["indexable_count"]) == (2, 2)
+
+    # The index names every entry, but does not take the place of one in an answer.
+    resp = await client.post("/api/v1/wiki/query", json={"question": "新词条"}, headers=headers)
+    assert resp.status_code == 200
+    assert "[[新词条]]\n" in prompts[-1]
+    assert "Wiki 总目录" not in prompts[-1] and "Wiki 变更日志" not in prompts[-1]
+
+    # A global search still finds the page by its name.
+    found = await client.post(
+        "/api/v1/search", json={"query": "index", "scope": "notes"}, headers=headers
+    )
+    assert compiled["index_note_id"] in [hit["id"] for hit in found.json()["hits"]]
+
+    # An ordinary note may have the same title.
+    ordinary = await _add_note(client, headers, "index", "数据库索引的笔记")
+    assert ordinary["embedding_status"] == "indexed"
+
+
+async def test_untagged_index_loses_its_vectors_with_the_next_compile(client, monkeypatch):
+    headers, _, _ = await _setup_wiki(client, monkeypatch, "old_index")
+    source = await _add_note(client, headers, "素材", "关于数据库的素材")
+    group = await client.post("/api/v1/note-groups", json={"name": "Wiki"}, headers=headers)
+    index = await _add_note(
+        client, headers, "index", "手工目录", group_id=group.json()["id"], tags=["目录"]
+    )
+    assert index["embedding_status"] == "indexed"
+
+    compiled = await _compile(client, headers, note_ids=[source["id"]])
+    assert compiled["index_note_id"] == index["id"]
+    page = (await client.get(f"/api/v1/notes/{index['id']}", headers=headers)).json()
+    assert page["embedding_status"] == "disabled"
+    assert page["tags"] == ["目录", "wiki-index"]
+    async with database.AsyncSessionLocal() as db:
+        left = select(func.count()).where(EmbeddingChunk.target_id == index["id"])
+        assert await db.scalar(left) == 0
+
+
+@pytest.mark.parametrize("source_kind", ["note", "document"])
+async def test_compile_shows_related_entries_of_a_large_wiki(client, monkeypatch, source_kind):
+    headers, prompts, _ = await _setup_wiki(client, monkeypatch, f"large_{source_kind}")
+    group = await client.post("/api/v1/note-groups", json={"name": "Wiki"}, headers=headers)
+    group_id = group.json()["id"]
+    # The oldest entry is the only one about the topic of the source.
+    await _add_note(client, headers, "手冲参数", "咖啡的水温与粉水比", group_id=group_id)
+    for i in range(45):
+        await _add_note(client, headers, f"条目{i:02d}", "关于数据库", group_id=group_id)
+
+    if source_kind == "note":
+        source = await _add_note(client, headers, "素材", "新买的咖啡豆")
+        await _compile(client, headers, note_ids=[source["id"]])
+    else:
+        base = await client.post(
+            "/api/v1/knowledge/bases", json={"name": "资料"}, headers=headers
+        )
+        document = await client.post(
+            "/api/v1/knowledge/documents/text",
+            json={"base_id": base.json()["id"], "title": "素材", "text": "新买的咖啡豆"},
+            headers=headers,
+        )
+        while await knowledge_worker.process_next():
+            pass
+        await _compile(client, headers, document_ids=[document.json()["id"]])
+
+    catalog = prompts[-1].split("## 本次待编译的原始资料")[0]
+    assert catalog.count("- id=") == 40
+    assert "title=手冲参数" in catalog
+    # The other places go to the latest entries.
+    assert "title=条目44" in catalog and "title=条目00" not in catalog
+
+
+async def test_compile_without_vectors_shows_named_and_recent_entries(client, monkeypatch):
+    headers, prompts, _ = await _setup_wiki(client, monkeypatch, "no_vectors", embedding=False)
+    group = await client.post("/api/v1/note-groups", json={"name": "Wiki"}, headers=headers)
+    group_id = group.json()["id"]
+    for title in ("手冲参数", "未提到的旧词条"):
+        await _add_note(client, headers, title, "正文", group_id=group_id)
+    for i in range(45):
+        await _add_note(client, headers, f"条目{i:02d}", "关于数据库", group_id=group_id)
+    source = await _add_note(client, headers, "素材", "补充手冲参数的内容")
+    await _compile(client, headers, note_ids=[source["id"]])
+
+    catalog = prompts[-1].split("## 本次待编译的原始资料")[0]
+    assert catalog.count("- id=") == 40
+    assert "title=手冲参数" in catalog and "title=条目44" in catalog
+    assert "未提到的旧词条" not in catalog
+
+
+# --- Merging into existing entries -------------------------------------------
+
+LONG_ENTRY = (
+    "---\ntags:\n  - coffee\nstatus: wiki\n---\n\n# 手冲参数\n\n"
+    + "这是开头的概述。" * 30
+    + "\n\n## 水温\n\n浅烘豆建议 90°C [[kb:old|旧指南]]。\n\n## 水质\n\n结尾处的旧事实：TDS 约 150。\n"
+)
+
+
+async def _update_entry(client, monkeypatch, username: str, merge_reply, *, before_reply=None):
+    """Compile a source into LONG_ENTRY. Returns the response, the entry before and after, and
+    the merge prompt."""
+    headers, _, _ = await _setup_wiki(client, monkeypatch, username, embedding=False)
+    group = await client.post("/api/v1/note-groups", json={"name": "Wiki"}, headers=headers)
+    entry = await _add_note(
+        client, headers, "手冲参数", LONG_ENTRY, group_id=group.json()["id"], tags=["我的标签"]
+    )
+    source = await _add_note(client, headers, "素材", "浅烘豆 92°C 更好，闷蒸 30 秒")
+    merge_prompts: list[str] = []
+
+    async def complete(db, tenant_id, messages, **kwargs):
+        if '"operations"' in messages[0]["content"]:
+            operation = {
+                "action": "update", "note_id": entry["id"], "title": "手冲参数",
+                "tags": ["手冲"], "content": "浅烘豆 92°C 更好；闷蒸 30 秒 [[素材]]",
+            }
+            return json.dumps({"summary": "s", "operations": [operation]}, ensure_ascii=False)
+        merge_prompts.append(messages[-1]["content"])
+        if before_reply:
+            await before_reply(headers, entry)
+        if not isinstance(merge_reply, dict):
+            return merge_reply
+        reply = {"entries": [{"note_id": entry["id"], **merge_reply}]}
+        return json.dumps(reply, ensure_ascii=False)
+
+    monkeypatch.setattr(llm_service, "chat_completion", complete)
+    resp = await client.post(
+        "/api/v1/wiki/compile", json={"note_ids": [source["id"]]}, headers=headers
+    )
+    after = (await client.get(f"/api/v1/notes/{entry['id']}", headers=headers)).json()
+    return resp, entry, after, merge_prompts[0]
+
+
+async def test_updating_an_entry_changes_only_the_edited_parts(client, monkeypatch):
+    old = "浅烘豆建议 90°C [[kb:old|旧指南]]。"
+    new = "浅烘豆建议 90~92°C [[kb:old|旧指南]] [[素材]]。"
+    reply = {
+        "edits": [{"old_text": old, "new_text": new}],
+        "append": "## 闷蒸\n\n30 秒 [[素材]]\n\n```\nbloom = 30\n```",
+    }
+    resp, _, after, prompt = await _update_entry(client, monkeypatch, "merge_ok", reply)
+    assert resp.status_code == 200, resp.text
+    assert [n["action"] for n in resp.json()["notes"]] == ["updated"]
+    # The model reads the end of the entry too, not only the excerpt of the catalog.
+    assert "TDS 约 150" in prompt and "闷蒸 30 秒" in prompt
+    assert after["content"] == f"{LONG_ENTRY.replace(old, new)}\n{reply['append']}\n"
+    assert set(after["tags"]) == {"我的标签", "coffee", "手冲"}
+
+
+@pytest.mark.parametrize(
+    ("name", "reply", "added"),
+    [
+        ("broken_json", '{"entries": [{"note_id": "', "闷蒸 30 秒 [[素材]]"),
+        ("other_entry", '{"entries": []}', "闷蒸 30 秒 [[素材]]"),
+        ("no_match", {"edits": [{"old_text": "原文没有", "new_text": "新事实"}]}, "新事实"),
+        ("ambiguous", {"edits": [{"old_text": "这是开头的概述。", "new_text": "新事实更多"}]}, "新事实"),
+        ("shortened", {"edits": [{"old_text": LONG_ENTRY, "new_text": "新事实"}]}, "新事实"),
+    ],
+)
+async def test_unusable_edits_keep_the_entry_and_the_new_text(
+    client, monkeypatch, name, reply, added
+):
+    resp, _, after, _ = await _update_entry(client, monkeypatch, name, reply)
+    assert resp.status_code == 200, resp.text
+    kept = LONG_ENTRY.rstrip()
+    assert after["content"].startswith(kept)
+    assert added in after["content"][len(kept):]
+
+
+async def test_a_deletion_leaves_the_text_alone(client, monkeypatch):
+    reply = {"edits": [{"old_text": "TDS 约 150", "new_text": ""}], "append": ""}
+    resp, _, after, _ = await _update_entry(client, monkeypatch, "deletion", reply)
+    assert resp.status_code == 200, resp.text
+    assert after["content"] == LONG_ENTRY
+
+
+async def test_an_edit_made_during_the_merge_is_kept(client, monkeypatch):
+    async def edit(headers, entry):
+        body = {"content": LONG_ENTRY + "\n用户刚写的一段\n"}
+        resp = await client.patch(f"/api/v1/notes/{entry['id']}", json=body, headers=headers)
+        assert resp.status_code == 200, resp.text
+
+    resp, _, after, _ = await _update_entry(
+        client, monkeypatch, "concurrent", {"append": "闷蒸 30 秒"}, before_reply=edit
+    )
+    assert resp.status_code == 200, resp.text
+    assert after["content"] == LONG_ENTRY + "\n用户刚写的一段\n\n闷蒸 30 秒\n"
+
+
+async def test_a_failed_merge_request_writes_nothing(client, monkeypatch):
+    async def fail(headers, entry):
+        raise HTTPException(status_code=502, detail="服务商不可用")
+
+    resp, entry, after, _ = await _update_entry(
+        client, monkeypatch, "merge_down", {}, before_reply=fail
+    )
+    assert resp.status_code == 502
+    assert (after["content"], after["version"]) == (LONG_ENTRY, entry["version"])
+
+
+async def test_an_entry_without_news_is_not_written(client, monkeypatch):
+    headers, _, _ = await _setup_wiki(client, monkeypatch, "no_news", embedding=False)
+    group = await client.post("/api/v1/note-groups", json={"name": "Wiki"}, headers=headers)
+    entry = await _add_note(client, headers, "词条", "已有事实", group_id=group.json()["id"])
+    source = await _add_note(client, headers, "素材", "已有事实")
+
+    async def complete(db, tenant_id, messages, **kwargs):
+        if '"operations"' in messages[0]["content"]:
+            operation = {"action": "update", "title": "词条", "content": "已有事实"}
+            return json.dumps({"operations": [operation]}, ensure_ascii=False)
+        return json.dumps({"entries": [{"note_id": entry["id"], "edits": [], "append": ""}]})
+
+    monkeypatch.setattr(llm_service, "chat_completion", complete)
+    compiled = await _compile(client, headers, note_ids=[source["id"]])
+    assert [n["action"] for n in compiled["notes"]] == ["unchanged"]
+    after = (await client.get(f"/api/v1/notes/{entry['id']}", headers=headers)).json()
+    assert after["version"] == entry["version"]

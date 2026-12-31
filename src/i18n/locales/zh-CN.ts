@@ -1346,6 +1346,7 @@ export const zhCN = {
     compileSuccess: "编译完成：处理了 {{count}} 篇 Wiki 词条",
     compiledCreated: "新建",
     compiledUpdated: "更新",
+    compiledUnchanged: "无变化",
     openIndex: "查看总目录 index",
     openLog: "查看变更日志 log",
     queryPlaceholder: "向你的 Wiki 与知识库提问，例如：浅烘耶加雪菲怎么冲不发苦？",

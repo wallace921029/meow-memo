@@ -1373,6 +1373,7 @@ export const en: TranslationSchema = {
     compileSuccess: "Compiled {{count}} Wiki page(s)",
     compiledCreated: "Created",
     compiledUpdated: "Updated",
+    compiledUnchanged: "No changes",
     openIndex: "Open index",
     openLog: "Open log",
     queryPlaceholder: "Ask across your Wiki & Knowledge Base...",

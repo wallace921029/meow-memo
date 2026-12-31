@@ -28,6 +28,7 @@ from app.core.database import utcnow
 from app.core.embedding_models import BAILIAN_BASE_URLS, OPENROUTER_BASE_URL
 from app.core.outbound import PrivateAddressError, pin_public_address
 from app.core.security import decrypt_secret, encrypt_secret
+from app.core.wiki_pages import is_wiki_system_page
 from app.models.models import (
     EmbeddingChunk,
     EmbeddingModel,
@@ -130,8 +131,15 @@ def note_has_embeddable_content(content: str | None) -> bool:
     return bool(body.strip())
 
 
+def note_is_embeddable(note: Note | Row) -> bool:
+    """The Wiki's index and log change with every compile and match almost any question."""
+    return not is_wiki_system_page(note.title, note.tags) and note_has_embeddable_content(
+        note.content
+    )
+
+
 def build_note_texts(note: Note | Row) -> list[EmbeddingText]:
-    if not note_has_embeddable_content(note.content):
+    if not note_is_embeddable(note):
         return []
     head = [note.title]
     if note.tags:
@@ -343,11 +351,11 @@ async def get_embedding_overview(db: AsyncSession, tenant_id: str) -> EmbeddingO
         Memory.tenant_id == tenant_id, Memory.deleted_at.is_(None), Memory.status == "active"
     )
     embeddable_note_ids = {
-        note_id
-        for note_id, content in (
-            await db.execute(select(Note.id, Note.content).where(note_live))
+        row.id
+        for row in (
+            await db.execute(select(Note.id, Note.title, Note.tags, Note.content).where(note_live))
         ).all()
-        if note_has_embeddable_content(content)
+        if note_is_embeddable(row)
     }
     notes = len(embeddable_note_ids)
     memories = await db.scalar(select(func.count()).select_from(Memory).where(memory_live))
@@ -969,6 +977,73 @@ async def embed_query(
             "Semantic search failed for tenant %s, falling back to keyword: %s", tenant_id, problem
         )
         return None, None, f"embedding_error: {problem}"
+
+
+async def score_notes_by_sources(
+    db: AsyncSession,
+    tenant_id: str,
+    note_ids: list[str],
+    *,
+    document_ids: list[str],
+    source_note_ids: list[str],
+    max_chars: int,
+) -> dict[str, float]:
+    """How close each note is to the first `max_chars` of the sources, by its best pair of chunks.
+
+    Only compares stored vectors, so it costs no request. Notes without vectors are left out, and
+    nothing is returned without a model or when no source has been indexed.
+    """
+    target = await get_active_target(db, tenant_id)
+    if target is None or not note_ids:
+        return {}
+    passages = await db.execute(
+        select(KnowledgeChunk.vector_bytes, KnowledgeChunk.dimensions).where(
+            KnowledgeChunk.tenant_id == tenant_id,
+            KnowledgeChunk.document_id.in_(document_ids),
+            KnowledgeChunk.model_signature == target.signature,
+            KnowledgeChunk.vector_bytes.is_not(None),
+            KnowledgeChunk.start_offset < max_chars,
+        )
+    )
+    source_blobs = [tuple(row) for row in passages]
+    wanted = set(note_ids)
+    sources = set(source_note_ids)
+    note_blobs: list[tuple[str, bytes, int]] = []
+    chunks = await db.execute(
+        select(
+            EmbeddingChunk.target_id,
+            EmbeddingChunk.vector_bytes,
+            EmbeddingChunk.dimensions,
+            EmbeddingChunk.start_offset,
+        ).where(
+            EmbeddingChunk.tenant_id == tenant_id,
+            EmbeddingChunk.target_type == "note",
+            EmbeddingChunk.model_signature == target.signature,
+        )
+    )
+    for target_id, blob, dimensions, start in chunks:
+        if target_id in wanted:
+            note_blobs.append((target_id, blob, dimensions))
+        if target_id in sources and start < max_chars:
+            source_blobs.append((blob, dimensions))
+
+    def unit(blob: bytes, dimensions: int) -> tuple[float, ...]:
+        vector = unpack_vector(blob, dimensions)
+        norm = math.sqrt(math.sumprod(vector, vector))
+        return tuple(v / norm for v in vector) if norm else vector
+
+    def score() -> dict[str, float]:
+        source_vectors = [unit(*blob) for blob in source_blobs]
+        best: dict[str, float] = {}
+        for note_id, blob, dimensions in note_blobs:
+            vector = unit(blob, dimensions)
+            for source in source_vectors:
+                if len(source) == dimensions:
+                    best[note_id] = max(best.get(note_id, 0.0), math.sumprod(source, vector))
+        return best
+
+    # A large Wiki takes a noticeable time, which must not hold up other requests.
+    return await asyncio.to_thread(score) if source_blobs else {}
 
 
 async def reindex_tenant_embeddings(

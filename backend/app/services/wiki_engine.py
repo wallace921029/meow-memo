@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -12,6 +13,7 @@ from sqlalchemy import asc, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import utcnow
+from app.core.wiki_pages import WIKI_INDEX_TAG, WIKI_LOG_TAG, is_wiki_system_title
 from app.models.models import KnowledgeChunk, KnowledgeDocument, Note, NoteGroup, WikiConfig
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteOut, NoteUpdate
 from app.schemas.search import SearchRequest
@@ -38,6 +40,7 @@ from app.services import notes as notes_service
 from app.services import search as search_service
 from app.services import wiki_links as wiki_links_service
 from app.services.audit import ActorContext, record_audit
+from app.services.frontmatter import parse_frontmatter
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +69,13 @@ DEFAULT_WIKI_SCHEMA = """# Meow Memo LLM Wiki 编纂规范（Schema）
 
 _MAX_SOURCE_CHARS = 18_000
 _MAX_TOTAL_SOURCE_CHARS = 48_000
+# Existing entries shown to the model, which decides between updating one and adding a new one.
+_MAX_CATALOG_NOTES = 40
+# Added to the similarity (at most 1) of an entry whose title is in the sources.
+_TITLE_MENTION_SCORE = 0.35
+# Text of the entries shown while new content is merged into them. The rest of a longer entry
+# cannot be edited, but is kept.
+_MAX_MERGE_CHARS = 48_000
 
 
 def _build_effective_schema(custom_schema: str) -> str:
@@ -290,24 +300,176 @@ async def _load_document_full_text(db: AsyncSession, doc: KnowledgeDocument) -> 
 
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
-    text = raw.strip()
-    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
-    if fence:
-        text = fence.group(1).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        text = text[start : end + 1]
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
+    # The fence comes second, as it may also be a code block within a string of the object.
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
+    parsed: Any = None
+    problem: json.JSONDecodeError | None = None
+    for text in (raw, fence.group(1) if fence else None):
+        if text is None:
+            continue
+        start, end = text.find("{"), text.rfind("}")
+        try:
+            parsed = json.loads(text[start : end + 1] if 0 <= start < end else text)
+            break
+        except json.JSONDecodeError as exc:
+            problem = problem or exc
+    else:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"大模型返回的结构化结果格式异常，请重试：{exc}",
-        ) from exc
+            detail=f"大模型返回的结构化结果格式异常，请重试：{problem}",
+        ) from problem
     if not isinstance(parsed, dict):
         raise HTTPException(status_code=502, detail="大模型返回结果不是有效的 JSON 对象")
     return parsed
+
+
+async def _pick_catalog_notes(
+    db: AsyncSession,
+    tenant_id: str,
+    group_ids: set[str],
+    *,
+    sources_text: str,
+    document_ids: list[str],
+    source_note_ids: list[str],
+) -> list[Note]:
+    """The Wiki entries that the sources most likely belong to, or all of a small Wiki.
+
+    Without vectors, entries named in the sources come first, then the latest ones.
+    """
+    rows = await db.scalars(
+        select(Note)
+        .where(
+            Note.tenant_id == tenant_id,
+            Note.group_id.in_(group_ids),
+            Note.deleted_at.is_(None),
+        )
+        .order_by(desc(Note.updated_at))
+    )
+    notes = [n for n in rows if not is_wiki_system_title(n.title)]
+    if len(notes) <= _MAX_CATALOG_NOTES:
+        return notes
+    similarity = await embedding_service.score_notes_by_sources(
+        db,
+        tenant_id,
+        [n.id for n in notes],
+        document_ids=document_ids,
+        source_note_ids=source_note_ids,
+        max_chars=_MAX_SOURCE_CHARS,
+    )
+    haystack = sources_text.lower()
+
+    def score(note: Note) -> float:
+        title = note.title.strip().lower()
+        mentioned = len(title) > 1 and title in haystack
+        return similarity.get(note.id, 0.0) + (_TITLE_MENTION_SCORE if mentioned else 0.0)
+
+    # Sorting is stable, so entries with the same score stay in order of their last update.
+    return sorted(notes, key=score, reverse=True)[:_MAX_CATALOG_NOTES]
+
+
+async def _request_entry_edits(
+    db: AsyncSession,
+    tenant_id: str,
+    schema: str,
+    instruction: str,
+    drafts: list[tuple[Note, str]],
+) -> dict[str, dict[str, Any]]:
+    """Ask how to work each draft into its entry, now that the model can read the whole entry.
+
+    The answer holds only changes, so what the model leaves out or cuts short is not lost.
+    """
+    limit = _MAX_MERGE_CHARS // len(drafts)
+    system_prompt = (
+        f"{schema}\n\n"
+        "现在要把新内容合并进已有词条。词条原文由系统保留，你只需返回改动，不要复述全文。\n"
+        "请严格返回单个 JSON 对象（不要输出 JSON 以外的解释文字），格式如下：\n"
+        "{\n"
+        '  "entries": [\n'
+        "    {\n"
+        '      "note_id": "词条 id",\n'
+        '      "edits": [{"old_text": "原文片段", "new_text": "替换后的片段"}],\n'
+        '      "append": "追加到文末的 Markdown，没有则为空字符串"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "约束：\n"
+        "1. old_text 必须从原文逐字复制，并且在原文中只出现一次；在能唯一定位的前提下尽量短。\n"
+        "2. new_text 会替换 old_text：保留其中仍成立的事实与引用，在此基础上补充或更正。\n"
+        "3. 要在某处插入内容时，以该处的标题或句子作为 old_text，new_text 写成「原句 + 新内容」。\n"
+        "4. 找不到合适位置的新内容放进 append；原文已有的信息不要重复添加。\n"
+        "5. 新内容中的 `[[kb:...]]` 与 `[[...]]` 引用必须一并保留。\n"
+        "6. 每篇词条都要返回一项；确实没有新信息时，edits 为空数组，append 为空字符串。"
+    )
+    blocks = []
+    for note, draft in drafts:
+        content = note.content or ""
+        cut = f"（原文较长，仅显示前 {limit} 字符）" if len(content) > limit else ""
+        blocks.append(
+            f"# 词条 note_id={note.id} | title={note.title}\n\n"
+            f"## 原文{cut}\n{content[:limit]}\n\n"
+            f"## 待合并的新内容\n{draft}"
+        )
+    user_prompt = "\n\n---\n\n".join(blocks)
+    if instruction:
+        user_prompt += f"\n\n---\n\n# 用户额外要求\n{instruction}"
+    raw_reply = await llm_service.chat_completion(
+        db,
+        tenant_id,
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        json_mode=True,
+        temperature=0.2,
+        max_tokens=6000,
+    )
+    try:
+        entries = _extract_json_object(raw_reply).get("entries")
+    except HTTPException as exc:
+        logger.warning("Wiki merge reply was unusable, drafts are appended: %s", exc.detail)
+        return {}
+    return {
+        str(entry.get("note_id") or "").strip(): entry
+        for entry in (entries if isinstance(entries, list) else [])
+        if isinstance(entry, dict)
+    }
+
+
+def _merge_into_entry(content: str, changes: dict[str, Any] | None, draft: str) -> str:
+    """Apply the model's changes without losing text of the entry.
+
+    New text that cannot be put in its place goes to the end. So does the draft if there is no
+    usable answer for the entry.
+    """
+    edits = changes.get("edits") if changes else None
+    append = changes.get("append") if changes else None
+    additions: list[str] = []
+    if isinstance(edits, list) or isinstance(append, str):
+        for edit in edits if isinstance(edits, list) else []:
+            if not isinstance(edit, dict):
+                continue
+            old, new = str(edit.get("old_text") or ""), str(edit.get("new_text") or "")
+            if not new.strip():
+                continue
+            # A much shorter text would drop facts rather than correct them.
+            if old and content.count(old) == 1 and len(new) * 2 >= len(old):
+                content = content.replace(old, new)
+            else:
+                additions.append(new.strip())
+        if isinstance(append, str):
+            additions.append(append.strip())
+    else:
+        additions.append(parse_frontmatter(draft)[1].strip())
+    for text in additions:
+        if text and text not in content:
+            content = f"{content.rstrip()}\n\n{text}\n"
+    return content
+
+
+def _tag_update(note: Note, tag: str) -> NoteUpdate:
+    """Pages from before the tag, or created by hand, have to be recognized as system pages too."""
+    tags = list(note.tags or [])
+    return NoteUpdate() if tag in tags else NoteUpdate(tags=[*tags, tag])
 
 
 async def _upsert_index_and_log(
@@ -363,7 +525,7 @@ async def _upsert_index_and_log(
                     title="index",
                     content=idx_content,
                     group_id=wiki_group_id,
-                    tags=["wiki-index"],
+                    tags=[WIKI_INDEX_TAG],
                     is_pinned=True,
                 ),
             )
@@ -378,7 +540,7 @@ async def _upsert_index_and_log(
                     db,
                     actor,
                     index_note.id,
-                    NoteUpdate(),
+                    _tag_update(index_note, WIKI_INDEX_TAG),
                     append_content="\n".join(missing_lines),
                     change_source="llm_wiki",
                     change_summary="LLM Wiki 更新总目录",
@@ -404,7 +566,7 @@ async def _upsert_index_and_log(
                 title="log",
                 content=log_content,
                 group_id=wiki_group_id,
-                tags=["wiki-log"],
+                tags=[WIKI_LOG_TAG],
             ),
         )
         log_id = created_log.id
@@ -413,7 +575,7 @@ async def _upsert_index_and_log(
             db,
             actor,
             log_note.id,
-            NoteUpdate(),
+            _tag_update(log_note, WIKI_LOG_TAG),
             append_content=formatted_log,
             change_source="llm_wiki",
             change_summary="LLM Wiki 追加变更日志",
@@ -421,6 +583,15 @@ async def _upsert_index_and_log(
         log_id = log_note.id
 
     return index_id, log_id
+
+
+@dataclass
+class _EntryUpdate:
+    note: Note
+    title: str
+    draft: str
+    tags: list[str]
+    summary: str
 
 
 async def compile_sources_to_wiki(
@@ -438,6 +609,8 @@ async def compile_sources_to_wiki(
     # Collect source texts
     sources_blocks: list[str] = []
     source_labels: list[str] = []
+    used_document_ids: list[str] = []
+    used_note_ids: list[str] = []
     budget = _MAX_TOTAL_SOURCE_CHARS
 
     if payload.document_ids:
@@ -468,6 +641,7 @@ async def compile_sources_to_wiki(
                 f"正文:\n{chunk}"
             )
             source_labels.append(f"[[kb:{doc.id}|{doc.title}]]")
+            used_document_ids.append(doc.id)
             if budget <= 0:
                 break
 
@@ -495,6 +669,7 @@ async def compile_sources_to_wiki(
                 f"正文:\n{chunk}"
             )
             source_labels.append(f"[[{sn.title}]]")
+            used_note_ids.append(sn.id)
             if budget <= 0:
                 break
 
@@ -508,21 +683,13 @@ async def compile_sources_to_wiki(
     subtree_ids = await wiki_links_service._collect_subtree_group_ids(
         db, actor.tenant_id, wiki_group.id
     )
-    existing_wiki_notes = list(
-        (
-            await db.execute(
-                select(Note)
-                .where(
-                    Note.tenant_id == actor.tenant_id,
-                    Note.group_id.in_(subtree_ids),
-                    Note.deleted_at.is_(None),
-                )
-                .order_by(desc(Note.updated_at))
-                .limit(40)
-            )
-        )
-        .scalars()
-        .all()
+    existing_wiki_notes = await _pick_catalog_notes(
+        db,
+        actor.tenant_id,
+        subtree_ids,
+        sources_text="\n".join(sources_blocks),
+        document_ids=used_document_ids,
+        source_note_ids=used_note_ids,
     )
     existing_by_id = {n.id: n for n in existing_wiki_notes}
     existing_by_title = {n.title.strip().lower(): n for n in existing_wiki_notes}
@@ -530,7 +697,6 @@ async def compile_sources_to_wiki(
     existing_catalog = "\n".join(
         f"- id={n.id} | title={n.title} | 摘要: {(n.content or '')[:160].replace(chr(10), ' ')}"
         for n in existing_wiki_notes
-        if n.title.strip().lower() not in ("index", "index.md", "log", "log.md")
     ) or "（当前 Wiki 目录为空）"
 
     system_prompt = (
@@ -544,7 +710,7 @@ async def compile_sources_to_wiki(
         '      "note_id": "若更新已有词条则填其 id，否则 null",\n'
         '      "title": "词条标题（不要包含 .md，不要使用 index 或 log）",\n'
         '      "tags": ["标签1", "标签2"],\n'
-        '      "content": "完整 Markdown 正文（必须含 YAML frontmatter、[[词条双链]] 以及 [[kb:文档ID|文档标题]] 源文件引用）",\n'
+        '      "content": "create 时为完整 Markdown 正文（必须含 YAML frontmatter、[[词条双链]] 以及 [[kb:文档ID|文档标题]] 源文件引用）；update 时只写新资料带来的新增或更正内容（同样带引用，不含 frontmatter）",\n'
         '      "summary": "这篇词条的一句话摘要"\n'
         "    }\n"
         "  ],\n"
@@ -552,7 +718,7 @@ async def compile_sources_to_wiki(
         "}\n"
         "约束：\n"
         "1. 每次编译生成或更新 1~5 篇高度提炼的主题词条，避免碎片化。\n"
-        "2. 若新资料属于已有词条主题，务必使用 update 融合原有内容与新内容，不要覆盖丢失旧事实。\n"
+        "2. 若新资料属于已有词条主题，务必使用 update。目录只显示原文开头，不要猜测或复述其余原文，系统随后会把你写的内容合并进去。\n"
         "3. 关键事实务必标注原始引用 `[[kb:文档ID|文档标题]]` 或 `[[笔记标题]]`。\n"
         "4. 不要在 operations 中修改 index 或 log，系统会自动维护它们。"
     )
@@ -561,8 +727,9 @@ async def compile_sources_to_wiki(
         f"## 现有 Wiki 词条目录\n{existing_catalog}\n\n"
         f"## 本次待编译的原始资料\n\n" + "\n\n---\n\n".join(sources_blocks)
     )
-    if payload.instruction and payload.instruction.strip():
-        user_prompt += f"\n\n## 用户额外要求\n{payload.instruction.strip()}"
+    instruction = (payload.instruction or "").strip()
+    if instruction:
+        user_prompt += f"\n\n## 用户额外要求\n{instruction}"
 
     raw_reply = await llm_service.chat_completion(
         db,
@@ -580,7 +747,9 @@ async def compile_sources_to_wiki(
     if not isinstance(ops, list) or not ops:
         raise HTTPException(status_code=502, detail="大模型未生成任何 Wiki 词条操作，请重试")
 
-    compiled: list[WikiCompiledNoteOut] = []
+    creations: list[NoteCreate] = []
+    creation_summaries: list[str] = []
+    updates: dict[str, _EntryUpdate] = {}
     for op in ops[:8]:
         if not isinstance(op, dict):
             continue
@@ -588,7 +757,7 @@ async def compile_sources_to_wiki(
         content = str(op.get("content") or "").strip()
         if not title or not content:
             continue
-        if title.lower() in ("index", "index.md", "log", "log.md"):
+        if is_wiki_system_title(title):
             continue
         tags = [str(t).strip() for t in (op.get("tags") or []) if str(t).strip()][:10]
         op_summary = str(op.get("summary") or "").strip()[:200]
@@ -597,41 +766,64 @@ async def compile_sources_to_wiki(
 
         target_note = existing_by_id.get(target_id) or existing_by_title.get(title.lower())
         if action == "update" and target_note is not None:
-            updated = await notes_service.update_note(
-                db,
-                actor,
-                target_note.id,
-                NoteUpdate(title=title, content=content, tags=tags or None),
-                change_source="llm_wiki",
-                change_summary=op_summary or "LLM Wiki 增量编译更新",
-            )
-            compiled.append(
-                WikiCompiledNoteOut(
-                    note_id=updated.id,
-                    title=updated.title,
-                    action="updated",
-                    summary=op_summary,
-                )
-            )
+            if (earlier := updates.get(target_note.id)) is not None:
+                earlier.draft += f"\n\n{content}"
+                earlier.tags += tags
+            else:
+                updates[target_note.id] = _EntryUpdate(target_note, title, content, tags, op_summary)
         else:
-            created = await notes_service.create_note(
+            creations.append(
+                NoteCreate(title=title, content=content, group_id=wiki_group.id, tags=tags)
+            )
+            creation_summaries.append(op_summary)
+
+    # Asked for before anything is written, so a failed request leaves the Wiki as it was.
+    changes: dict[str, dict[str, Any]] = {}
+    if updates:
+        changes = await _request_entry_edits(
+            db,
+            actor.tenant_id,
+            cfg.effective_schema,
+            instruction,
+            [(update.note, update.draft) for update in updates.values()],
+        )
+        # Ends the read transaction, so that edits made in the meantime are seen below.
+        await db.commit()
+
+    compiled: list[WikiCompiledNoteOut] = []
+    for update in updates.values():
+        note = update.note
+        await db.refresh(note)
+        content = _merge_into_entry(note.content or "", changes.get(note.id), update.draft)
+        tags = notes_service.normalize_tags([*(note.tags or []), *update.tags])
+        changed = (content, update.title, tags) != (note.content, note.title, list(note.tags or []))
+        if changed:
+            await notes_service.update_note(
                 db,
                 actor,
-                NoteCreate(
-                    title=title,
-                    content=content,
-                    group_id=wiki_group.id,
-                    tags=tags,
-                ),
+                note.id,
+                NoteUpdate(title=update.title, content=content, tags=tags),
+                change_source="llm_wiki",
+                change_summary=update.summary or "LLM Wiki 增量编译更新",
             )
-            compiled.append(
-                WikiCompiledNoteOut(
-                    note_id=created.id,
-                    title=created.title,
-                    action="created",
-                    summary=op_summary,
-                )
+        compiled.append(
+            WikiCompiledNoteOut(
+                note_id=note.id,
+                title=note.title,
+                action="updated" if changed else "unchanged",
+                summary=update.summary,
             )
+        )
+    for creation, op_summary in zip(creations, creation_summaries):
+        created = await notes_service.create_note(db, actor, creation)
+        compiled.append(
+            WikiCompiledNoteOut(
+                note_id=created.id,
+                title=created.title,
+                action="created",
+                summary=op_summary,
+            )
+        )
 
     if not compiled:
         raise HTTPException(status_code=502, detail="大模型返回的词条内容为空，未执行写入")
@@ -678,6 +870,7 @@ async def query_wiki(
         db,
         actor.tenant_id,
         SearchRequest(query=payload.question[:500], scope="notes", limit=8),
+        exclude_wiki_system_pages=True,
     )
     kb_hits = await search_service.unified_search(
         db,
@@ -693,25 +886,19 @@ async def query_wiki(
         subtree = await wiki_links_service._collect_subtree_group_ids(
             db, actor.tenant_id, target_group_id
         )
-        extra_notes = list(
-            (
-                await db.execute(
-                    select(Note.id)
-                    .where(
-                        Note.tenant_id == actor.tenant_id,
-                        Note.group_id.in_(subtree),
-                        Note.deleted_at.is_(None),
-                    )
-                    .order_by(desc(Note.updated_at))
-                    .limit(8)
-                )
+        recent = await db.execute(
+            select(Note.id, Note.title)
+            .where(
+                Note.tenant_id == actor.tenant_id,
+                Note.group_id.in_(subtree),
+                Note.deleted_at.is_(None),
             )
-            .scalars()
-            .all()
+            .order_by(desc(Note.updated_at))
+            # Two more, as the index and the log are usually the latest.
+            .limit(10)
         )
-        for nid in extra_notes:
-            if nid not in note_ids:
-                note_ids.append(nid)
+        extra_ids = [nid for nid, title in recent if not is_wiki_system_title(title)][:8]
+        note_ids += [nid for nid in extra_ids if nid not in note_ids]
 
     context_blocks: list[str] = []
     loaded_notes: dict[str, Note] = {}
@@ -892,7 +1079,7 @@ async def run_wiki_lint(
     corpus = "\n\n---\n\n".join(
         f"## {n.title}\n{(n.content or '')[:1400]}"
         for n in notes
-        if n.title.strip().lower() not in ("index", "index.md", "log", "log.md")
+        if not is_wiki_system_title(n.title)
     )
     if not corpus.strip():
         return report

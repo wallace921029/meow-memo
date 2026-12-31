@@ -977,7 +977,7 @@ export interface WikiLintReport {
 export interface WikiCompiledNote {
   note_id: string;
   title: string;
-  action: "created" | "updated";
+  action: "created" | "updated" | "unchanged";
   summary: string;
 }
 

@@ -33,6 +33,7 @@ from app.services.embedding import (
     build_note_texts,
     get_vectorized_target_ids,
     note_has_embeddable_content,
+    note_is_embeddable,
     sync_item_embedding,
 )
 from app.services.friends import (
@@ -722,7 +723,7 @@ async def list_notes_page(
                 if (
                     not semantic_enabled
                     or n.tenant_id != tenant_id
-                    or not note_has_embeddable_content(n.content)
+                    or not note_is_embeddable(n)
                 )
                 else ("indexed" if n.id in vectorized_ids else "pending")
             ),
@@ -781,7 +782,7 @@ async def _build_single_note_out(
         if note.group_id not in scope.group_roles:
             visible_gid = None
     embedding_status: Literal["indexed", "pending", "disabled"] = "disabled"
-    if note.tenant_id == viewer_id and note_has_embeddable_content(note.content):
+    if note.tenant_id == viewer_id and note_is_embeddable(note):
         semantic_enabled, vectorized_ids = await get_vectorized_target_ids(
             db, viewer_id, "note", [note.id]
         )

@@ -269,7 +269,7 @@ class WikiCompileRequest(BaseModel):
 class WikiCompiledNoteOut(BaseModel):
     note_id: str
     title: str
-    action: Literal["created", "updated"]
+    action: Literal["created", "updated", "unchanged"]
     summary: str = ""
 
 

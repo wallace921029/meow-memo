@@ -6,6 +6,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import utcnow
+from app.core.wiki_pages import is_wiki_system_page
 from app.models.models import (
     EmbeddingChunk,
     Memory,
@@ -96,6 +97,8 @@ async def unified_search(
     tenant_id: str,
     req: SearchRequest,
     allowed_scopes: set[str] | None = None,
+    *,
+    exclude_wiki_system_pages: bool = False,
 ) -> SearchResponse:
     now = utcnow()
     query = req.query.strip()
@@ -130,6 +133,8 @@ async def unified_search(
         if req.tag:
             tl = req.tag.strip().lower()
             notes = [n for n in notes if any(t.lower() == tl for t in (n.tags or []))]
+        if exclude_wiki_system_pages:
+            notes = [n for n in notes if not is_wiki_system_page(n.title, n.tags)]
         for n in notes:
             if n.tenant_id == tenant_id:
                 note_roles[n.id] = "owner"

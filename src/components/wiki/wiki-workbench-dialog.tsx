@@ -242,7 +242,11 @@ export function WikiWorkbenchDialog({
           { signal: controller.signal },
         );
         doneCount += slice.length;
-        for (const cn of data.notes) mergedNotesMap.set(cn.note_id, cn);
+        for (const cn of data.notes) {
+          // A later batch without news must not hide what an earlier one did.
+          if (cn.action === "unchanged" && mergedNotesMap.has(cn.note_id)) continue;
+          mergedNotesMap.set(cn.note_id, cn);
+        }
         lastResult = {
           ...data,
           notes: Array.from(mergedNotesMap.values()),
@@ -531,7 +535,9 @@ export function WikiWorkbenchDialog({
                         <Badge variant="secondary" className="shrink-0 rounded-md text-[10px]">
                           {cn.action === "created"
                             ? t("wiki.compiledCreated")
-                            : t("wiki.compiledUpdated")}
+                            : cn.action === "updated"
+                              ? t("wiki.compiledUpdated")
+                              : t("wiki.compiledUnchanged")}
                         </Badge>
                       </button>
                     ))}
