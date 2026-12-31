@@ -174,7 +174,9 @@ async def test_long_notes_are_found_by_their_parts(client, provider, monkeypatch
         assert await db.scalar(select(func.count()).select_from(EmbeddingChunk)) == 1
 
 
-async def test_overlapping_saves_keep_the_vectors_of_the_latest_text(client, provider, monkeypatch):
+async def test_overlapping_saves_keep_the_vectors_of_the_latest_text(
+    file_database, client, provider, monkeypatch
+):
     headers, _ = await register_and_headers(client, "admin", "admin@example.com")
     await _add(client, headers, OPENROUTER)
     (note,) = await _notes(client, headers, "one")

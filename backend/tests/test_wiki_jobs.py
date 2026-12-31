@@ -18,15 +18,7 @@ from app.services import knowledge_worker, wiki_jobs, wiki_worker
 from app.services import llm as llm_service
 from tests.conftest import register_and_headers
 
-pytestmark = pytest.mark.asyncio
-
-
-@pytest.fixture(autouse=True)
-def file_database(monkeypatch, tmp_path):
-    """The worker needs a connection of its own, which a database in memory cannot offer."""
-    build_engine = database.build_engine
-    url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
-    monkeypatch.setattr(database, "build_engine", lambda *args: build_engine(url))
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("file_database")]
 
 
 class Model:

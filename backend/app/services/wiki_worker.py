@@ -213,12 +213,13 @@ async def _process_next(tenant_id: str, st: _WikiWorkerState) -> float | None:
             return delay
         # Used after rollbacks as well, when the attributes of a loaded row are gone.
         db.expunge(job)
-        claimed = await wiki_jobs.claim(db, job)
-        await db.commit()
-        if not claimed:
-            return 0
-        st.running = True
         try:
+            # Within the try, as a stop may come right after the claim was written.
+            claimed = await wiki_jobs.claim(db, job)
+            await db.commit()
+            if not claimed:
+                return 0
+            st.running = True
             if not await _compile_job(db, job, st):
                 await wiki_jobs.drop(db, job)
                 await db.commit()

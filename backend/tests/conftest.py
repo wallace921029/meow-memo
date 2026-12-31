@@ -4,12 +4,24 @@ import asyncio
 from collections.abc import AsyncGenerator
 
 import httpx
+import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core import database
 from app.main import create_app
 from app.mcp.server import mcp_server
+
+
+@pytest.fixture
+def file_database(monkeypatch, tmp_path):
+    """For sessions that work at the same time. In memory, they would all share one connection.
+
+    Has to be requested before `client`.
+    """
+    build_engine = database.build_engine
+    url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
+    monkeypatch.setattr(database, "build_engine", lambda *args: build_engine(url))
 
 
 @pytest_asyncio.fixture
