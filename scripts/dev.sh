@@ -123,4 +123,9 @@ echo "  Press Ctrl+C to stop both services"
 echo "=================================================="
 echo ""
 
-wait -n "$BACKEND_PID" "$FRONTEND_PID"
+# Run until either server exits. macOS ships bash 3.2, which has no `wait -n`.
+while kill -0 "$BACKEND_PID" 2>/dev/null && kill -0 "$FRONTEND_PID" 2>/dev/null; do
+  sleep 1
+done
+echo "[dev] A dev server exited."
+exit 1
