@@ -1,0 +1,35 @@
+{
+	admin off
+	servers {
+		# Keep the X-Forwarded-* headers of an HTTPS proxy in front of this one.
+		# The MCP server builds its links from them.
+		trusted_proxies static private_ranges
+	}
+}
+
+:80 {
+	root * /srv
+
+	@backend path /api/* /mcp
+	handle @backend {
+		reverse_proxy backend:8000 {
+			# Answers of the models arrive piece by piece
+			flush_interval -1
+		}
+	}
+
+	# Names carry a hash of the content. A missing one is a 404, not the start page.
+	handle /assets/* {
+		@exists file
+		header @exists Cache-Control "public, max-age=31536000, immutable"
+		encode zstd gzip
+		file_server
+	}
+
+	handle {
+		header Cache-Control no-cache
+		encode zstd gzip
+		try_files {path} /index.html
+		file_server
+	}
+}

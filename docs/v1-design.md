@@ -16,7 +16,7 @@
 ### v1 核心架构特性
 
 - **多租户隔离**：账号级多租户（`1 Account = 1 Tenant`），所有业务表严格按 `tenant_id`（即 `user_id`）隔离。
-- **双数据库可切换**：通过环境变量 `DATABASE_URL` 自由切换 **SQLite**（默认轻量开箱）与 **PostgreSQL**（生产扩展）。
+- **双数据库可切换**：通过环境变量 `DATABASE_URL` 自由切换 **SQLite**（默认轻量开箱）与 **PostgreSQL**（生产扩展）。SQLite 由应用启动时自动建表和升级，PostgreSQL 只由 Alembic 迁移，版本不符时应用拒绝启动。
 - **渐进式语义检索**：允许每个账户添加 Embedding 模型（OpenRouter、阿里云百炼或自定义的 OpenAI 兼容接口），配置后自动启用语义/混合检索；未配置或外部接口异常时无感降级为纯文本关键词检索。
 - **AI 操作安全可控**：多把精细权限 MCP API Key、写操作标注来源、全量 MCP 审计日志、删除一律进入回收站软删除。
 

@@ -88,6 +88,30 @@ uv run python scripts/seed_dev_data.py --clean                          # 仅清
 
 数据通过正常的 service 层写入（带审计日志），所有条目都带 `测试数据` 标签，重复执行不会产生重复数据。
 
+### Docker Compose 部署
+
+需要 Docker Compose 2.20 或更高版本。
+
+```bash
+cp .env.example .env    # 必填 APP_SECRET_KEY，可用 openssl rand -hex 32 生成
+docker compose up -d --build
+```
+
+打开 `http://localhost:8080`，第一个注册的账户是超级管理员。MCP 地址为 `http://localhost:8080/mcp`。端口用 `WEB_PORT` 修改。
+
+数据库在根目录的 `.env` 中选择：
+
+| 数据库 | 配置 |
+| --- | --- |
+| SQLite（默认） | 无需配置 |
+| 自带的 PostgreSQL | 设置 `COMPOSE_PROFILES=postgres`、`POSTGRES_PASSWORD`，并启用指向 `postgres:5432` 的 `DATABASE_URL` |
+| 已有的（共用的）PostgreSQL | 只需把 `DATABASE_URL` 改为它的地址，请使用单独的数据库 |
+
+- 使用 PostgreSQL 时，后端容器每次启动都会先执行数据库迁移。更新版本只需拉取代码，再运行 `docker compose up -d --build`。
+- 切换数据库不会迁移已有数据。
+- SQLite 数据库和上传的文件在 `data` 数据卷，自带的 PostgreSQL 在 `postgres` 数据卷。备份时连同 `.env` 一起保存。`docker compose down -v` 会删除这些数据。
+- 对外提供服务时，请在前面加一层 HTTPS 反向代理，并传递 `Host` 和 `X-Forwarded-Proto`，请求体上限和超时要能容纳最大 1024 MB 的上传。
+
 ### 手动分别启动
 
 #### 1. 启动后端（Python 3.13 + uv + FastAPI）
@@ -99,18 +123,20 @@ uv sync --python 3.13
 uv run uvicorn app.main:app --reload --port 8000
 ```
 
-默认使用 SQLite（自动创建 `backend/data/meow_memo.db`）。如需切换 PostgreSQL，编辑 `backend/.env` 中的 `DATABASE_URL`：
+默认使用 SQLite，启动时自动创建并升级 `backend/data/meow_memo.db`，无需执行迁移。如需使用 PostgreSQL，先建一个空数据库，再编辑 `backend/.env` 中的 `DATABASE_URL`：
 
 ```env
 DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/meow_memo
 ```
 
-数据库迁移（Alembic）：
+PostgreSQL 的表结构只由 Alembic 管理。首次启动前和每次更新代码后，先执行迁移，否则后端会拒绝启动并提示要运行的命令：
 
 ```bash
 cd backend
 uv run alembic upgrade head
 ```
+
+如果 PostgreSQL 中的表是旧版后端启动时自动创建的，没有迁移版本记录，请先在建表时的那个版本上执行一次 `uv run alembic stamp head`，再更新代码并迁移。
 
 ### 2. 启动前端（React 19 + Vite 8）
 

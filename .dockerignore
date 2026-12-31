@@ -1,0 +1,11 @@
+# Only what the web image needs. The backend has a build context of its own.
+*
+!package.json
+!package-lock.json
+!index.html
+!tsconfig*.json
+!vite.config.ts
+!components.json
+!src
+!public
+!docker

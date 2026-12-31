@@ -18,7 +18,8 @@ if config.config_file_name is not None:
 
 settings = get_settings()
 settings.ensure_sqlite_dir()
-config.set_main_option("sqlalchemy.url", settings.normalized_database_url)
+# A password in the URL may hold percent escapes, which ConfigParser would try to interpolate.
+config.set_main_option("sqlalchemy.url", settings.normalized_database_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 
