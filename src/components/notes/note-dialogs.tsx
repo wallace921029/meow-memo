@@ -18,8 +18,11 @@ import {
 } from "@/components/ui/dialog";
 import { GroupTree } from "@/components/ui/group-tree";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { NoteRevisionsDialog } from "@/components/wiki/note-revisions-dialog";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { requiredText } from "@/lib/validation";
 
 type ShareDialogProps = ComponentProps<typeof NoteShareDialog>;
 
@@ -75,6 +78,67 @@ interface NoteDialogsProps {
   revisionsOpen: boolean;
   /** Must stay the same between renders, or every key renders all dialogs again. */
   actions: NoteDialogsActions;
+}
+
+/** Unmounts with its dialog, so that errors are gone when it opens again. */
+function NameForm({
+  id,
+  label,
+  placeholder,
+  maxLength,
+  value,
+  onChange,
+  submitLabel,
+  onSubmit,
+  onCancel,
+}: {
+  id: string;
+  label: string;
+  placeholder?: string;
+  maxLength: number;
+  value: string;
+  onChange: (value: string) => void;
+  submitLabel: string;
+  onSubmit: () => void;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+  const form = useValidation(z.object({ name: requiredText(maxLength) }), { name: value });
+
+  return (
+    <form
+      noValidate
+      className="flex min-h-0 flex-col gap-4"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (form.validate()) onSubmit();
+      }}
+    >
+      <DialogBody>
+        <Field {...form.group("name")}>
+          <FieldLabel htmlFor={id}>{label}</FieldLabel>
+          <Input
+            id={id}
+            autoFocus
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder={placeholder}
+            className="rounded-xl"
+            {...form.field("name")}
+          />
+          <FieldError {...form.error("name")} />
+        </Field>
+      </DialogBody>
+      <DialogFooter>
+        <Button type="button" variant="outline" className="rounded-xl" onClick={onCancel}>
+          {t("common.cancel")}
+        </Button>
+        <Button type="submit" className="rounded-xl">
+          {submitLabel}
+        </Button>
+      </DialogFooter>
+    </form>
+  );
 }
 
 /** The dialogs of the notes page, which are closed while a note is written. */
@@ -146,31 +210,16 @@ export const NoteDialogs = memo(function NoteDialogs({
             <DialogTitle>{t("notes.renameDialogTitle")}</DialogTitle>
             <DialogDescription>{t("notes.renameDialogDesc")}</DialogDescription>
           </DialogHeader>
-          <DialogBody className="space-y-2">
-            <Label htmlFor="rename-note-input">{t("notes.noteTitleLabel")}</Label>
-            <Input
-              id="rename-note-input"
-              autoFocus
-              value={renameNoteTitle}
-              onChange={(e) => actions.setRenameNoteTitle(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") actions.confirmRename();
-              }}
-              className="rounded-xl"
-            />
-          </DialogBody>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              className="rounded-xl"
-              onClick={() => actions.closeRename()}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button className="rounded-xl" onClick={() => actions.confirmRename()}>
-              {t("common.save")}
-            </Button>
-          </DialogFooter>
+          <NameForm
+            id="rename-note-input"
+            label={t("notes.noteTitleLabel")}
+            maxLength={255}
+            value={renameNoteTitle}
+            onChange={actions.setRenameNoteTitle}
+            submitLabel={t("common.save")}
+            onSubmit={actions.confirmRename}
+            onCancel={actions.closeRename}
+          />
         </DialogContent>
       </Dialog>
 
@@ -191,28 +240,17 @@ export const NoteDialogs = memo(function NoteDialogs({
                 : t("notes.groupDialogRenameDesc")}
             </DialogDescription>
           </DialogHeader>
-          <DialogBody className="space-y-2">
-            <Label htmlFor="group-name">{t("notes.groupNameLabel")}</Label>
-            <Input
-              id="group-name"
-              autoFocus
-              value={groupDialogName}
-              onChange={(e) => actions.setGroupDialogName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") actions.submitGroup();
-              }}
-              placeholder={t("notes.groupNamePlaceholder")}
-              className="rounded-xl"
-            />
-          </DialogBody>
-          <DialogFooter>
-            <Button variant="outline" className="rounded-xl" onClick={() => actions.setGroupDialogOpen(false)}>
-              {t("common.cancel")}
-            </Button>
-            <Button className="rounded-xl" onClick={() => actions.submitGroup()}>
-              {t("common.confirm")}
-            </Button>
-          </DialogFooter>
+          <NameForm
+            id="group-name"
+            label={t("notes.groupNameLabel")}
+            placeholder={t("notes.groupNamePlaceholder")}
+            maxLength={120}
+            value={groupDialogName}
+            onChange={actions.setGroupDialogName}
+            submitLabel={t("common.confirm")}
+            onSubmit={actions.submitGroup}
+            onCancel={() => actions.setGroupDialogOpen(false)}
+          />
         </DialogContent>
       </Dialog>
 

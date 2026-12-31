@@ -17,8 +17,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { optionalText, requiredText } from "@/lib/validation";
 
 const DEFAULT_BASE_COLOR = "cyan";
+const schema = z.object({ name: requiredText(80), description: optionalText(500) });
 
 /** Mount it with a new `key` for every use, so it starts from the given values. */
 export function BaseDialog({
@@ -38,8 +43,11 @@ export function BaseDialog({
   const [color, setColor] = useState(base?.color || DEFAULT_BASE_COLOR);
   const [saving, setSaving] = useState(false);
 
+  const form = useValidation(schema, { name, description });
+
   const save = async (event: FormEvent) => {
     event.preventDefault();
+    if (!form.validate()) return;
     setSaving(true);
     try {
       const body = { name, description, color };
@@ -68,26 +76,27 @@ export function BaseDialog({
           </ResponsiveModalTitle>
         </ResponsiveModalHeader>
         <ResponsiveModalBody className="space-y-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="knowledge-base-name" className="text-xs">
+            <Field {...form.group("name")} className="gap-1.5">
+              <FieldLabel htmlFor="knowledge-base-name" className="text-xs">
                 {t("knowledge.baseName")}
-              </Label>
+              </FieldLabel>
               <Input
                 id="knowledge-base-name"
                 autoFocus
-                required
                 maxLength={80}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder={t("knowledge.baseNamePlaceholder")}
                 className="h-9.5 rounded-xl bg-secondary"
+                {...form.field("name")}
               />
-            </div>
+              <FieldError {...form.error("name")} />
+            </Field>
 
-            <div className="space-y-1.5">
-              <Label htmlFor="knowledge-base-description" className="text-xs">
+            <Field {...form.group("description")} className="gap-1.5">
+              <FieldLabel htmlFor="knowledge-base-description" className="text-xs">
                 {t("knowledge.baseDescription")}
-              </Label>
+              </FieldLabel>
               <Textarea
                 id="knowledge-base-description"
                 rows={3}
@@ -96,8 +105,10 @@ export function BaseDialog({
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder={t("knowledge.baseDescriptionPlaceholder")}
                 className="rounded-xl bg-secondary text-sm"
+                {...form.field("description")}
               />
-            </div>
+              <FieldError {...form.error("description")} />
+            </Field>
 
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
@@ -160,7 +171,7 @@ export function BaseDialog({
           <Button type="button" variant="outline" className="rounded-xl" onClick={onClose}>
             {t("common.cancel")}
           </Button>
-          <Button type="submit" className="rounded-xl" disabled={saving || !name.trim()}>
+          <Button type="submit" className="rounded-xl" disabled={saving}>
             {t("common.save")}
           </Button>
         </ResponsiveModalFooter>

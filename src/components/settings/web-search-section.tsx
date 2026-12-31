@@ -25,6 +25,10 @@ import {
 import { toast } from "@/components/ui/toast";
 import type { LlmModelItem, WebSearchProvider, WebSearchSettings, WebSearchTestResult } from "@/types/api";
 import { searchNeedsActivation } from "./llm-providers";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { optionalText, requiredText } from "@/lib/validation";
 
 const FIELD = "h-9.5 w-full rounded-xl bg-secondary";
 
@@ -186,10 +190,14 @@ function WebSearchForm({
   const [tested, setTested] = useState<{ ok: boolean; text: string } | null>(null);
 
   const keepsKey = provider === saved;
-  const ready = busy === null && (keepsKey || Boolean(apiKey.trim()));
+  const form = useValidation(
+    z.object({ apiKey: keepsKey ? optionalText(512) : requiredText(512) }),
+    { apiKey },
+  );
   const payload = { provider, api_key: apiKey.trim() || null };
 
   const test = async () => {
+    if (!form.validate()) return;
     setBusy("test");
     setTested(null);
     try {
@@ -209,7 +217,7 @@ function WebSearchForm({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!ready) return;
+    if (busy || !form.validate()) return;
     setBusy("save");
     try {
       const { data } = await api.put<WebSearchSettings>("/settings/web-search", payload);
@@ -239,6 +247,7 @@ function WebSearchForm({
               setProvider(value as WebSearchProvider);
               setApiKey("");
               setTested(null);
+              form.reset();
             }}
           >
             <SelectTrigger className={FIELD} aria-label={t("webSearch.provider")}>
@@ -254,11 +263,11 @@ function WebSearchForm({
           </Select>
         </div>
 
-        <div className="space-y-1.5">
+        <Field {...form.group("apiKey")} className="gap-1.5">
           <div className="flex items-center justify-between gap-2">
-            <Label htmlFor="web-search-key" className="text-xs">
+            <FieldLabel htmlFor="web-search-key" className="text-xs">
               API Key
-            </Label>
+            </FieldLabel>
             <a
               href={SERVICES[provider].keysUrl}
               target="_blank"
@@ -280,8 +289,10 @@ function WebSearchForm({
               setApiKey(e.target.value);
               setTested(null);
             }}
+            {...form.field("apiKey")}
           />
-        </div>
+          <FieldError {...form.error("apiKey")} />
+        </Field>
 
         {tested ? (
           <div
@@ -308,12 +319,12 @@ function WebSearchForm({
           type="button"
           variant="outline"
           className="rounded-xl sm:mr-auto"
-          disabled={!ready}
+          disabled={busy !== null}
           onClick={() => void test()}
         >
           {busy === "test" ? t("llm.testing") : t("webSearch.test")}
         </Button>
-        <Button type="submit" className="rounded-xl" disabled={!ready}>
+        <Button type="submit" className="rounded-xl" disabled={busy !== null}>
           {t("common.save")}
         </Button>
       </ResponsiveModalFooter>

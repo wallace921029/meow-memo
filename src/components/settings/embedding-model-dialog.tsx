@@ -22,6 +22,10 @@ import type {
 } from "@/types/api";
 import { BAILIAN_REGIONS, PROVIDER_IDS, PROVIDERS } from "./embedding-providers";
 import { ModelPicker } from "./model-picker";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { httpUrl, numberText, optionalText, requiredText } from "@/lib/validation";
 
 // Notes and documents come in parts of a few hundred tokens, but a memory can be longer.
 const SHORT_INPUT = 2048;
@@ -150,6 +154,7 @@ function EmbeddingModelForm({
     setDimensions("");
     setApiKey("");
     setResult(null);
+    form.reset();
   };
 
   const changeRegion = (next: string) => {
@@ -168,8 +173,18 @@ function EmbeddingModelForm({
     dimensions: dimensions.trim() ? Number(dimensions) : null,
   };
 
+  const form = useValidation(
+    z.object({
+      customUrl: provider === "custom" ? httpUrl : z.string(),
+      apiKey: provider === "custom" || keepsKey ? optionalText(512) : requiredText(512),
+      model: requiredText(255),
+      dimensions: numberText(1, 8192, { optional: true }),
+    }),
+    { customUrl, apiKey, model, dimensions },
+  );
+
   const run = async (action: "save" | "test") => {
-    if (busy) return;
+    if (busy || !form.validate()) return;
     setBusy(action);
     setResult(null);
     try {
@@ -230,38 +245,37 @@ function EmbeddingModelForm({
         )}
 
         {provider === "custom" && (
-          <div className="space-y-1.5">
-            <Label htmlFor="emb-url" className="text-xs">
+          <Field {...form.group("customUrl")} className="gap-1.5">
+            <FieldLabel htmlFor="emb-url" className="text-xs">
               {t("embedding.baseUrl")}
-            </Label>
+            </FieldLabel>
             <Input
               id="emb-url"
-              type="url"
-              required
               maxLength={512}
               value={customUrl}
               onChange={(e) => setCustomUrl(e.target.value)}
               placeholder="https://example.com/v1"
               className={FIELD}
+              {...form.field("customUrl")}
             />
+            <FieldError {...form.error("customUrl")} />
             <p className="text-[11px] leading-5 text-muted-foreground">
               {t("embedding.baseUrlHint")}
             </p>
-          </div>
+          </Field>
         )}
 
-        <div className="space-y-1.5">
+        <Field {...form.group("apiKey")} className="gap-1.5">
           <div className="flex items-center justify-between gap-2">
-            <Label htmlFor="emb-key" className="text-xs">
+            <FieldLabel htmlFor="emb-key" className="text-xs">
               {t(provider === "custom" ? "embedding.apiKeyOptional" : "embedding.apiKey")}
-            </Label>
+            </FieldLabel>
             {preset && <DocLink href={preset.keysUrl}>{t("embedding.getKey")}</DocLink>}
           </div>
           <Input
             id="emb-key"
             type="password"
             autoComplete="off"
-            required={provider !== "custom" && !keepsKey}
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
             placeholder={
@@ -270,8 +284,10 @@ function EmbeddingModelForm({
                 : preset?.keyPlaceholder
             }
             className={FIELD}
+            {...form.field("apiKey")}
           />
-        </div>
+          <FieldError {...form.error("apiKey")} />
+        </Field>
 
         <ModelPicker
           source={provider === "bailian" ? region : provider}
@@ -290,6 +306,9 @@ function EmbeddingModelForm({
             provider === "openrouter" ||
             Boolean(provider === "custom" ? customUrl.trim() : apiKey.trim() || keepsKey)
           }
+          field={form.field("model")}
+          group={form.group("model")}
+          error={form.error("model")}
           value={model}
           onChange={setModel}
           onPick={(id) => {
@@ -299,24 +318,24 @@ function EmbeddingModelForm({
           }}
         />
 
-        <div className="space-y-1.5">
-          <Label htmlFor="emb-dimensions" className="text-xs">
+        <Field {...form.group("dimensions")} className="gap-1.5">
+          <FieldLabel htmlFor="emb-dimensions" className="text-xs">
             {t("embedding.dimensions")}
-          </Label>
+          </FieldLabel>
           <Input
+            inputMode="numeric"
             id="emb-dimensions"
-            type="number"
-            min={1}
-            max={8192}
             value={dimensions}
             onChange={(e) => setDimensions(e.target.value)}
             placeholder={t("embedding.dimensionsPlaceholder")}
             className={FIELD}
+            {...form.field("dimensions")}
           />
+          <FieldError {...form.error("dimensions")} />
           <p className="text-[11px] leading-5 text-muted-foreground">
             {t("embedding.dimensionsHint")}
           </p>
-        </div>
+        </Field>
 
         {result && (
           <p
@@ -342,9 +361,7 @@ function EmbeddingModelForm({
           variant="outline"
           className="rounded-xl sm:mr-auto"
           disabled={busy !== null}
-          onClick={(e) => {
-            if (e.currentTarget.form?.reportValidity()) void run("test");
-          }}
+          onClick={() => void run("test")}
         >
           {t(busy === "test" ? "embedding.testing" : "embedding.test")}
         </Button>

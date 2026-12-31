@@ -2,66 +2,68 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Clock, Infinity as InfinityIcon } from "lucide-react";
 import { Input } from "@/components/ui/input";
+import type { FieldValidation } from "@/hooks/use-validation";
 import type { Memory, MemoryTier } from "@/types/api";
+import { Field, FieldError } from "@/components/ui/field";
 
-interface MemoryExpiryProps {
+interface MemoryExpiryProps extends FieldValidation {
   tier: MemoryTier;
   memory?: Memory;
   days: string | null;
   onChange: (days: string | null) => void;
+  /** Returns whether the typed days are valid. */
+  onConfirm: () => boolean;
 }
 
 export const DEFAULT_SHORT_DAYS = 7;
+export const MAX_TTL_DAYS = 3650;
+export const TTL_NEVER = "never";
 
-export function MemoryExpiry({ tier, memory, days, onChange }: MemoryExpiryProps) {
+export function MemoryExpiry({ tier, memory, days, onChange, onConfirm, group, field, error }: MemoryExpiryProps) {
   const { t, i18n } = useTranslation();
   const [editing, setEditing] = useState(false);
   const [previous, setPrevious] = useState<string | null>(null);
   const unchanged = memory?.tier === tier && days === null;
   const date = unchanged && memory.expires_at ? new Date(memory.expires_at) : null;
-  const duration = days === null ? (tier === "short" ? DEFAULT_SHORT_DAYS : 0) : Number(days);
+  const duration = days === null ? (tier === "short" ? DEFAULT_SHORT_DAYS : 0) : days === TTL_NEVER ? 0 : Number(days);
   const permanent = tier === "long" || (unchanged ? !date : duration === 0);
 
   if (editing) {
     return (
-      <div className="mt-2 space-y-1">
+      <Field {...group} className="mt-2 gap-1">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <Input
             id="memory-ttl"
             aria-label={t("memories.ttlLabel")}
             className="h-10 w-22 rounded-xl bg-card md:h-8"
-            type="number"
             inputMode="numeric"
-            min={1}
-            max={3650}
-            required
             value={days ?? ""}
             placeholder="1–3650"
             onChange={(event) => onChange(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter") {
                 event.preventDefault();
-                if (event.currentTarget.reportValidity()) setEditing(false);
+                if (onConfirm()) setEditing(false);
               }
             }}
+            {...field}
           />
           <span>{t("memories.ttlUnit")}</span>
           <button
             type="button"
             className="py-2 font-medium text-primary"
-            onClick={(event) => {
-              if (event.currentTarget.form?.querySelector<HTMLInputElement>("#memory-ttl")?.reportValidity()) {
-                setEditing(false);
-              }
+            onClick={() => {
+              if (onConfirm()) setEditing(false);
             }}
           >
             {t("common.confirm")}
           </button>
         </div>
+        <FieldError {...error} />
         <div className="flex gap-4 text-xs">
           {tier === "mid" && (
             <button type="button" className="py-1 text-primary" onClick={() => {
-              onChange("0");
+              onChange(TTL_NEVER);
               setEditing(false);
             }}>
               {t("memories.ttlNever")}
@@ -74,7 +76,7 @@ export function MemoryExpiry({ tier, memory, days, onChange }: MemoryExpiryProps
             {t("common.cancel")}
           </button>
         </div>
-      </div>
+      </Field>
     );
   }
 

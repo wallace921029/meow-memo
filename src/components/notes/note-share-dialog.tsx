@@ -45,6 +45,12 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { CollaboratorsPanel } from "@/components/collaboration/collaborators-panel";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { requiredText } from "@/lib/validation";
+
+const schema = z.object({ password: requiredText(128) });
 
 interface NoteShareDialogProps {
   open: boolean;
@@ -108,6 +114,8 @@ function NoteShareDialogContent({
       cancelled = true;
     };
   }, [open, noteId, isOwner, activeTab, t]);
+
+  const form = useValidation(schema, { password: passwordInput });
 
   const publicUrl = share ? `${window.location.origin}/s/${share.share_token}` : "";
 
@@ -366,10 +374,10 @@ function NoteShareDialogContent({
               </div>
 
               {/* Optional Access Password */}
-              <div className="space-y-1.5">
-                <Label htmlFor="share-password" className="text-xs">
+              <Field {...form.group("password")} className="gap-1.5">
+                <FieldLabel htmlFor="share-password" className="text-xs">
                   {t("share.passwordLabel")}
-                </Label>
+                </FieldLabel>
                 <div className="flex items-center gap-2 sm:gap-1.5">
                   <Input
                     id="share-password"
@@ -382,16 +390,17 @@ function NoteShareDialogContent({
                         : t("share.passwordNewPlaceholder")
                     }
                     className="h-10.5 rounded-xl bg-secondary text-xs sm:h-9.5"
+                    {...form.field("password")}
                   />
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={busy || !passwordInput.trim()}
+                    disabled={busy}
                     className="h-10.5 shrink-0 rounded-xl px-3.5 text-xs sm:h-9.5 sm:px-3"
                     onClick={() => {
+                      if (!form.validate()) return;
                       const pw = passwordInput.trim();
-                      if (!pw) return;
                       void mutateShare(
                         { password: pw, is_enabled: share.is_enabled },
                         t("share.passwordSavedToast"),
@@ -407,18 +416,20 @@ function NoteShareDialogContent({
                       size="sm"
                       disabled={busy}
                       className="h-10.5 shrink-0 rounded-xl px-2.5 text-xs text-muted-foreground hover:text-destructive sm:h-9.5"
-                      onClick={() =>
+                      onClick={() => {
+                        form.reset();
                         void mutateShare(
                           { password: "", is_enabled: share.is_enabled },
                           t("share.passwordClearedToast"),
-                        )
-                      }
+                        );
+                      }}
                     >
                       {t("share.passwordClear")}
                     </Button>
                   )}
                 </div>
-              </div>
+                <FieldError {...form.error("password")} />
+              </Field>
 
               {/* Show Author Toggle */}
               <div className="flex items-center justify-between gap-3 rounded-xl border border-border/60 px-3.5 py-3 sm:px-3 sm:py-2.5">

@@ -3,9 +3,10 @@ import { useTranslation } from "react-i18next";
 import { Check, LoaderCircle, RefreshCw, Search } from "lucide-react";
 import { AutoHeight } from "@/components/ui/auto-height";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
+import type { FieldValidation } from "@/hooks/use-validation";
 import { api, getApiError } from "@/lib/api";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 
 const SHOWN = 80;
 
@@ -55,7 +56,10 @@ export function ModelPicker<T extends { id: string }>({
   value,
   onChange,
   onPick = onChange,
-}: {
+  group,
+  field,
+  error: fieldError,
+}: FieldValidation & {
   /** Names what the list belongs to. A list of a former source is not shown. */
   source: string;
   endpoint: string;
@@ -146,11 +150,11 @@ export function ModelPicker<T extends { id: string }>({
 
   return (
     <div>
-      <div className="space-y-2">
+      <Field {...group}>
         <div className="flex items-center justify-between gap-2">
-          <Label htmlFor="model-id" className="text-xs">
+          <FieldLabel htmlFor="model-id" className="text-xs">
             {t("llm.model")}
-          </Label>
+          </FieldLabel>
           <button
             type="button"
             disabled={!canFetch || fetching}
@@ -173,11 +177,12 @@ export function ModelPicker<T extends { id: string }>({
           maxLength={255}
           value={value}
           onChange={(e) => onChange(e.target.value)}
-          required
+          {...field}
         />
 
-        {error && <p className="text-[11px] leading-4 text-destructive">{error}</p>}
-      </div>
+        <FieldError {...fieldError} />
+        <FieldError className="text-xs">{error}</FieldError>
+      </Field>
       <AutoHeight>
         {options.length > 0 ? (
           <div

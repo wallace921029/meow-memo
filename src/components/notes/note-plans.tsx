@@ -13,6 +13,10 @@ import {
   ResponsiveModalTitle,
 } from "@/components/ui/responsive-modal";
 import type { TaskProject, TaskItem, TodoItem } from "@/types/api";
+import { Field, FieldError } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { requiredText } from "@/lib/validation";
 
 function checklist(text: string) {
   const items: DraftItem[] = [];
@@ -145,13 +149,15 @@ export function NotePlans({
   const existing = tasks.filter((item) => item.project_id === target?.id).map((item) => item.title);
   const needsPlan = action === "newItem" || action === "import" || action === "ai";
 
+  const form = useValidation(z.object({ text: requiredText(action === "newPlan" ? 120 : 255) }), { text });
+
   function close() {
     setAction(null);
     if (expanded) void refresh();
     setExpanded(true);
   }
   async function save() {
-    if (saving || !text.trim() || (action === "newItem" && !target)) return;
+    if (saving || (action === "newItem" && !target) || !form.validate()) return;
     setSaving(true);
     try {
       if (action === "newPlan") {
@@ -202,6 +208,7 @@ export function NotePlans({
           className="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-primary hover:bg-accent"
           onPointerDown={capture}
           onClick={() => {
+            form.reset();
             setPlanId("");
             setExcerpt(lastSelection.current);
             setText(lastSelection.current);
@@ -275,6 +282,7 @@ export function NotePlans({
                 disabled={saving || (key === "import" && !items.length)}
                 className="rounded-lg px-2 py-2 text-xs hover:bg-secondary disabled:opacity-40 aria-pressed:bg-accent aria-pressed:text-primary"
                 onClick={() => {
+                  form.reset();
                   setAction(key);
                   setText(key === "newPlan" ? title.slice(0, 120) : excerpt);
                 }}
@@ -330,15 +338,18 @@ export function NotePlans({
           )}
           {(action === "newTodo" || action === "newPlan" || (action === "newItem" && target)) && (
             <>
-              <Input
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-                aria-label={t(action === "newPlan" ? "tasks.planName" : "tasks.itemName")}
-                placeholder={t("tasks.selectText")}
-                maxLength={action === "newPlan" ? 120 : 255}
-              />
+              <Field {...form.group("text")}>
+                <Input
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                  aria-label={t(action === "newPlan" ? "tasks.planName" : "tasks.itemName")}
+                  placeholder={t("tasks.selectText")}
+                  {...form.field("text")}
+                />
+                <FieldError {...form.error("text")} />
+              </Field>
               <Button
-                disabled={!text.trim() || saving || text.length > (action === "newPlan" ? 120 : 255)}
+                disabled={saving}
                 onClick={() => void save()}
               >
                 {action === "newPlan" ? t("tasks.newProject") : t("common.save")}

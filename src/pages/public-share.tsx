@@ -41,9 +41,15 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { toast } from "@/components/ui/toast";
+import { Field, FieldError } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { requiredText } from "@/lib/validation";
 
 // Dedicated anonymous axios instance: NEVER attaches Bearer JWT or triggers /auth redirects.
 const publicApi = axios.create({ baseURL: "/api/v1" });
+
+const unlockSchema = z.object({ password: requiredText(128) });
 
 interface OutlineHeading {
   line: number;
@@ -169,9 +175,11 @@ export default function PublicSharePage() {
     }
   }, [data?.title]);
 
+  const form = useValidation(unlockSchema, { password }, { password: passwordError });
+
   async function handleUnlock(e: FormEvent) {
     e.preventDefault();
-    if (!password.trim() || verifying) return;
+    if (verifying || !form.validate()) return;
     setVerifying(true);
     setPasswordError(null);
     try {
@@ -355,6 +363,7 @@ export default function PublicSharePage() {
         ) : data?.requires_password ? (
           <div className="flex flex-1 items-center justify-center px-4 py-16">
             <form
+              noValidate
               onSubmit={(e) => void handleUnlock(e)}
               className="glass-card w-full max-w-sm space-y-5 rounded-3xl p-7 text-center"
             >
@@ -367,7 +376,7 @@ export default function PublicSharePage() {
                   {t("share.publicLockedDesc")}
                 </p>
               </div>
-              <div className="space-y-2 text-left">
+              <Field {...form.group("password")} className="text-left">
                 <Input
                   type="password"
                   autoFocus
@@ -376,16 +385,16 @@ export default function PublicSharePage() {
                     setPassword(e.target.value);
                     setPasswordError(null);
                   }}
+                  aria-label={t("share.publicPasswordPlaceholder")}
                   placeholder={t("share.publicPasswordPlaceholder")}
                   className="h-10 rounded-xl bg-secondary text-sm"
+                  {...form.field("password")}
                 />
-                {passwordError && (
-                  <p className="text-xs font-medium text-destructive">{passwordError}</p>
-                )}
-              </div>
+                <FieldError {...form.error("password")} />
+              </Field>
               <Button
                 type="submit"
-                disabled={verifying || !password.trim()}
+                disabled={verifying}
                 className="h-10 w-full rounded-xl"
               >
                 {verifying ? t("share.publicUnlocking") : t("share.publicUnlockButton")}

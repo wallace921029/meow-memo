@@ -38,6 +38,10 @@ import {
   wikilinkUrlTransform,
 } from "@/lib/wikilinks";
 import type { Note, WikiConfig, WikiQueryResult, WikiQueryStep } from "@/types/api";
+import { Field, FieldError } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { requiredText } from "@/lib/validation";
 
 type SourceActions = {
   openNote: (noteId: string) => void;
@@ -380,6 +384,8 @@ function Answer({ result, handlers }: { result: WikiQueryResult; handlers: Sourc
   );
 }
 
+const answerSchema = z.object({ title: requiredText(255) });
+
 function SaveAnswer({
   result,
   startOpen,
@@ -391,11 +397,12 @@ function SaveAnswer({
 }) {
   const { t } = useTranslation();
   const [title, setTitle] = useState(result.suggested_title);
+  const form = useValidation(answerSchema, { title });
   const [opened, setOpened] = useState(false);
   const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
 
   const save = async () => {
-    if (!title.trim() || state !== "idle") return;
+    if (state !== "idle" || !form.validate()) return;
     setState("saving");
     try {
       const { data } = await api.post<Note>("/wiki/save-answer", {
@@ -433,19 +440,23 @@ function SaveAnswer({
     );
   }
   return (
-    <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
-      <Input
-        className="h-8.5 min-w-44 flex-1 rounded-xl bg-secondary text-xs"
-        value={title}
-        maxLength={255}
-        onChange={(e) => setTitle(e.target.value)}
-        placeholder={t("wiki.suggestedTitle")}
-        aria-label={t("wiki.suggestedTitle")}
-      />
+    <div className="flex flex-wrap items-start gap-2 border-t border-border/60 pt-3">
+      <Field {...form.group("title")} className="w-auto min-w-44 flex-1 gap-1">
+        <Input
+          className="h-8.5 rounded-xl bg-secondary text-xs"
+          value={title}
+          maxLength={255}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder={t("wiki.suggestedTitle")}
+          aria-label={t("wiki.suggestedTitle")}
+          {...form.field("title")}
+        />
+        <FieldError {...form.error("title")} />
+      </Field>
       <Button
         size="sm"
         className="h-8.5 rounded-xl text-xs"
-        disabled={state === "saving" || !title.trim()}
+        disabled={state === "saving"}
         onClick={() => void save()}
       >
         <FilePlus2 className="size-3.5" />

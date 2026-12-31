@@ -18,6 +18,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { toast } from "@/components/ui/toast";
 import type { InviteCode } from "@/types/api";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { numberText, optionalText } from "@/lib/validation";
 
 const MAX_BATCH_SIZE = 100;
 
@@ -62,6 +66,16 @@ function InviteCodeForm({
   const [submitting, setSubmitting] = useState(false);
   const [created, setCreated] = useState<InviteCode[] | null>(null);
 
+  const form = useValidation(
+    z.object({
+      count: numberText(1, MAX_BATCH_SIZE),
+      maxUses: numberText(1, 100_000, { optional: true }),
+      customDays: expiry === "custom" ? numberText(1, 3650) : z.string(),
+      note: optionalText(120),
+    }),
+    { count, maxUses, customDays, note },
+  );
+
   const expiryOptions: Array<{ value: Expiry; label: string }> = [
     ...(code?.expires_at ? [{ value: "keep" as const, label: t("invites.expiryKeep") }] : []),
     { value: "never", label: t("invites.expiryNever") },
@@ -73,7 +87,7 @@ function InviteCodeForm({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || !form.validate()) return;
     setSubmitting(true);
     const payload = {
       max_uses: maxUses.trim() ? Number(maxUses) : null,
@@ -118,37 +132,36 @@ function InviteCodeForm({
       <ResponsiveModalBody className="space-y-4">
         <div className={code ? undefined : "grid grid-cols-2 gap-3"}>
           {!code && (
-            <div className="space-y-1.5">
-              <Label htmlFor="invite-count" className="text-xs">
+            <Field {...form.group("count")} className="gap-1.5">
+              <FieldLabel htmlFor="invite-count" className="text-xs">
                 {t("invites.countLabel")}
-              </Label>
+              </FieldLabel>
               <Input
+                inputMode="numeric"
                 id="invite-count"
-                type="number"
-                required
-                min={1}
-                max={MAX_BATCH_SIZE}
                 value={count}
                 onChange={(e) => setCount(e.target.value)}
                 className="h-9.5 rounded-xl bg-secondary"
+                {...form.field("count")}
               />
-            </div>
+              <FieldError {...form.error("count")} />
+            </Field>
           )}
-          <div className="space-y-1.5">
-            <Label htmlFor="invite-max-uses" className="text-xs">
+          <Field {...form.group("maxUses")} className="gap-1.5">
+            <FieldLabel htmlFor="invite-max-uses" className="text-xs">
               {t("invites.maxUsesLabel")}
-            </Label>
+            </FieldLabel>
             <Input
+              inputMode="numeric"
               id="invite-max-uses"
-              type="number"
-              min={1}
-              max={100000}
               value={maxUses}
               onChange={(e) => setMaxUses(e.target.value)}
               placeholder={t("invites.maxUsesPlaceholder")}
               className="h-9.5 rounded-xl bg-secondary"
+              {...form.field("maxUses")}
             />
-          </div>
+            <FieldError {...form.error("maxUses")} />
+          </Field>
         </div>
         <p className="-mt-2 text-[11px] leading-4 text-muted-foreground">
           {code ? t("invites.usedHint", { count: code.used_count }) : t("invites.maxUsesHint")}
@@ -184,24 +197,23 @@ function InviteCodeForm({
           </div>
           {expiry === "custom" && (
             <Input
-              type="number"
-              required
+              inputMode="numeric"
               autoFocus
-              min={1}
-              max={3650}
               value={customDays}
               onChange={(e) => setCustomDays(e.target.value)}
               aria-label={t("invites.customDaysPlaceholder")}
               placeholder={t("invites.customDaysPlaceholder")}
               className="h-9.5 rounded-xl bg-secondary"
+              {...form.field("customDays")}
             />
           )}
+          {expiry === "custom" && <FieldError {...form.error("customDays")} />}
         </div>
 
-        <div className="space-y-1.5">
-          <Label htmlFor="invite-note" className="text-xs">
+        <Field {...form.group("note")} className="gap-1.5">
+          <FieldLabel htmlFor="invite-note" className="text-xs">
             {t("invites.noteLabel")}
-          </Label>
+          </FieldLabel>
           <Input
             id="invite-note"
             maxLength={120}
@@ -209,8 +221,10 @@ function InviteCodeForm({
             onChange={(e) => setNote(e.target.value)}
             placeholder={t("invites.notePlaceholder")}
             className="h-9.5 rounded-xl bg-secondary"
+            {...form.field("note")}
           />
-        </div>
+          <FieldError {...form.error("note")} />
+        </Field>
       </ResponsiveModalBody>
       <ResponsiveModalFooter>
         <Button type="button" variant="outline" className="rounded-xl" onClick={onClose}>

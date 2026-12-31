@@ -18,6 +18,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { requiredText } from "@/lib/validation";
 
 type Destination = "newNote" | "note" | "memory";
 
@@ -79,6 +83,18 @@ export function ExcerptDialog({
     ? t("knowledge.sourcePage", { title: source.title, page: source.page })
     : t("knowledge.sourceTitle", { title: source.title });
 
+  const form = useValidation(
+    z.object({
+      title: destination === "newNote" ? requiredText(255) : z.string(),
+      noteId:
+        destination === "note"
+          ? z.string().min(1, { error: () => t("validation.note") })
+          : z.string(),
+      text: requiredText(),
+    }),
+    { title, noteId, text },
+  );
+
   const save = async () => {
     const link = sourceLink(source, label);
     const thoughts = comment.trim();
@@ -113,6 +129,7 @@ export function ExcerptDialog({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    if (!form.validate()) return;
     setSaving(true);
     try {
       toast.add({ title: await save(), type: "success" });
@@ -123,10 +140,6 @@ export function ExcerptDialog({
       setSaving(false);
     }
   };
-
-  const complete =
-    Boolean(text.trim()) &&
-    (destination === "newNote" ? Boolean(title.trim()) : destination !== "note" || Boolean(noteId));
 
   return (
     <ResponsiveModal
@@ -147,7 +160,10 @@ export function ExcerptDialog({
             <Choice
               values={DESTINATIONS}
               selected={destination}
-              onSelect={setDestination}
+              onSelect={(next) => {
+                setDestination(next);
+                form.reset();
+              }}
               label={(value) =>
                 t(
                   value === "newNote"
@@ -159,18 +175,20 @@ export function ExcerptDialog({
               }
             />
             {destination === "newNote" && (
-              <div className="space-y-1.5">
-                <Label htmlFor="excerpt-title" className="text-xs">
+              <Field {...form.group("title")} className="gap-1.5">
+                <FieldLabel htmlFor="excerpt-title" className="text-xs">
                   {t("knowledge.noteTitle")}
-                </Label>
+                </FieldLabel>
                 <Input
                   id="excerpt-title"
                   maxLength={255}
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   className="h-9.5 rounded-xl bg-secondary"
+                  {...form.field("title")}
                 />
-              </div>
+                <FieldError {...form.error("title")} />
+              </Field>
             )}
             {destination === "note" && (
               <LinkedNotePicker
@@ -178,6 +196,9 @@ export function ExcerptDialog({
                 label={t("knowledge.appendTo")}
                 value={noteId}
                 onChange={setNoteId}
+                group={form.group("noteId")}
+                field={form.field("noteId")}
+                error={form.error("noteId")}
               />
             )}
             {destination === "memory" && (
@@ -188,18 +209,20 @@ export function ExcerptDialog({
                 label={(value) => t(tierLabels[value])}
               />
             )}
-            <div className="space-y-1.5">
-              <Label htmlFor="excerpt-text" className="text-xs">
+            <Field {...form.group("text")} className="gap-1.5">
+              <FieldLabel htmlFor="excerpt-text" className="text-xs">
                 {t("knowledge.excerptText")}
-              </Label>
+              </FieldLabel>
               <Textarea
                 id="excerpt-text"
                 rows={6}
                 value={text}
                 onChange={(e) => setText(e.target.value)}
                 className="max-h-56 rounded-xl bg-secondary text-sm"
+                {...form.field("text")}
               />
-            </div>
+              <FieldError {...form.error("text")} />
+            </Field>
             <div className="space-y-1.5">
               <Label htmlFor="excerpt-comment" className="text-xs">
                 {t("knowledge.comment")}
@@ -223,7 +246,7 @@ export function ExcerptDialog({
           >
             {t("common.cancel")}
           </Button>
-          <Button type="submit" className="rounded-xl" disabled={saving || !complete}>
+          <Button type="submit" className="rounded-xl" disabled={saving}>
             {t(saving ? "common.saving" : "common.save")}
           </Button>
         </ResponsiveModalFooter>

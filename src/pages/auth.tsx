@@ -33,8 +33,13 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { email, existingPassword, newPassword, requiredText } from "@/lib/validation";
+
+const loginSchema = z.object({ email, password: existingPassword });
 
 export default function AuthPage() {
   const { t } = useTranslation();
@@ -49,7 +54,7 @@ export default function AuthPage() {
   const [tab, setTab] = useState<string>("login");
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
-  const [email, setEmail] = useState("");
+  const [registerEmail, setRegisterEmail] = useState("");
   const [regPassword, setRegPassword] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [registration, setRegistration] = useState<RegistrationStatus | null>(null);
@@ -59,6 +64,16 @@ export default function AuthPage() {
   const isFirstUser = registration?.has_users === false;
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const loginForm = useValidation(loginSchema, { email: identifier, password });
+  const registerForm = useValidation(
+    z.object({
+      email,
+      password: newPassword,
+      inviteCode: requiresInviteCode ? requiredText(64) : z.string(),
+    }),
+    { email: registerEmail, password: regPassword, inviteCode },
+  );
 
   const loadRegistration = useCallback(
     () =>
@@ -91,6 +106,7 @@ export default function AuthPage() {
   const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (!loginForm.validate()) return;
     setSubmitting(true);
     try {
       await login(identifier, password);
@@ -107,9 +123,10 @@ export default function AuthPage() {
   const handleRegister = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (!registerForm.validate()) return;
     setSubmitting(true);
     try {
-      await register(email, regPassword, requiresInviteCode ? inviteCode : undefined);
+      await register(registerEmail, regPassword, requiresInviteCode ? inviteCode : undefined);
       navigate(destination, { replace: true });
     } catch (err) {
       setError(getApiError(err, t("auth.registerFailed")));
@@ -211,6 +228,8 @@ export default function AuthPage() {
           onValueChange={(v) => {
             setTab(String(v));
             setError(null);
+            loginForm.reset();
+            registerForm.reset();
           }}
         >
           <TabsList className="mb-5 h-9.5 w-full rounded-[12px] bg-secondary p-1">
@@ -249,35 +268,37 @@ export default function AuthPage() {
           )}
 
           <TabsContent value="login">
-            <form onSubmit={handleLogin} className="space-y-4">
-              <div className="space-y-1.5">
-                <Label htmlFor="login-ident" className="text-xs font-medium">
+            <form noValidate onSubmit={handleLogin} className="space-y-4">
+              <Field {...loginForm.group("email")} className="gap-1.5">
+                <FieldLabel htmlFor="login-ident" className="text-xs font-medium">
                   {t("auth.emailLabel")}
-                </Label>
+                </FieldLabel>
                 <Input
                   id="login-ident"
                   type="email"
-                  required
                   placeholder="you@example.com"
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
                   className="h-10 rounded-xl bg-secondary"
+                  {...loginForm.field("email")}
                 />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="login-pass" className="text-xs font-medium">
+                <FieldError {...loginForm.error("email")} />
+              </Field>
+              <Field {...loginForm.group("password")} className="gap-1.5">
+                <FieldLabel htmlFor="login-pass" className="text-xs font-medium">
                   {t("auth.passwordLabel")}
-                </Label>
+                </FieldLabel>
                 <Input
                   id="login-pass"
                   type="password"
-                  required
                   placeholder={t("auth.passwordPlaceholder")}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="h-10 rounded-xl bg-secondary"
+                  {...loginForm.field("password")}
                 />
-              </div>
+                <FieldError {...loginForm.error("password")} />
+              </Field>
               <Button
                 type="submit"
                 className="mt-1 h-10 w-full rounded-xl text-sm font-medium"
@@ -289,7 +310,7 @@ export default function AuthPage() {
           </TabsContent>
 
           <TabsContent value="register">
-            <form onSubmit={handleRegister} className="space-y-4">
+            <form noValidate onSubmit={handleRegister} className="space-y-4">
               {isFirstUser && (
                 <Alert className="rounded-xl border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
                   <Crown className="size-4" />
@@ -301,50 +322,52 @@ export default function AuthPage() {
                 </Alert>
               )}
 
-              <div className="space-y-1.5">
-                <Label htmlFor="reg-email" className="text-xs font-medium">
+              <Field {...registerForm.group("email")} className="gap-1.5">
+                <FieldLabel htmlFor="reg-email" className="text-xs font-medium">
                   {t("auth.emailLabel")}
-                </Label>
+                </FieldLabel>
                 <Input
                   id="reg-email"
                   type="email"
-                  required
                   placeholder="you@example.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
+                  value={registerEmail}
+                  onChange={(e) => setRegisterEmail(e.target.value)}
                   className="h-10 rounded-xl bg-secondary"
+                  {...registerForm.field("email")}
                 />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="reg-pass" className="text-xs font-medium">
+                <FieldError {...registerForm.error("email")} />
+              </Field>
+              <Field {...registerForm.group("password")} className="gap-1.5">
+                <FieldLabel htmlFor="reg-pass" className="text-xs font-medium">
                   {t("auth.passwordMinLabel")}
-                </Label>
+                </FieldLabel>
                 <Input
                   id="reg-pass"
                   type="password"
-                  required
-                  minLength={6}
                   placeholder={t("auth.passwordSetPlaceholder")}
                   value={regPassword}
                   onChange={(e) => setRegPassword(e.target.value)}
                   className="h-10 rounded-xl bg-secondary"
+                  {...registerForm.field("password")}
                 />
-              </div>
+                <FieldError {...registerForm.error("password")} />
+              </Field>
 
               {requiresInviteCode && (
-                <div className="space-y-1.5">
-                  <Label htmlFor="reg-invite" className="text-xs font-medium">
+                <Field {...registerForm.group("inviteCode")} className="gap-1.5">
+                  <FieldLabel htmlFor="reg-invite" className="text-xs font-medium">
                     {t("auth.inviteCodeLabel")}
-                  </Label>
+                  </FieldLabel>
                   <Input
                     id="reg-invite"
-                    required
                     placeholder="MEOW-XXXX-XXXX"
                     value={inviteCode}
                     onChange={(e) => setInviteCode(e.target.value.toUpperCase())}
                     className="h-10 rounded-xl bg-secondary font-mono tracking-wider uppercase"
+                    {...registerForm.field("inviteCode")}
                   />
-                </div>
+                  <FieldError {...registerForm.error("inviteCode")} />
+                </Field>
               )}
 
               <Button

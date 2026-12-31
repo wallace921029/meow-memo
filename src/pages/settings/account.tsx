@@ -6,26 +6,34 @@ import { api, getApiError } from "@/lib/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { existingPassword, newPassword } from "@/lib/validation";
+
+const schema = z.object({ currentPassword: existingPassword, newPassword });
 
 export default function AccountPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
 
   const [currentPassword, setCurrentPassword] = useState("");
-  const [newPassword, setNewPassword] = useState("");
+  const [nextPassword, setNextPassword] = useState("");
   const [pwMsg, setPwMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const form = useValidation(schema, { currentPassword, newPassword: nextPassword });
 
   const handleChangePassword = async (e: FormEvent) => {
     e.preventDefault();
     setPwMsg(null);
+    if (!form.validate()) return;
     try {
       await api.put("/auth/password", {
         current_password: currentPassword,
-        new_password: newPassword,
+        new_password: nextPassword,
       });
       setCurrentPassword("");
-      setNewPassword("");
+      setNextPassword("");
       setPwMsg({ ok: true, text: t("settings.accountPwSuccess") });
     } catch (err) {
       setPwMsg({ ok: false, text: getApiError(err, t("settings.accountPwFailed")) });
@@ -41,28 +49,31 @@ export default function AccountPage() {
           {user?.is_superadmin ? t("settings.accountSuperadminTag") : ""}
         </p>
       </div>
-      <form onSubmit={handleChangePassword} className="max-w-sm space-y-4">
-        <div className="space-y-1.5">
-          <Label className="text-xs">{t("settings.accountCurrentPw")}</Label>
+      <form noValidate onSubmit={handleChangePassword} className="max-w-sm space-y-4">
+        <Field {...form.group("currentPassword")} className="gap-1.5">
+          <FieldLabel htmlFor="current-password" className="text-xs">{t("settings.accountCurrentPw")}</FieldLabel>
           <Input
             type="password"
-            required
+            id="current-password"
             value={currentPassword}
             onChange={(e) => setCurrentPassword(e.target.value)}
             className="h-9.5 rounded-xl bg-secondary"
+            {...form.field("currentPassword")}
           />
-        </div>
-        <div className="space-y-1.5">
-          <Label className="text-xs">{t("settings.accountNewPw")}</Label>
+          <FieldError {...form.error("currentPassword")} />
+        </Field>
+        <Field {...form.group("newPassword")} className="gap-1.5">
+          <FieldLabel htmlFor="new-password" className="text-xs">{t("settings.accountNewPw")}</FieldLabel>
           <Input
             type="password"
-            required
-            minLength={6}
-            value={newPassword}
-            onChange={(e) => setNewPassword(e.target.value)}
+            id="new-password"
+            value={nextPassword}
+            onChange={(e) => setNextPassword(e.target.value)}
             className="h-9.5 rounded-xl bg-secondary"
+            {...form.field("newPassword")}
           />
-        </div>
+          <FieldError {...form.error("newPassword")} />
+        </Field>
         <Button type="submit" size="sm" className="rounded-xl px-4">
           {t("settings.accountUpdatePw")}
         </Button>

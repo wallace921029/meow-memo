@@ -30,6 +30,12 @@ import type {
   UserBrief,
 } from "@/types/api";
 import { PRIORITY_META, getListDotClass, getListDotStyle } from "./todo-meta";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { requiredText } from "@/lib/validation";
+
+const schema = z.object({ title: requiredText(255) });
 
 interface TodoEditorProps {
   page?: boolean;
@@ -105,6 +111,8 @@ export function TodoEditor({
     : 0;
   const totalSubCount = todo ? subtasks.length : draftSubtasks.length;
 
+  const form = useValidation(schema, { title });
+
   async function handleAddSubtask() {
     const trimmed = newSubtaskTitle.trim();
     if (!trimmed) return;
@@ -156,8 +164,8 @@ export function TodoEditor({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (isReadOnly || saving || attachments.progress !== null || !title.trim()) return;
-    const form = event.currentTarget;
+    if (isReadOnly || saving || attachments.progress !== null || !form.validate()) return;
+    const element = event.currentTarget;
     const parsedTags = tags
       .split(/[,，]/)
       .map((tag) => tag.trim())
@@ -197,7 +205,7 @@ export function TodoEditor({
         await attachments.saveDrafts(res.data.id);
         toast.add({ title: t("todos.createdToast"), type: "success" });
       }
-      if (form.isConnected) onSaved();
+      if (element.isConnected) onSaved();
     } catch (err) {
       toast.add({ title: getApiError(err, t("todos.saveFailed")), type: "error" });
     } finally {
@@ -207,7 +215,7 @@ export function TodoEditor({
 
   const headerTitle = t(todo ? "todos.editDialogTitle" : "todos.createDialogTitle");
   const saveButton = isReadOnly ? null : (
-    <Button type="submit" className="rounded-xl px-4" disabled={saving || attachments.progress !== null || !title.trim()}>
+    <Button type="submit" className="rounded-xl px-4" disabled={saving || attachments.progress !== null}>
       {saving ? t("common.saving") : t("common.save")}
     </Button>
   );
@@ -215,7 +223,7 @@ export function TodoEditor({
   const Body = page ? "div" : DialogBody;
 
   return (
-    <form onSubmit={handleSubmit} className={page ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-col gap-4"}>
+    <form noValidate onSubmit={handleSubmit} className={page ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-col gap-4"}>
       {page ? (
         <header className="relative flex h-13 shrink-0 items-center justify-center border-b border-border/60">
           <button
@@ -246,10 +254,10 @@ export function TodoEditor({
       >
         <div className="mx-auto max-w-xl space-y-4">
           {/* Title + Optional Completion Toggle */}
-          <div className="space-y-2">
-            <Label htmlFor="todo-title" className="md:text-xs">
+          <Field {...form.group("title")}>
+            <FieldLabel htmlFor="todo-title" className="md:text-xs">
               {t("todos.titleLabel")}
-            </Label>
+            </FieldLabel>
             <div className="flex items-center gap-2.5">
               {todo && (
                 <button
@@ -267,7 +275,6 @@ export function TodoEditor({
               )}
               <Input
                 id="todo-title"
-                required
                 autoFocus={!page}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
@@ -275,9 +282,11 @@ export function TodoEditor({
                 className={`h-11 rounded-xl bg-card md:h-9.5 md:bg-secondary ${
                   isCompleted ? "line-through opacity-65" : ""
                 }`}
+                {...form.field("title")}
               />
             </div>
-          </div>
+            <FieldError {...form.error("title")} />
+          </Field>
 
           {/* Description */}
           <div className="space-y-2">
@@ -549,6 +558,7 @@ export function TodoEditor({
               <div className="flex items-center gap-1.5">
                 <Input
                   value={newSubtaskTitle}
+                  maxLength={255}
                   onChange={(e) => setNewSubtaskTitle(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {

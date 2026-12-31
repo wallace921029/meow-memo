@@ -8,8 +8,13 @@ import { AccountSummary } from "@/components/settings/account-summary";
 import { Button } from "@/components/ui/button";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { toast } from "@/components/ui/toast";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { optionalText } from "@/lib/validation";
+
+const schema = z.object({ nickname: optionalText(32) });
 
 interface ProfileSettingsProps {
   user: User;
@@ -25,6 +30,10 @@ export function ProfileSettings({ user, onFinish }: ProfileSettingsProps) {
   const name = nickname.trim() || null;
   const changed = name !== user.nickname || avatar !== user.avatar;
 
+  const form = useValidation(schema, { nickname });
+
+  const nicknameField = form.field("nickname");
+
   function cancel() {
     if (onFinish) return onFinish();
     setNickname(user.nickname ?? "");
@@ -33,12 +42,12 @@ export function ProfileSettings({ user, onFinish }: ProfileSettingsProps) {
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!changed || saving) return;
-    const form = event.currentTarget;
+    if (!changed || saving || !form.validate()) return;
+    const element = event.currentTarget;
     setSaving(true);
     try {
       await updateProfile({ nickname: name, avatar });
-      if (!form.isConnected) return;
+      if (!element.isConnected) return;
       setNickname(name ?? "");
       onFinish?.();
       toast.add({ title: t("settings.profileSaved"), type: "success" });
@@ -50,13 +59,13 @@ export function ProfileSettings({ user, onFinish }: ProfileSettingsProps) {
   }
 
   return (
-    <form onSubmit={save} className="@container space-y-4 sm:space-y-7">
+    <form noValidate onSubmit={save} className="@container space-y-4 sm:space-y-7">
       <div className="rounded-2xl border border-primary/10 bg-linear-to-r from-primary/10 to-card/70 px-4 py-4 sm:px-5">
         <AccountSummary user={{ ...user, avatar, nickname: name }} />
       </div>
 
-      <div className="max-w-md space-y-2.5">
-        <Label htmlFor="nickname">{t("settings.nickname")}</Label>
+      <Field {...form.group("nickname")} className="max-w-md gap-2.5">
+        <FieldLabel htmlFor="nickname">{t("settings.nickname")}</FieldLabel>
         <div className="relative">
           <Input
             id="nickname"
@@ -66,15 +75,17 @@ export function ProfileSettings({ user, onFinish }: ProfileSettingsProps) {
             placeholder={user.username}
             maxLength={32}
             disabled={saving}
-            aria-describedby="nickname-hint"
             className="h-10 rounded-xl bg-card/60 pr-14"
+            {...nicknameField}
+            aria-describedby={nicknameField["aria-describedby"] ?? "nickname-hint"}
           />
           <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs tabular-nums text-muted-foreground">
             {nickname.length}/32
           </span>
         </div>
+        <FieldError {...form.error("nickname")} />
         <p id="nickname-hint" className="text-xs text-muted-foreground">{t("settings.nicknameHint")}</p>
-      </div>
+      </Field>
 
       <fieldset disabled={saving} className="min-w-0">
         <legend className="mb-3 text-sm font-medium">{t("settings.avatar")}</legend>

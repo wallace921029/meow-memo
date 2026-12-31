@@ -5,12 +5,16 @@ import { Button } from "@/components/ui/button";
 import { DialogBody, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { DEFAULT_SHORT_DAYS, MemoryExpiry } from "./memory-expiry";
+import { DEFAULT_SHORT_DAYS, MAX_TTL_DAYS, MemoryExpiry, TTL_NEVER } from "./memory-expiry";
 import { LinkedNotePicker } from "./linked-note-picker";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { api, getApiError } from "@/lib/api";
 import type { Memory, MemoryTier } from "@/types/api";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { numberText, optionalText, requiredText } from "@/lib/validation";
 
 interface MemoryEditorProps {
   page?: boolean;
@@ -19,6 +23,12 @@ interface MemoryEditorProps {
   onCancel: () => void;
   onSaved: () => void;
 }
+
+const schema = z.object({
+  summary: optionalText(255),
+  content: requiredText(),
+  ttlDays: numberText(1, MAX_TTL_DAYS).nullable(),
+});
 
 const tierLabels = {
   short: "memories.tierShortLabel",
@@ -37,11 +47,16 @@ export function MemoryEditor({ page, memory, defaultTier, onCancel, onSaved }: M
   const [linkedNoteId, setLinkedNoteId] = useState(memory?.linked_note_id ?? "");
   const [saving, setSaving] = useState(false);
 
+  const form = useValidation(schema, {
+    summary,
+    content,
+    ttlDays: ttlDays === TTL_NEVER ? null : ttlDays,
+  });
+
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving || !content.trim()) return;
-    const form = event.currentTarget;
-    if (ttlDays !== null && ttlDays.trim() === "") return;
+    if (saving || !form.validate()) return;
+    const element = event.currentTarget;
     const payload = {
       tier: memory?.tier === tier ? undefined : tier,
       summary: summary.trim() || null,
@@ -49,7 +64,7 @@ export function MemoryEditor({ page, memory, defaultTier, onCancel, onSaved }: M
       importance,
       tags: tags.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean),
       linked_note_id: (memory?.linked_note_id ?? "") === linkedNoteId ? undefined : linkedNoteId || null,
-      ttl_days: ttlDays !== null ? Number(ttlDays)
+      ttl_days: ttlDays === TTL_NEVER ? 0 : ttlDays !== null ? Number(ttlDays)
         : tier === "short" && memory?.tier !== tier ? DEFAULT_SHORT_DAYS : undefined,
     };
     setSaving(true);
@@ -57,7 +72,7 @@ export function MemoryEditor({ page, memory, defaultTier, onCancel, onSaved }: M
       if (memory) await api.patch(`/memories/${memory.id}`, payload);
       else await api.post("/memories", payload);
       toast.add({ title: t(memory ? "memories.updatedToast" : "memories.createdToast"), type: "success" });
-      if (form.isConnected) onSaved();
+      if (element.isConnected) onSaved();
     } catch (err) {
       toast.add({ title: getApiError(err, t("memories.saveFailed")), type: "error" });
     } finally {
@@ -67,34 +82,37 @@ export function MemoryEditor({ page, memory, defaultTier, onCancel, onSaved }: M
 
   const title = t(memory ? "memories.editDialogTitle" : "memories.createDialogTitle");
   const saveButton = (
-    <Button type="submit" className="rounded-xl px-4" disabled={saving || !content.trim()}>
+    <Button type="submit" className="rounded-xl px-4" disabled={saving}>
       {saving ? t("common.saving") : t("common.save")}
     </Button>
   );
   const writing = (
     <div className="space-y-4">
-      <div className="space-y-2">
-        <Label htmlFor="memory-summary" className="md:text-xs">{t("memories.summaryLabel")}</Label>
+      <Field {...form.group("summary")}>
+        <FieldLabel htmlFor="memory-summary" className="md:text-xs">{t("memories.summaryLabel")}</FieldLabel>
         <Input
           id="memory-summary"
           value={summary}
           onChange={(event) => setSummary(event.target.value)}
           placeholder={t("memories.summaryPlaceholder")}
           className="h-11 rounded-xl bg-card md:h-9.5 md:bg-secondary"
+          {...form.field("summary")}
         />
-      </div>
-      <div className="space-y-2">
-        <Label htmlFor="memory-content" className="md:text-xs">{t("memories.contentLabel")}</Label>
+        <FieldError {...form.error("summary")} />
+      </Field>
+      <Field {...form.group("content")}>
+        <FieldLabel htmlFor="memory-content" className="md:text-xs">{t("memories.contentLabel")}</FieldLabel>
         <Textarea
           id="memory-content"
           rows={4}
-          required
           value={content}
           onChange={(event) => setContent(event.target.value)}
           placeholder={t("memories.contentPlaceholder")}
           className="min-h-36 rounded-xl bg-card leading-relaxed max-md:resize-none md:min-h-20 md:bg-secondary"
+          {...form.field("content")}
         />
-      </div>
+        <FieldError {...form.error("content")} />
+      </Field>
     </div>
   );
 
@@ -119,7 +137,9 @@ export function MemoryEditor({ page, memory, defaultTier, onCancel, onSaved }: M
             </button>
           ))}
         </div>
-        <MemoryExpiry key={tier} tier={tier} memory={memory} days={ttlDays} onChange={setTtlDays} />
+        <MemoryExpiry key={tier} tier={tier} memory={memory} days={ttlDays} onChange={setTtlDays}
+          group={form.group("ttlDays")} field={form.field("ttlDays")} error={form.error("ttlDays")}
+          onConfirm={() => form.validate("ttlDays")} />
       </fieldset>
       <fieldset className="min-w-0">
         <legend className="mb-2 text-sm font-medium md:text-xs">{t("memories.importanceLabel")}</legend>
@@ -143,7 +163,7 @@ export function MemoryEditor({ page, memory, defaultTier, onCancel, onSaved }: M
   const Body = page ? "div" : DialogBody;
 
   return (
-    <form onSubmit={save} className={page ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-col gap-4"}>
+    <form noValidate onSubmit={save} className={page ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-col gap-4"}>
       {page ? (
         <header className="relative flex h-13 shrink-0 items-center justify-center border-b border-border/60">
           <button

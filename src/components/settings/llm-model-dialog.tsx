@@ -37,6 +37,10 @@ import type {
 import { BAILIAN_REGIONS, LLM_PROVIDER_IDS, LLM_PROVIDERS } from "./llm-providers";
 import { ModelPicker } from "./model-picker";
 import { WebSearchBadge } from "./web-search-badge";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { httpUrl, numberText, optionalText, requiredText } from "@/lib/validation";
 
 const FIELD = "h-9.5 w-full rounded-xl bg-secondary";
 /** 128K for 128000 and for 131072. */
@@ -140,25 +144,49 @@ function LlmModelForm({
       ? saved.detected_context_length
       : null;
 
+  const sampling = !preset?.fixedSampling;
+  const optional = { optional: true };
+  const form = useValidation(
+    z.object({
+      customUrl: provider === "custom" ? httpUrl : z.string(),
+      apiKey: provider === "custom" || keepsKey ? optionalText(512) : requiredText(512),
+      model: requiredText(255),
+      temperature: sampling ? numberText(0, 2, { optional: true, decimal: true }) : z.string(),
+      topP: sampling ? numberText(0, 1, { optional: true, decimal: true }) : z.string(),
+      maxTokens: numberText(128, 128_000, optional),
+      timeoutSeconds: numberText(10, 600, optional),
+      contextLength: numberText(2000, 10_000_000, optional),
+    }),
+    {
+      customUrl,
+      apiKey,
+      model,
+      temperature,
+      topP,
+      maxTokens,
+      timeoutSeconds,
+      contextLength,
+    },
+  );
+  const validate = () => {
+    if (form.validate()) return true;
+    if (!form.valid("temperature", "topP", "maxTokens", "timeoutSeconds", "contextLength")) {
+      setAdvancedOpen(true);
+    }
+    return false;
+  };
+
   const handleProviderChange = (next: LlmProvider) => {
     if (next === provider) return;
     setProvider(next);
     setTestResult(null);
     setModel("");
     setContextLength("");
+    form.reset();
   };
 
   const buildPayload = () => {
-    const parseNum = (v: string) => {
-      const trimmed = v.trim();
-      if (!trimmed) return null;
-      const n = Number(trimmed);
-      return Number.isFinite(n) ? n : null;
-    };
-    const parseIntVal = (v: string) => {
-      const n = parseNum(v);
-      return n === null ? null : Math.round(n);
-    };
+    const parseNum = (v: string) => (v.trim() ? Number(v) : null);
     return {
       provider,
       base_url: baseUrl || null,
@@ -166,14 +194,14 @@ function LlmModelForm({
       model: model.trim(),
       temperature: preset?.fixedSampling ? null : parseNum(temperature),
       top_p: preset?.fixedSampling ? null : parseNum(topP),
-      max_tokens: parseIntVal(maxTokens),
-      timeout_seconds: parseIntVal(timeoutSeconds),
-      context_length: parseIntVal(contextLength),
+      max_tokens: parseNum(maxTokens),
+      timeout_seconds: parseNum(timeoutSeconds),
+      context_length: parseNum(contextLength),
     };
   };
 
   const handleTest = async () => {
-    if (!model.trim()) return;
+    if (!validate()) return;
     setBusy("test");
     setTestResult(null);
     try {
@@ -201,7 +229,7 @@ function LlmModelForm({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!model.trim()) return;
+    if (!validate()) return;
     setBusy("save");
     try {
       if (saved) {
@@ -280,21 +308,22 @@ function LlmModelForm({
         )}
 
         {provider === "custom" && (
-          <div className="space-y-1.5">
-            <Label className="text-xs">{t("llm.baseUrl")}</Label>
+          <Field {...form.group("customUrl")} className="gap-1.5">
+            <FieldLabel className="text-xs">{t("llm.baseUrl")}</FieldLabel>
             <Input
               className={FIELD}
               placeholder={t("llm.baseUrlPlaceholder")}
               value={customUrl}
               onChange={(e) => setCustomUrl(e.target.value)}
-              required
+              {...form.field("customUrl")}
             />
-          </div>
+            <FieldError {...form.error("customUrl")} />
+          </Field>
         )}
 
-        <div className="space-y-1.5">
+        <Field {...form.group("apiKey")} className="gap-1.5">
           <div className="flex items-center justify-between gap-2">
-            <Label className="text-xs">{t("llm.apiKey")}</Label>
+            <FieldLabel className="text-xs">{t("llm.apiKey")}</FieldLabel>
             {preset && (
               <a
                 href={preset.keysUrl}
@@ -319,9 +348,10 @@ function LlmModelForm({
             }
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
-            required={!keepsKey && provider !== "custom"}
+            {...form.field("apiKey")}
           />
-        </div>
+          <FieldError {...form.error("apiKey")} />
+        </Field>
 
         <ModelPicker
           source={provider === "bailian" ? region : provider}
@@ -339,6 +369,9 @@ function LlmModelForm({
             provider === "openrouter" ||
             Boolean(provider === "custom" ? customUrl.trim() : apiKey.trim() || keepsKey)
           }
+          field={form.field("model")}
+          group={form.group("model")}
+          error={form.error("model")}
           value={model}
           onChange={setModel}
           onPick={(id) => {
@@ -368,69 +401,62 @@ function LlmModelForm({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {!preset?.fixedSampling && (
                   <>
-                    <div className="space-y-1">
-                      <Label className="text-[11.5px]">{t("llm.temperature")}</Label>
+                    <Field {...form.group("temperature")} className="gap-1">
+                      <FieldLabel className="text-[11.5px]">{t("llm.temperature")}</FieldLabel>
                       <Input
-                        type="number"
-                        step="0.1"
-                        min="0"
-                        max="2"
+                        inputMode="decimal"
                         className={FIELD}
                         placeholder={preset?.ownDefaults ? "0–2" : t("llm.temperaturePlaceholder")}
                         value={temperature}
                         onChange={(e) => setTemperature(e.target.value)}
+                        {...form.field("temperature")}
                       />
-                    </div>
-                    <div className="space-y-1">
-                      <Label className="text-[11.5px]">{t("llm.topP")}</Label>
+                      <FieldError {...form.error("temperature")} />
+                    </Field>
+                    <Field {...form.group("topP")} className="gap-1">
+                      <FieldLabel className="text-[11.5px]">{t("llm.topP")}</FieldLabel>
                       <Input
-                        type="number"
-                        step="0.05"
-                        min="0"
-                        max="1"
+                        inputMode="decimal"
                         className={FIELD}
                         placeholder={t("llm.topPPlaceholder")}
                         value={topP}
                         onChange={(e) => setTopP(e.target.value)}
+                        {...form.field("topP")}
                       />
-                    </div>
+                      <FieldError {...form.error("topP")} />
+                    </Field>
                   </>
                 )}
-                <div className="space-y-1">
-                  <Label className="text-[11.5px]">{t("llm.maxTokens")}</Label>
+                <Field {...form.group("maxTokens")} className="gap-1">
+                  <FieldLabel className="text-[11.5px]">{t("llm.maxTokens")}</FieldLabel>
                   <Input
-                    type="number"
-                    step="256"
-                    min="128"
-                    max="128000"
+                    inputMode="numeric"
                     className={FIELD}
                     placeholder={
                       preset?.ownDefaults ? t("llm.providerDefault") : t("llm.maxTokensPlaceholder")
                     }
                     value={maxTokens}
                     onChange={(e) => setMaxTokens(e.target.value)}
+                    {...form.field("maxTokens")}
                   />
-                </div>
-                <div className="space-y-1">
-                  <Label className="text-[11.5px]">{t("llm.timeoutSeconds")}</Label>
+                  <FieldError {...form.error("maxTokens")} />
+                </Field>
+                <Field {...form.group("timeoutSeconds")} className="gap-1">
+                  <FieldLabel className="text-[11.5px]">{t("llm.timeoutSeconds")}</FieldLabel>
                   <Input
-                    type="number"
-                    step="10"
-                    min="10"
-                    max="600"
+                    inputMode="numeric"
                     className={FIELD}
                     placeholder={t("llm.timeoutSecondsPlaceholder")}
                     value={timeoutSeconds}
                     onChange={(e) => setTimeoutSeconds(e.target.value)}
+                    {...form.field("timeoutSeconds")}
                   />
-                </div>
-                <div className="space-y-1 sm:col-span-2">
-                  <Label className="text-[11.5px]">{t("llm.contextLength")}</Label>
+                  <FieldError {...form.error("timeoutSeconds")} />
+                </Field>
+                <Field {...form.group("contextLength")} className="gap-1 sm:col-span-2">
+                  <FieldLabel className="text-[11.5px]">{t("llm.contextLength")}</FieldLabel>
                   <Input
-                    type="number"
-                    step="1"
-                    min="2000"
-                    max="10000000"
+                    inputMode="numeric"
                     className={FIELD}
                     placeholder={
                       detectedContext
@@ -439,11 +465,13 @@ function LlmModelForm({
                     }
                     value={contextLength}
                     onChange={(e) => setContextLength(e.target.value)}
+                    {...form.field("contextLength")}
                   />
+                  <FieldError {...form.error("contextLength")} />
                   <p className="text-[11px] leading-4 text-muted-foreground">
                     {t(provider === "custom" ? "llm.contextLengthLocalHint" : "llm.contextLengthHint")}
                   </p>
-                </div>
+                </Field>
               </div>
             </div>
           )}
@@ -472,12 +500,12 @@ function LlmModelForm({
           type="button"
           variant="outline"
           className="rounded-xl sm:mr-auto"
-          disabled={busy !== null || !model.trim()}
+          disabled={busy !== null}
           onClick={() => void handleTest()}
         >
           {busy === "test" ? t("llm.testing") : t("llm.test")}
         </Button>
-        <Button type="submit" className="rounded-xl" disabled={busy !== null || !model.trim()}>
+        <Button type="submit" className="rounded-xl" disabled={busy !== null}>
           {t("common.save")}
         </Button>
       </ResponsiveModalFooter>

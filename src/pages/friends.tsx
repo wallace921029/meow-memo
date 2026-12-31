@@ -31,9 +31,16 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { MeowEmptyCat } from "@/components/ui/meow-logo";
 import { toast } from "@/components/ui/toast";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { optionalText, requiredText } from "@/lib/validation";
+
+const searchSchema = z.object({ query: requiredText() });
+const messageSchema = z.object({ message: optionalText(200) });
+const remarkSchema = z.object({ remark: optionalText(64) });
 
 function notifyFriendsUpdated() {
   window.dispatchEvent(new Event("meow:friends-updated"));
@@ -64,6 +71,10 @@ export default function FriendsPage() {
 
   // Unfriend Confirm
   const [removeTarget, setRemoveTarget] = useState<FriendItem | null>(null);
+
+  const searchForm = useValidation(searchSchema, { query: searchQuery });
+  const messageForm = useValidation(messageSchema, { message: requestMessage });
+  const remarkForm = useValidation(remarkSchema, { remark: remarkValue });
 
   const loadAll = useCallback(async (signal?: AbortSignal) => {
     if (!signal) setLoading(true);
@@ -100,7 +111,7 @@ export default function FriendsPage() {
   async function handleSearch(e: React.FormEvent) {
     e.preventDefault();
     const q = searchQuery.trim();
-    if (!q || searching) return;
+    if (searching || !searchForm.validate()) return;
     setSearching(true);
     setSearchedOnce(true);
     try {
@@ -115,7 +126,7 @@ export default function FriendsPage() {
   }
 
   async function handleSendRequest(targetUserId: string) {
-    if (sendingRequest) return;
+    if (sendingRequest || !messageForm.validate()) return;
     setSendingRequest(true);
     try {
       const res = await api.post<FriendRequest>("/friends/requests", {
@@ -183,7 +194,7 @@ export default function FriendsPage() {
 
   async function handleSaveRemark(e: React.FormEvent) {
     e.preventDefault();
-    if (!remarkTarget || savingRemark) return;
+    if (!remarkTarget || savingRemark || !remarkForm.validate()) return;
     setSavingRemark(true);
     try {
       const res = await api.patch<FriendItem>(
@@ -254,20 +265,24 @@ export default function FriendsPage() {
             </div>
             <p className="mb-3 text-xs text-muted-foreground">{t("friends.addSectionHint")}</p>
 
-            <form onSubmit={(e) => void handleSearch(e)} className="flex items-center gap-2">
-              <div className="relative flex-1">
-                <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder={t("friends.searchPlaceholder")}
-                  className="h-9.5 rounded-xl bg-secondary/70 pl-9 text-xs sm:text-sm"
-                />
-              </div>
+            <form noValidate onSubmit={(e) => void handleSearch(e)} className="flex items-start gap-2">
+              <Field {...searchForm.group("query")} className="flex-1 gap-1.5">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder={t("friends.searchPlaceholder")}
+                    className="h-9.5 rounded-xl bg-secondary/70 pl-9 text-xs sm:text-sm"
+                    {...searchForm.field("query")}
+                  />
+                </div>
+                <FieldError {...searchForm.error("query")} />
+              </Field>
               <Button
                 type="submit"
                 size="sm"
-                disabled={searching || !searchQuery.trim()}
+                disabled={searching}
                 className="h-9.5 shrink-0 rounded-xl px-4 text-xs"
               >
                 {searching ? t("shell.searching") : t("friends.searchBtn")}
@@ -329,13 +344,17 @@ export default function FriendsPage() {
 
                     {searchResult.relation === "none" && (
                       <div className="flex flex-col gap-2 sm:flex-row">
-                        <Input
-                          value={requestMessage}
-                          onChange={(e) => setRequestMessage(e.target.value)}
-                          maxLength={200}
-                          placeholder={t("friends.messagePlaceholder")}
-                          className="h-9 flex-1 rounded-xl bg-secondary/70 text-xs"
-                        />
+                        <Field {...messageForm.group("message")} className="flex-1 gap-1.5">
+                          <Input
+                            value={requestMessage}
+                            onChange={(e) => setRequestMessage(e.target.value)}
+                            maxLength={200}
+                            placeholder={t("friends.messagePlaceholder")}
+                            className="h-9 rounded-xl bg-secondary/70 text-xs"
+                            {...messageForm.field("message")}
+                          />
+                          <FieldError {...messageForm.error("message")} />
+                        </Field>
                         <Button
                           type="button"
                           size="sm"
@@ -615,20 +634,24 @@ export default function FriendsPage() {
               })}
             </DialogDescription>
           </DialogHeader>
-          <form onSubmit={(e) => void handleSaveRemark(e)} className="flex min-h-0 flex-col gap-4">
-            <DialogBody className="space-y-1.5">
-              <Label htmlFor="friend-remark" className="text-xs">
-                {t("friends.remarkLabel")}
-              </Label>
-              <Input
-                id="friend-remark"
-                autoFocus
-                maxLength={64}
-                value={remarkValue}
-                onChange={(e) => setRemarkValue(e.target.value)}
-                placeholder={t("friends.remarkPlaceholder")}
-                className="h-9.5 rounded-xl bg-secondary text-sm"
-              />
+          <form noValidate onSubmit={(e) => void handleSaveRemark(e)} className="flex min-h-0 flex-col gap-4">
+            <DialogBody>
+              <Field {...remarkForm.group("remark")} className="gap-1.5">
+                <FieldLabel htmlFor="friend-remark" className="text-xs">
+                  {t("friends.remarkLabel")}
+                </FieldLabel>
+                <Input
+                  id="friend-remark"
+                  autoFocus
+                  maxLength={64}
+                  value={remarkValue}
+                  onChange={(e) => setRemarkValue(e.target.value)}
+                  placeholder={t("friends.remarkPlaceholder")}
+                  className="h-9.5 rounded-xl bg-secondary text-sm"
+                  {...remarkForm.field("remark")}
+                />
+                <FieldError {...remarkForm.error("remark")} />
+              </Field>
             </DialogBody>
             <DialogFooter>
               <Button

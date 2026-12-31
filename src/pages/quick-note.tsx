@@ -5,6 +5,12 @@ import { Button } from "@/components/ui/button";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { api, getApiError } from "@/lib/api";
 import { deriveTitleFromContent, parseFrontmatter } from "@/lib/frontmatter";
+import { FieldError } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { requiredText } from "@/lib/validation";
+
+const schema = z.object({ body: requiredText() });
 
 // A shortcut URL may be opened repeatedly or by a link preview. Only submit writes a note.
 export default function QuickNotePage() {
@@ -15,9 +21,11 @@ export default function QuickNotePage() {
   const [error, setError] = useState("");
   const changes = useUnsavedChanges(!!body.trim(), () => setBody(""));
 
+  const form = useValidation(schema, { body });
+
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (saving || !body.trim()) return;
+    if (saving || !form.validate()) return;
     setSaving(true);
     try {
       const { data } = await api.post<{ id: string }>("/notes", {
@@ -35,6 +43,7 @@ export default function QuickNotePage() {
 
   return (
     <form
+      noValidate
       className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
       onSubmit={save}
     >
@@ -48,14 +57,12 @@ export default function QuickNotePage() {
           {t("common.cancel")}
         </Button>
         <h1 className="font-semibold">{t("notes.newNote")}</h1>
-        <Button type="submit" disabled={!body.trim() || saving}>
+        <Button type="submit" disabled={saving}>
           {t(saving ? "common.saving" : "common.save")}
         </Button>
       </header>
       {error && (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
+        <FieldError>{error}</FieldError>
       )}
       <textarea
         autoFocus
@@ -64,8 +71,10 @@ export default function QuickNotePage() {
         placeholder={t("install.write")}
         value={body}
         onChange={(e) => setBody(e.target.value)}
-        className="min-h-0 flex-1 resize-none rounded-2xl bg-card/70 p-5 text-base leading-7 outline-none focus:ring-1 focus:ring-primary/40"
+        className="min-h-0 flex-1 resize-none rounded-2xl bg-card/70 p-5 text-base leading-7 outline-none focus:ring-1 focus:ring-primary/40 aria-invalid:ring-2 aria-invalid:ring-destructive/40"
+        {...form.field("body")}
       />
+      <FieldError {...form.error("body")} />
       {changes.dialog}
     </form>
   );

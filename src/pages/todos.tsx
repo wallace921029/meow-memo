@@ -89,6 +89,10 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { requiredText } from "@/lib/validation";
 
 const PAGE_SIZE = 20;
 
@@ -105,6 +109,9 @@ function getPaginationPages(current: number, totalPages: number): Array<number |
   pages.push(totalPages);
   return pages;
 }
+
+const listSchema = z.object({ name: requiredText(120) });
+const quickSchema = z.object({ title: requiredText(255) });
 
 export default function TodosPage() {
   const { t } = useTranslation();
@@ -161,6 +168,8 @@ export default function TodosPage() {
   const [listDialogOpen, setListDialogOpen] = useState(false);
   const [editingList, setEditingList] = useState<TodoList | null>(null);
   const [listNameInput, setListNameInput] = useState("");
+  const listForm = useValidation(listSchema, { name: listNameInput });
+  const quickForm = useValidation(quickSchema, { title: quickTitle });
   const [listColorInput, setListColorInput] = useState<string>("violet");
   const [listFriends, setListFriends] = useState<FriendItem[]>([]);
   const [selectedCollabFriendIds, setSelectedCollabFriendIds] = useState<string[]>([]);
@@ -405,7 +414,7 @@ export default function TodosPage() {
   async function handleQuickAdd(e: FormEvent) {
     e.preventDefault();
     const trimmed = quickTitle.trim();
-    if (!trimmed || quickAdding) return;
+    if (quickAdding || !quickForm.validate()) return;
     setQuickAdding(true);
     try {
       const effectiveDue = quickDue || (!selectedListId && activeView === "today" ? todayStr : null);
@@ -480,6 +489,7 @@ export default function TodosPage() {
     setListNameInput("");
     setListColorInput("violet");
     setSelectedCollabFriendIds([]);
+    listForm.reset();
     setListDialogOpen(true);
     api
       .get<FriendItem[]>("/friends")
@@ -492,12 +502,13 @@ export default function TodosPage() {
     setListNameInput(lst.name);
     setListColorInput(lst.color || "violet");
     setSelectedCollabFriendIds([]);
+    listForm.reset();
     setListDialogOpen(true);
   }
 
   async function handleSaveList() {
+    if (!listForm.validate()) return;
     const name = listNameInput.trim();
-    if (!name) return;
     try {
       if (editingList) {
         await api.patch(`/todo-lists/${editingList.id}`, { name, color: listColorInput });
@@ -1087,8 +1098,9 @@ export default function TodosPage() {
           {/* Quick-Add Bar (shown in all active editable views) */}
           {(selectedListId || activeView !== "completed") && activeListObj?.my_role !== "viewer" && (
             <form
+              noValidate
               onSubmit={handleQuickAdd}
-              className="glass-card flex flex-wrap items-center gap-2 rounded-2xl p-2 pl-3.5 transition-colors focus-within:border-primary/50"
+              className="glass-card flex flex-wrap items-center gap-2 rounded-2xl p-2 pl-3.5 transition-colors focus-within:border-primary/50 has-aria-invalid:border-destructive"
             >
               <Plus className="size-4 shrink-0 text-primary/80" />
               <input
@@ -1096,6 +1108,7 @@ export default function TodosPage() {
                 onChange={(e) => setQuickTitle(e.target.value)}
                 placeholder={t("todos.quickAddPlaceholder")}
                 className="min-w-0 flex-1 bg-transparent py-1.5 text-sm text-foreground outline-none placeholder:text-muted-foreground/70"
+                {...quickForm.field("title")}
               />
               <div className="flex shrink-0 items-center gap-1">
                 <SimpleTooltip content={t("todos.dueToday")}>
@@ -1131,12 +1144,13 @@ export default function TodosPage() {
                 <Button
                   type="submit"
                   size="xs"
-                  disabled={quickAdding || !quickTitle.trim()}
+                  disabled={quickAdding}
                   className="h-7 rounded-lg px-2.5 text-xs"
                 >
                   {t("todos.quickAddButton")}
                 </Button>
               </div>
+              <FieldError {...quickForm.error("title")} className="w-full pb-1 text-xs" />
             </form>
           )}
 
@@ -1838,10 +1852,10 @@ export default function TodosPage() {
           </ResponsiveModalTitle>
         </ResponsiveModalHeader>
         <ResponsiveModalBody className="space-y-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="todo-list-name" className="text-xs">
+            <Field {...listForm.group("name")} className="gap-1.5">
+              <FieldLabel htmlFor="todo-list-name" className="text-xs">
                 {t("todos.listNameLabel")}
-              </Label>
+              </FieldLabel>
               <Input
                 id="todo-list-name"
                 autoFocus
@@ -1855,8 +1869,10 @@ export default function TodosPage() {
                 }}
                 placeholder={t("todos.listNamePlaceholder")}
                 className="h-9.5 rounded-xl bg-secondary"
+                {...listForm.field("name")}
               />
-            </div>
+              <FieldError {...listForm.error("name")} />
+            </Field>
 
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
@@ -1958,7 +1974,6 @@ export default function TodosPage() {
           </Button>
           <Button
             className="rounded-xl"
-            disabled={!listNameInput.trim()}
             onClick={() => void handleSaveList()}
           >
             {t("common.save")}

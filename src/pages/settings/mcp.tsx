@@ -19,6 +19,7 @@ import {
   Users,
   type LucideIcon,
 } from "lucide-react";
+import i18n from "@/i18n";
 import { api, getApiError } from "@/lib/api";
 import { SPRING_GENTLE } from "@/lib/motion";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -40,6 +41,16 @@ import {
 import { useCopyText } from "@/hooks/use-copy-text";
 import type { McpApiKey, McpApiKeyCreated, McpScope } from "@/types/api";
 import { useSettingsData } from "./use-settings-data";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { numberText, requiredText } from "@/lib/validation";
+
+const keySchema = z.object({
+  name: requiredText(120),
+  scopes: z.array(z.string()).min(1, { error: () => i18n.t("validation.scopes") }),
+  expiry: numberText(1, 3650, { optional: true }),
+});
 
 interface ScopeItem {
   value: McpScope;
@@ -198,8 +209,14 @@ export default function McpPage() {
 
   const loadKeys = useSettingsData<McpApiKey[]>("/mcp-keys", setMcpKeys);
 
+  const form = useValidation(keySchema, {
+    name: newKeyName,
+    scopes: newKeyScopes,
+    expiry: newKeyExpiry,
+  });
+
   const handleCreateKey = async () => {
-    if (!newKeyName.trim() || newKeyScopes.length === 0) return;
+    if (!form.validate()) return;
     try {
       const res = await api.post<McpApiKeyCreated>("/mcp-keys", {
         name: newKeyName.trim(),
@@ -269,7 +286,10 @@ export default function McpPage() {
           <Button
             size="sm"
             className="self-start rounded-xl sm:self-auto"
-            onClick={() => setKeyDialogOpen(true)}
+            onClick={() => {
+              form.reset();
+              setKeyDialogOpen(true);
+            }}
           >
             <Plus className="size-3.5" />
             {t("settings.mcpIssueKey")}
@@ -473,15 +493,18 @@ export default function McpPage() {
           <ResponsiveModalDescription>{t("settings.mcpDialogDesc")}</ResponsiveModalDescription>
         </ResponsiveModalHeader>
         <ResponsiveModalBody className="space-y-4">
-            <div className="space-y-1.5">
-              <Label className="text-xs">{t("settings.mcpNameLabel")}</Label>
+            <Field {...form.group("name")} className="gap-1.5">
+              <FieldLabel htmlFor="mcp-key-name" className="text-xs">{t("settings.mcpNameLabel")}</FieldLabel>
               <Input
+                id="mcp-key-name"
                 value={newKeyName}
                 onChange={(e) => setNewKeyName(e.target.value)}
                 placeholder={t("settings.mcpNamePlaceholder")}
                 className="h-9.5 rounded-xl bg-secondary"
+                {...form.field("name")}
               />
-            </div>
+              <FieldError {...form.error("name")} />
+            </Field>
 
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -526,7 +549,14 @@ export default function McpPage() {
                 </div>
               </div>
 
-              <div className="space-y-3.5">
+              <FieldError {...form.error("scopes")} />
+              <div
+                role="group"
+                tabIndex={-1}
+                aria-label={t("settings.mcpScopesLabel")}
+                className="space-y-3.5 outline-none"
+                {...form.field("scopes")}
+              >
                 {scopeSections.map((section) => (
                   <div key={section.title} className="space-y-2">
                     <div className="px-0.5 text-[11px] font-semibold tracking-wide text-muted-foreground">
@@ -614,18 +644,19 @@ export default function McpPage() {
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <Label className="text-xs">{t("settings.mcpExpiryLabel")}</Label>
+            <Field {...form.group("expiry")} className="gap-1.5">
+              <FieldLabel htmlFor="mcp-key-expiry" className="text-xs">{t("settings.mcpExpiryLabel")}</FieldLabel>
               <Input
-                type="number"
-                min={1}
-                max={3650}
+                inputMode="numeric"
+                id="mcp-key-expiry"
                 value={newKeyExpiry}
                 onChange={(e) => setNewKeyExpiry(e.target.value)}
                 placeholder={t("settings.mcpExpiryPlaceholder")}
                 className="h-9.5 rounded-xl bg-secondary"
+                {...form.field("expiry")}
               />
-            </div>
+              <FieldError {...form.error("expiry")} />
+            </Field>
         </ResponsiveModalBody>
         <ResponsiveModalFooter>
           <Button variant="outline" className="rounded-xl" onClick={() => setKeyDialogOpen(false)}>
@@ -633,7 +664,6 @@ export default function McpPage() {
           </Button>
           <Button
             className="rounded-xl"
-            disabled={!newKeyName.trim() || newKeyScopes.length === 0}
             onClick={() => void handleCreateKey()}
           >
             {t("settings.mcpCreateSubmit")}

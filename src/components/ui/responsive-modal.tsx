@@ -96,6 +96,7 @@ export function ResponsiveModal({
 export function ResponsiveModalForm({ className, ...props }: ComponentProps<"form">) {
   return (
     <form
+      noValidate
       className={cn("flex min-h-0 flex-1 flex-col overflow-hidden", className)}
       {...props}
     />

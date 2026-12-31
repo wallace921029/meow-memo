@@ -16,6 +16,12 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { toast } from "@/components/ui/toast";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { requiredText } from "@/lib/validation";
+
+const schema = z.object({ title: requiredText(255) });
 
 /** Mount it with the document's id as `key`. */
 export function EditDocumentDialog({
@@ -35,8 +41,11 @@ export function EditDocumentDialog({
   const [baseId, setBaseId] = useState(document.base_id);
   const [saving, setSaving] = useState(false);
 
+  const form = useValidation(schema, { title });
+
   const save = async (event: FormEvent) => {
     event.preventDefault();
+    if (!form.validate()) return;
     setSaving(true);
     try {
       await api.patch(`/knowledge/documents/${document.id}`, {
@@ -55,25 +64,26 @@ export function EditDocumentDialog({
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent className="rounded-2xl sm:max-w-sm">
-        <form onSubmit={(e) => void save(e)} className="flex min-h-0 flex-col gap-4">
+        <form noValidate onSubmit={(e) => void save(e)} className="flex min-h-0 flex-col gap-4">
           <DialogHeader>
             <DialogTitle>{t("knowledge.editDocument")}</DialogTitle>
           </DialogHeader>
           <DialogBody className="space-y-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="knowledge-edit-title" className="text-xs">
+            <Field {...form.group("title")} className="gap-1.5">
+              <FieldLabel htmlFor="knowledge-edit-title" className="text-xs">
                 {t("knowledge.titleLabel")}
-              </Label>
+              </FieldLabel>
               <Input
                 id="knowledge-edit-title"
                 autoFocus
-                required
                 maxLength={255}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 className="h-9.5 rounded-xl bg-secondary"
+                {...form.field("title")}
               />
-            </div>
+              <FieldError {...form.error("title")} />
+            </Field>
             <div className="space-y-1.5">
               <Label htmlFor="knowledge-edit-tags" className="text-xs">
                 {t("knowledge.tagsLabel")}
@@ -102,7 +112,7 @@ export function EditDocumentDialog({
             <Button type="button" variant="outline" className="rounded-xl" onClick={onClose}>
               {t("common.cancel")}
             </Button>
-            <Button type="submit" className="rounded-xl" disabled={saving || !title.trim()}>
+            <Button type="submit" className="rounded-xl" disabled={saving}>
               {t("common.save")}
             </Button>
           </DialogFooter>

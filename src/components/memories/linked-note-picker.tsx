@@ -3,11 +3,12 @@ import { useTranslation } from "react-i18next";
 import { Check, ChevronDown, ChevronRight, FileText, Folder, FolderOpen, Search, Unlink } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { TruncatedText } from "@/components/ui/truncated-tooltip";
+import type { FieldValidation } from "@/hooks/use-validation";
 import { api } from "@/lib/api";
 import type { NoteGroup, NoteSummary } from "@/types/api";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 
 type NoteItem = Pick<NoteSummary, "id" | "group_id" | "title">;
 interface NoteTree {
@@ -15,7 +16,7 @@ interface NoteTree {
   notes: NoteItem[];
 }
 
-interface LinkedNotePickerProps {
+interface LinkedNotePickerProps extends FieldValidation {
   value: string;
   onChange: (id: string) => void;
   label?: string;
@@ -25,7 +26,7 @@ interface LinkedNotePickerProps {
 
 const row = "flex min-h-10 w-full items-center gap-2 rounded-lg px-2 text-left hover:bg-accent focus-visible:bg-accent md:min-h-8";
 
-export function LinkedNotePicker({ value, onChange, label, required }: LinkedNotePickerProps) {
+export function LinkedNotePicker({ value, onChange, label, required, group: groupProps, field, error }: LinkedNotePickerProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -144,8 +145,8 @@ export function LinkedNotePicker({ value, onChange, label, required }: LinkedNot
     });
   const folder = selected && path(selected);
   return (
-    <div className="space-y-2">
-      <Label htmlFor="memory-linked-note" className="md:text-xs">{label ?? t("memories.linkedNoteLabel")}</Label>
+    <Field {...groupProps}>
+      <FieldLabel htmlFor="memory-linked-note" className="md:text-xs">{label ?? t("memories.linkedNoteLabel")}</FieldLabel>
       <Popover open={open} onOpenChange={(next) => {
         setOpen(next);
         if (!next) setQuery("");
@@ -153,7 +154,8 @@ export function LinkedNotePicker({ value, onChange, label, required }: LinkedNot
         <PopoverTrigger
           id="memory-linked-note"
           type="button"
-          className="flex h-11 w-full items-center gap-2 rounded-xl border border-input bg-card px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring md:h-9.5 md:bg-secondary dark:bg-input/30"
+          {...field}
+          className="flex h-11 w-full items-center gap-2 rounded-xl border border-input bg-card px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 md:h-9.5 md:bg-secondary dark:bg-input/30"
         >
           {value && <FileText className="size-4 shrink-0 text-primary" />}
           {folder && (
@@ -225,6 +227,7 @@ export function LinkedNotePicker({ value, onChange, label, required }: LinkedNot
           </div>
         </PopoverContent>
       </Popover>
-    </div>
+      <FieldError {...error} />
+    </Field>
   );
 }

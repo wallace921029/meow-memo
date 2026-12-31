@@ -72,6 +72,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { optionalText, requiredText } from "@/lib/validation";
 
 const PAGE_SIZE = 18;
 
@@ -105,6 +109,8 @@ const TIER_STYLE: Record<MemoryTier, { dotClass: string; textClass: string }> = 
     textClass: "text-[#1f7a54] dark:text-[#76d8ad]",
   },
 };
+
+const promoteSchema = z.object({ summary: optionalText(255), content: requiredText() });
 
 export default function MemoriesPage() {
   const { t } = useTranslation();
@@ -228,6 +234,10 @@ export default function MemoriesPage() {
   const [promoteContent, setPromoteContent] = useState("");
   const [promoteImportance, setPromoteImportance] = useState(4);
   const [promoteTags, setPromoteTags] = useState("");
+  const promoteForm = useValidation(promoteSchema, {
+    summary: promoteSummary,
+    content: promoteContent,
+  });
 
   const buildFilterParams = useCallback(
     (offset: number, limit: number) => {
@@ -373,11 +383,12 @@ export default function MemoriesPage() {
     setPromoteImportance(Math.max(...selected.map((m) => m.importance)));
     const mergedTags = Array.from(new Set(selected.flatMap((m) => m.tags)));
     setPromoteTags(mergedTags.join(", "));
+    promoteForm.reset();
     setPromoteOpen(true);
   };
 
   const handleConfirmPromote = async () => {
-    if (!promoteContent.trim()) return;
+    if (!promoteForm.validate()) return;
     setSubmitting(true);
     try {
       const parsedTags = promoteTags
@@ -1250,25 +1261,31 @@ export default function MemoriesPage() {
                 </div>
               </div>
             </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs">{t("memories.promoteSummaryLabel")}</Label>
+            <Field {...promoteForm.group("summary")} className="gap-1.5">
+              <FieldLabel htmlFor="promote-summary" className="text-xs">{t("memories.promoteSummaryLabel")}</FieldLabel>
               <Input
+                id="promote-summary"
                 value={promoteSummary}
                 onChange={(e) => setPromoteSummary(e.target.value)}
                 placeholder={t("memories.promoteSummaryPlaceholder")}
                 className="h-9.5 rounded-xl bg-secondary"
+                {...promoteForm.field("summary")}
               />
-            </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs">{t("memories.promoteContentLabel")}</Label>
+              <FieldError {...promoteForm.error("summary")} />
+            </Field>
+            <Field {...promoteForm.group("content")} className="gap-1.5">
+              <FieldLabel htmlFor="promote-content" className="text-xs">{t("memories.promoteContentLabel")}</FieldLabel>
               <Textarea
                 rows={5}
+                id="promote-content"
                 value={promoteContent}
                 onChange={(e) => setPromoteContent(e.target.value)}
                 placeholder={t("memories.promoteContentPlaceholder")}
                 className="rounded-xl bg-secondary"
+                {...promoteForm.field("content")}
               />
-            </div>
+              <FieldError {...promoteForm.error("content")} />
+            </Field>
             <div className="space-y-1.5">
               <Label className="text-xs">{t("memories.tagsLabel")}</Label>
               <Input
@@ -1284,7 +1301,7 @@ export default function MemoriesPage() {
           </Button>
           <Button
             className="rounded-xl"
-            disabled={submitting || !promoteContent.trim()}
+            disabled={submitting}
             onClick={() => void handleConfirmPromote()}
           >
             {submitting ? t("memories.promoting") : t("memories.confirmPromote")}

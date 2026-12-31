@@ -35,6 +35,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import i18n from "@/i18n";
 import { api, getApiError } from "@/lib/api";
 import { SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
 import type {
@@ -93,6 +94,10 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { numberText, optionalText, requiredText } from "@/lib/validation";
 
 const ACTIVE_PROJECT_KEY = "meow_memo_active_task_project";
 
@@ -103,6 +108,31 @@ function readSavedProjectId(): string | null {
     return null;
   }
 }
+
+const projectSchema = z.object({
+  name: requiredText(120),
+  stages: z.string(),
+  icon: optionalText(32),
+  key: z.string().trim().regex(/^([A-Z][A-Z0-9]{1,9})?$/i, {
+    error: () => i18n.t("validation.planKey"),
+  }),
+});
+const splitStages = (text: string) => text.split("\n").map((v) => v.trim()).filter(Boolean);
+const customProjectSchema = projectSchema.extend({
+  stages: z
+    .string()
+    .refine((text) => splitStages(text).length >= 2, {
+      error: () => i18n.t("validation.stagesCount"),
+    })
+    .refine((text) => new Set(splitStages(text)).size === splitStages(text).length, {
+      error: () => i18n.t("validation.stagesUnique"),
+    })
+    .refine((text) => splitStages(text).every((name) => name.length <= 80), {
+      error: () => i18n.t("validation.stagesLength", { max: 80 }),
+    }),
+});
+const laneSchema = z.object({ name: requiredText(80), wip: numberText(1, 999, { optional: true }) });
+const quickSchema = z.object({ title: requiredText(255) });
 
 export default function TasksPage() {
   const { t, i18n } = useTranslation();
@@ -135,9 +165,7 @@ export default function TasksPage() {
   const [noteId, setNoteId] = useState("");
   const [archived, setArchived] = useState(false);
   const [savingProject, setSavingProject] = useState(false);
-  const stageNames = customStages.split("\n").map(v => v.trim()).filter(Boolean);
-  const customInvalid = !editingProject && template === "custom" &&
-    (stageNames.length < 2 || new Set(stageNames).size !== stageNames.length || stageNames.some(name => name.length > 80));
+  const stageNames = splitStages(customStages);
   const [typeFilter, setTypeFilter] = useState<"all" | TaskIssueType>("all");
   const [priorityFilter, setPriorityFilter] = useState<"all" | TaskPriority>("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -183,6 +211,12 @@ export default function TasksPage() {
   const [laneCategory, setLaneCategory] = useState<TaskColumnCategory>("todo");
   const [laneColor, setLaneColor] = useState("sky");
   const [laneWip, setLaneWip] = useState("");
+  const projectForm = useValidation(
+    !editingProject && template === "custom" ? customProjectSchema : projectSchema,
+    { name: projName, stages: customStages, icon, key: projKey },
+  );
+  const laneForm = useValidation(laneSchema, { name: laneName, wip: laneWip });
+  const quickForm = useValidation(quickSchema, { title: quickAddTitle });
   const [deleteLaneTarget, setDeleteLaneTarget] = useState<TaskColumn | null>(null);
 
   const handledRequestedTaskRef = useRef<string | null>(null);
@@ -384,6 +418,7 @@ export default function TasksPage() {
     setProjDesc("");
     setProjColor("violet");
     setSelectedProjCollabIds([]);
+    projectForm.reset();
     setProjectDialogOpen(true);
     api
       .get<FriendItem[]>("/friends")
@@ -402,12 +437,13 @@ export default function TasksPage() {
     setProjDesc(p.description || "");
     setProjColor(p.color || "violet");
     setSelectedProjCollabIds([]);
+    projectForm.reset();
     setProjectDialogOpen(true);
   }
 
   async function handleSaveProject() {
     const name = projName.trim();
-    if (!name || customInvalid || savingProject) return;
+    if (savingProject || !projectForm.validate()) return;
     setSavingProject(true);
     try {
       if (editingProject) {
@@ -465,6 +501,7 @@ export default function TasksPage() {
     setLaneCategory("in_progress");
     setLaneColor("sky");
     setLaneWip("");
+    laneForm.reset();
     setLaneDialogOpen(true);
   }
 
@@ -474,11 +511,12 @@ export default function TasksPage() {
     setLaneCategory(col.category);
     setLaneColor(col.color || "slate");
     setLaneWip(col.wip_limit ? String(col.wip_limit) : "");
+    laneForm.reset();
     setLaneDialogOpen(true);
   }
 
   async function handleSaveLane() {
-    if (!activeProject || !laneName.trim()) return;
+    if (!activeProject || !laneForm.validate()) return;
     const wipNum = laneWip.trim() ? Number(laneWip.trim()) : null;
     try {
       if (editingLane) {
@@ -486,7 +524,7 @@ export default function TasksPage() {
           name: laneName.trim(),
           category: laneCategory,
           color: laneColor,
-          wip_limit: wipNum && Number.isFinite(wipNum) && wipNum > 0 ? Math.floor(wipNum) : null,
+          wip_limit: wipNum,
         });
         toast.add({ title: t("tasks.laneUpdatedToast", { name: laneName.trim() }), type: "success" });
       } else {
@@ -494,7 +532,7 @@ export default function TasksPage() {
           name: laneName.trim(),
           category: laneCategory,
           color: laneColor,
-          wip_limit: wipNum && Number.isFinite(wipNum) && wipNum > 0 ? Math.floor(wipNum) : null,
+          wip_limit: wipNum,
         });
         toast.add({ title: t("tasks.laneCreatedToast", { name: laneName.trim() }), type: "success" });
       }
@@ -537,7 +575,7 @@ export default function TasksPage() {
   // Task Actions
   async function handleQuickAddInLane(e: FormEvent, laneId: string) {
     e.preventDefault();
-    if (!activeProject || !quickAddTitle.trim() || quickAdding) return;
+    if (!activeProject || quickAdding || !quickForm.validate()) return;
     setQuickAdding(true);
     try {
       await api.post<TaskItem>("/tasks", {
@@ -1581,6 +1619,7 @@ export default function TasksPage() {
                       <div className="shrink-0 border-t border-border/45 p-2">
                         {quickAddLaneId === col.id ? (
                           <form
+                            noValidate
                             onSubmit={(e) => void handleQuickAddInLane(e, col.id)}
                             className="space-y-2 rounded-xl bg-card p-2 shadow-xs"
                           >
@@ -1596,7 +1635,9 @@ export default function TasksPage() {
                               }}
                               placeholder={t("tasks.titlePlaceholder")}
                               className="h-8.5 rounded-lg bg-secondary text-xs"
+                              {...quickForm.field("title")}
                             />
+                            <FieldError {...quickForm.error("title")} />
                             <div className="flex items-center justify-end gap-1.5">
                               <Button
                                 type="button"
@@ -1612,7 +1653,7 @@ export default function TasksPage() {
                               <Button
                                 type="submit"
                                 size="xs"
-                                disabled={quickAdding || !quickAddTitle.trim()}
+                                disabled={quickAdding}
                               >
                                 {t("todos.quickAddButton")}
                               </Button>
@@ -1622,6 +1663,7 @@ export default function TasksPage() {
                           <button
                             type="button"
                             onClick={() => {
+                              quickForm.reset();
                               setQuickAddLaneId(col.id);
                               setQuickAddTitle("");
                             }}
@@ -1901,10 +1943,10 @@ export default function TasksPage() {
           </ResponsiveModalTitle>
         </ResponsiveModalHeader>
         <ResponsiveModalBody className="space-y-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="proj-name" className="text-xs">
+            <Field {...projectForm.group("name")} className="gap-1.5">
+              <FieldLabel htmlFor="proj-name" className="text-xs">
                 {t("tasks.projectNameLabel")}
-              </Label>
+              </FieldLabel>
               <Input
                 id="proj-name"
                 autoFocus
@@ -1913,8 +1955,10 @@ export default function TasksPage() {
                 onChange={(e) => setProjName(e.target.value)}
                 placeholder={t("tasks.projectNamePlaceholder")}
                 className="h-9.5 rounded-xl bg-secondary"
+                {...projectForm.field("name")}
               />
-            </div>
+              <FieldError {...projectForm.error("name")} />
+            </Field>
 
             <div className="space-y-1.5">
               {!editingProject && <>
@@ -1923,12 +1967,21 @@ export default function TasksPage() {
                   {[...templates, { id:"custom", name:t("tasks.custom"), icon:"✨" }].map(item =>
                     <button type="button" key={item.id} aria-pressed={item.id === template}
                       className="truncate rounded-xl border px-1 py-2 text-xs hover:bg-secondary aria-pressed:border-primary aria-pressed:bg-accent"
-                      onClick={() => {setTemplate(item.id); setIcon(item.icon);}}>
+                      onClick={() => {projectForm.reset(); setTemplate(item.id); setIcon(item.icon);}}>
                       {item.icon} {item.name}
                     </button>)}
                 </div>
                 {template === "custom" ?
-                  <Textarea value={customStages} onChange={e => setCustomStages(e.target.value)} placeholder={t("tasks.customHint")} /> :
+                  <Field {...projectForm.group("stages")} className="mt-2 gap-1.5">
+                    <Textarea
+                      aria-label={t("tasks.customHint")}
+                      value={customStages}
+                      onChange={(e) => setCustomStages(e.target.value)}
+                      placeholder={t("tasks.customHint")}
+                      {...projectForm.field("stages")}
+                    />
+                    <FieldError {...projectForm.error("stages")} />
+                  </Field> :
                   <p className="mt-2 text-xs text-muted-foreground">{templates.find(item => item.id === template)?.columns.map(c => c.name).join(" → ")}</p>}
               </>}
               <div className="mt-3 flex items-center gap-2">
@@ -1943,17 +1996,21 @@ export default function TasksPage() {
             </div>
             <details className="space-y-2">
               <summary className="cursor-pointer text-xs text-muted-foreground">{t("tasks.advanced")}</summary>
-              <Label htmlFor="proj-key" className="text-xs">
-                {t("tasks.projectKeyLabel")}
-              </Label>
-              <Input
-                id="proj-key"
-                value={projKey}
-                onChange={(e) => setProjKey(e.target.value.toUpperCase())}
-                placeholder={t("tasks.projectKeyPlaceholder")}
-                maxLength={10}
-                className="h-9.5 rounded-xl bg-secondary font-mono uppercase"
-              />
+              <Field {...projectForm.group("key")} className="mt-2 gap-1.5">
+                <Label htmlFor="proj-key" className="text-xs">
+                  {t("tasks.projectKeyLabel")}
+                </Label>
+                <Input
+                  id="proj-key"
+                  value={projKey}
+                  onChange={(e) => setProjKey(e.target.value.toUpperCase())}
+                  placeholder={t("tasks.projectKeyPlaceholder")}
+                  maxLength={10}
+                  className="h-9.5 rounded-xl bg-secondary font-mono uppercase"
+                  {...projectForm.field("key")}
+                />
+                <FieldError {...projectForm.error("key")} />
+              </Field>
             </details>
             <LinkedNotePicker value={noteId} onChange={setNoteId} label={t("tasks.linkedNote")} />
             {editingProject && <button type="button" aria-pressed={archived} aria-label={t(archived ? "tasks.unarchive" : "tasks.archive")} className="flex w-full items-center justify-between rounded-xl bg-secondary px-3 py-2 text-xs"
@@ -2072,7 +2129,7 @@ export default function TasksPage() {
           </Button>
           <Button
             className="rounded-xl"
-            disabled={!projName.trim() || savingProject || customInvalid}
+            disabled={savingProject}
             onClick={() => void handleSaveProject()}
           >
             {t("common.save")}
@@ -2093,10 +2150,10 @@ export default function TasksPage() {
           </ResponsiveModalTitle>
         </ResponsiveModalHeader>
         <ResponsiveModalBody className="space-y-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="lane-name" className="text-xs">
+            <Field {...laneForm.group("name")} className="gap-1.5">
+              <FieldLabel htmlFor="lane-name" className="text-xs">
                 {t("tasks.laneNameLabel")}
-              </Label>
+              </FieldLabel>
               <Input
                 id="lane-name"
                 autoFocus
@@ -2104,8 +2161,10 @@ export default function TasksPage() {
                 onChange={(e) => setLaneName(e.target.value)}
                 placeholder={t("tasks.laneNamePlaceholder")}
                 className="h-9.5 rounded-xl bg-secondary"
+                {...laneForm.field("name")}
               />
-            </div>
+              <FieldError {...laneForm.error("name")} />
+            </Field>
 
             <div className="space-y-1.5">
               <Label className="text-xs">{t("tasks.laneCategoryLabel")}</Label>
@@ -2135,19 +2194,21 @@ export default function TasksPage() {
 
             <details className="space-y-1.5">
               <summary className="cursor-pointer text-xs text-muted-foreground">{t("tasks.advanced")}</summary>
-              <Label htmlFor="lane-wip" className="text-xs">
-                {t("tasks.laneWipLabel")}
-              </Label>
-              <Input
-                id="lane-wip"
-                type="number"
-                min={1}
-                max={999}
-                value={laneWip}
-                onChange={(e) => setLaneWip(e.target.value)}
-                placeholder={t("tasks.laneWipPlaceholder")}
-                className="h-9.5 rounded-xl bg-secondary"
-              />
+              <Field {...laneForm.group("wip")} className="mt-2 gap-1.5">
+                <Label htmlFor="lane-wip" className="text-xs">
+                  {t("tasks.laneWipLabel")}
+                </Label>
+                <Input
+                  inputMode="numeric"
+                  id="lane-wip"
+                  value={laneWip}
+                  onChange={(e) => setLaneWip(e.target.value)}
+                  placeholder={t("tasks.laneWipPlaceholder")}
+                  className="h-9.5 rounded-xl bg-secondary"
+                  {...laneForm.field("wip")}
+                />
+                <FieldError {...laneForm.error("wip")} />
+              </Field>
             </details>
 
             <div className="space-y-2">
@@ -2188,7 +2249,6 @@ export default function TasksPage() {
           </Button>
           <Button
             className="rounded-xl"
-            disabled={!laneName.trim()}
             onClick={() => void handleSaveLane()}
           >
             {t("common.save")}

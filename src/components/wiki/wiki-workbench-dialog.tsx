@@ -64,6 +64,10 @@ import type {
   WikiLintReport,
   WikiSourceProgress,
 } from "@/types/api";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { optionalText } from "@/lib/validation";
 
 type TabId = "compile" | "query" | "lint" | "config";
 
@@ -88,6 +92,9 @@ function flattenGroups(groups: NoteGroup[], depth = 0): Array<{ id: string; labe
   }
   return out;
 }
+
+const compileSchema = z.object({ instruction: optionalText(2000) });
+const configSchema = z.object({ customSchema: optionalText(12_000) });
 
 export function WikiWorkbenchDialog({
   open,
@@ -132,6 +139,8 @@ export function WikiWorkbenchDialog({
   // Config form state
   const [cfgGroupId, setCfgGroupId] = useState<string>("__auto__");
   const [cfgSchema, setCfgSchema] = useState("");
+  const compileForm = useValidation(compileSchema, { instruction });
+  const configForm = useValidation(configSchema, { customSchema: cfgSchema });
   const [savingCfg, setSavingCfg] = useState(false);
 
   const loadBasics = useCallback(async (signal?: AbortSignal) => {
@@ -226,6 +235,7 @@ export function WikiWorkbenchDialog({
     const total = documentIds.length + noteIds.length;
     if (!total) return;
 
+    if (!compileForm.validate()) return;
     const controller = new AbortController();
     compileAbortRef.current = controller;
     setCompiling(true);
@@ -316,6 +326,7 @@ export function WikiWorkbenchDialog({
   };
 
   const handleSaveConfig = async () => {
+    if (!configForm.validate()) return;
     setSavingCfg(true);
     try {
       const { data } = await api.put<WikiConfig>("/wiki/config", {
@@ -434,15 +445,17 @@ export function WikiWorkbenchDialog({
                 />
               </div>
 
-              <div className="space-y-1.5">
-                <Label className="text-xs">{t("wiki.compileInstruction")}</Label>
+              <Field {...compileForm.group("instruction")} className="gap-1.5">
+                <FieldLabel className="text-xs">{t("wiki.compileInstruction")}</FieldLabel>
                 <Input
                   className="h-9.5 rounded-xl bg-secondary"
                   placeholder={t("wiki.compileInstructionPlaceholder")}
                   value={instruction}
                   onChange={(e) => setInstruction(e.target.value)}
+                  {...compileForm.field("instruction")}
                 />
-              </div>
+                <FieldError {...compileForm.error("instruction")} />
+              </Field>
 
               {compiling && compileProgress && (
                 <div className="space-y-2 rounded-2xl border border-primary/25 bg-primary/[0.04] p-3.5">
@@ -825,16 +838,18 @@ export function WikiWorkbenchDialog({
                 </Select>
               </div>
 
-              <div className="space-y-1.5">
-                <Label className="text-xs">{t("wiki.configCustomSchema")}</Label>
+              <Field {...configForm.group("customSchema")} className="gap-1.5">
+                <FieldLabel className="text-xs">{t("wiki.configCustomSchema")}</FieldLabel>
                 <Textarea
                   rows={5}
                   className="rounded-xl bg-secondary text-xs"
                   placeholder={t("wiki.configCustomSchemaPlaceholder")}
                   value={cfgSchema}
                   onChange={(e) => setCfgSchema(e.target.value)}
+                  {...configForm.field("customSchema")}
                 />
-              </div>
+                <FieldError {...configForm.error("customSchema")} />
+              </Field>
 
               <div className="flex justify-end">
                 <Button

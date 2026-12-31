@@ -17,8 +17,13 @@ import {
 } from "@/components/ui/responsive-modal";
 import { toast } from "@/components/ui/toast";
 import type { WikiTopicSuggestions } from "@/types/api";
+import { Field, FieldError } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { requiredText } from "@/lib/validation";
 
 const MAX_NAME_LENGTH = 30;
+const schema = z.object({ name: requiredText(MAX_NAME_LENGTH) });
 
 /** The number of entries by the name of the topic. */
 export type TopicCounts = ReadonlyMap<string, number>;
@@ -65,6 +70,8 @@ function MoveToTopicForm({
   const [newName, setNewName] = useState("");
   const [saving, setSaving] = useState(false);
 
+  const form = useValidation(schema, { name: newName });
+
   const move = async (topic: string | null) => {
     if (saving) return;
     setSaving(true);
@@ -106,7 +113,7 @@ function MoveToTopicForm({
     <ResponsiveModalForm
       onSubmit={(e) => {
         e.preventDefault();
-        if (newName.trim()) void move(newName.trim());
+        if (form.validate()) void move(newName.trim());
       }}
     >
       <ResponsiveModalHeader>
@@ -117,20 +124,24 @@ function MoveToTopicForm({
         {topics.map(choice)}
         {choice(null)}
       </ResponsiveModalBody>
-      <ResponsiveModalFooter>
-        <Input
-          value={newName}
-          maxLength={MAX_NAME_LENGTH}
-          onChange={(e) => setNewName(e.target.value)}
-          placeholder={t("wiki.newTopicPlaceholder")}
-          aria-label={t("wiki.newTopicPlaceholder")}
-          className="h-9 min-w-0 flex-1 rounded-xl text-xs"
-        />
+      <ResponsiveModalFooter className="items-start">
+        <Field {...form.group("name")} className="min-w-0 flex-1 gap-1">
+          <Input
+            value={newName}
+            maxLength={MAX_NAME_LENGTH}
+            onChange={(e) => setNewName(e.target.value)}
+            placeholder={t("wiki.newTopicPlaceholder")}
+            aria-label={t("wiki.newTopicPlaceholder")}
+            className="h-9 rounded-xl text-xs"
+            {...form.field("name")}
+          />
+          <FieldError {...form.error("name")} />
+        </Field>
         <Button
           type="submit"
           size="sm"
           className="h-9 shrink-0 rounded-xl text-xs"
-          disabled={saving || !newName.trim()}
+          disabled={saving}
         >
           {t("wiki.createAndMove")}
         </Button>
@@ -158,8 +169,10 @@ function RenameTopicForm({ topic, onClose, onChanged }: DialogProps & { topic: W
   const [name, setName] = useState(topic.name);
   const [saving, setSaving] = useState(false);
 
+  const form = useValidation(schema, { name });
+
   const save = async () => {
-    if (saving || !name.trim()) return;
+    if (saving || !form.validate()) return;
     setSaving(true);
     try {
       await api.patch(`/wiki/topics/${topic.id}`, { name: name.trim() });
@@ -182,14 +195,18 @@ function RenameTopicForm({ topic, onClose, onChanged }: DialogProps & { topic: W
         <ResponsiveModalTitle>{t("wiki.renameTopic")}</ResponsiveModalTitle>
       </ResponsiveModalHeader>
       <ResponsiveModalBody>
-        <Input
-          autoFocus
-          value={name}
-          maxLength={MAX_NAME_LENGTH}
-          aria-label={t("wiki.renameTopic")}
-          onChange={(e) => setName(e.target.value)}
-          className="h-9 rounded-xl text-sm"
-        />
+        <Field {...form.group("name")}>
+          <Input
+            autoFocus
+            value={name}
+            maxLength={MAX_NAME_LENGTH}
+            aria-label={t("wiki.renameTopic")}
+            onChange={(e) => setName(e.target.value)}
+            className="h-9 rounded-xl text-sm"
+            {...form.field("name")}
+          />
+          <FieldError {...form.error("name")} />
+        </Field>
       </ResponsiveModalBody>
       <ResponsiveModalFooter>
         <Button type="button" variant="outline" size="sm" className="rounded-xl" onClick={onClose}>
@@ -199,7 +216,7 @@ function RenameTopicForm({ topic, onClose, onChanged }: DialogProps & { topic: W
           type="submit"
           size="sm"
           className="rounded-xl"
-          disabled={saving || !name.trim() || name.trim() === topic.name}
+          disabled={saving || name.trim() === topic.name}
         >
           {saving ? t("common.saving") : t("common.save")}
         </Button>

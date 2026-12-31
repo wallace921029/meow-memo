@@ -32,6 +32,12 @@ import {
 } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { useValidation } from "@/hooks/use-validation";
+import { z } from "zod";
+import { requiredText } from "@/lib/validation";
+
+const schema = z.object({ urls: requiredText() });
 
 export function ImportUrlSheet({
   open,
@@ -58,6 +64,8 @@ export function ImportUrlSheet({
   const [urlErrors, setUrlErrors] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
+  const form = useValidation(schema, { urls });
+
   const pasteClipboard = async () => {
     try {
       const clip = (await navigator.clipboard.readText()).trim();
@@ -74,7 +82,7 @@ export function ImportUrlSheet({
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     const lines = [...new Set(urls.split(/\s+/).filter(Boolean))];
-    if (!lines.length || submitting) return;
+    if (submitting || !form.validate()) return;
     setSubmitting(true);
     try {
       const { base, created } = await ensureKnowledgeBase(
@@ -137,11 +145,11 @@ export function ImportUrlSheet({
         </p>
       )}
 
-      <div className="space-y-1.5">
+      <Field {...form.group("urls")} className="gap-1.5">
         <div className="flex items-center justify-between gap-2">
-          <Label htmlFor="knowledge-add-urls" className="text-xs">
+          <FieldLabel htmlFor="knowledge-add-urls" className="text-xs">
             {t("knowledge.urlLabel")}
-          </Label>
+          </FieldLabel>
           <button
             type="button"
             disabled={submitting}
@@ -161,21 +169,17 @@ export function ImportUrlSheet({
           onChange={(e) => setUrls(e.target.value)}
           placeholder="https://example.com/article"
           className="max-h-40 rounded-xl bg-secondary text-sm break-all"
+          {...form.field("urls")}
         />
-        {urlErrors.length > 0 && (
-          <ul
-            role="alert"
-            className="space-y-0.5 px-1 text-[11px] leading-4 break-all text-destructive"
-          >
-            {urlErrors.map((error) => (
-              <li key={error}>{error}</li>
-            ))}
-          </ul>
-        )}
+        <FieldError {...form.error("urls")} />
+        <FieldError
+          className="text-xs break-all"
+          errors={urlErrors.map((message) => ({ message }))}
+        />
         <p className="px-1 text-[11px] leading-4 text-muted-foreground">
           {t("knowledge.urlHint")}
         </p>
-      </div>
+      </Field>
 
       <div className="space-y-1.5">
         <Label htmlFor="knowledge-url-tags" className="text-xs">
@@ -203,7 +207,7 @@ export function ImportUrlSheet({
       >
         {t("common.cancel")}
       </Button>
-      <Button type="submit" className="rounded-xl" disabled={submitting || !urls.trim()}>
+      <Button type="submit" className="rounded-xl" disabled={submitting}>
         {t(submitting ? "knowledge.submitting" : "knowledge.importWebSubmit")}
       </Button>
     </>
@@ -220,7 +224,7 @@ export function ImportUrlSheet({
           <div className="flex justify-center pt-2.5 pb-1">
             <span className="h-1 w-9 rounded-full bg-foreground/15" />
           </div>
-          <form onSubmit={(e) => void submit(e)} className="flex min-h-0 flex-1 flex-col">
+          <form noValidate onSubmit={(e) => void submit(e)} className="flex min-h-0 flex-1 flex-col">
             <SheetHeader className="px-5 pt-2 pb-3 text-left">
               <SheetTitle className="flex items-center gap-2 text-base font-bold">
                 <Globe className="size-4 text-primary" />
@@ -243,7 +247,7 @@ export function ImportUrlSheet({
   return (
     <Dialog open={open} onOpenChange={(next) => !next && !submitting && onClose()}>
       <DialogContent className="rounded-2xl sm:max-w-md" showCloseButton={!submitting}>
-        <form onSubmit={(e) => void submit(e)} className="flex min-h-0 flex-col gap-4">
+        <form noValidate onSubmit={(e) => void submit(e)} className="flex min-h-0 flex-col gap-4">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Globe className="size-4 text-primary" />
