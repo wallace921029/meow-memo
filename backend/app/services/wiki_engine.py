@@ -13,7 +13,7 @@ from sqlalchemy import asc, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import utcnow
-from app.core.wiki_pages import WIKI_INDEX_TAG, WIKI_LOG_TAG, is_wiki_system_title
+from app.core.wiki_pages import WIKI_LOG_TAG, is_wiki_system_title
 from app.models.models import KnowledgeChunk, KnowledgeDocument, Note, NoteGroup, WikiConfig
 from app.schemas.notes import NoteCreate, NoteGroupCreate, NoteOut, NoteUpdate
 from app.schemas.search import SearchRequest
@@ -41,6 +41,7 @@ from app.services import notes as notes_service
 from app.services import search as search_service
 from app.services import wiki_jobs
 from app.services import wiki_links as wiki_links_service
+from app.services import wiki_topics
 from app.services.audit import ActorContext, record_audit
 from app.services.frontmatter import parse_frontmatter
 
@@ -65,8 +66,12 @@ DEFAULT_WIKI_SCHEMA = """# Meow Memo LLM Wiki 编纂规范（Schema）
    - 已有同名或同主题词条时，**优先增量更新 / 局部 Patch 融合新信息**，不要制造重复词条。
 
 4. **索引与日志**：
-   - `index`（总目录）按主题维护词条导航与一句话摘要。
+   - `index`（总目录）按主题维护词条导航与一句话摘要，每个主题一个二级标题。
    - `log`（变更日志）按时间记录每次编译（ingest）、沉淀（query-save）与巡检（lint）。
+
+5. **主题**：
+   - 每个主题是 Wiki 目录下的一个子分组，新词条放进最贴切的主题；`index` 与 `log` 留在 Wiki 目录本身。
+   - 优先使用已有主题；新主题应是能容纳多篇词条的大类，名称 2~8 个字。
 """
 
 _MAX_SOURCE_CHARS = 18_000
@@ -307,7 +312,7 @@ async def _load_document_full_text(db: AsyncSession, doc: KnowledgeDocument) -> 
     return joined[:_MAX_SOURCE_CHARS]
 
 
-def _extract_json_object(raw: str) -> dict[str, Any]:
+def extract_json_object(raw: str) -> dict[str, Any]:
     # The fence comes second, as it may also be a code block within a string of the object.
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
     parsed: Any = None
@@ -434,7 +439,7 @@ async def _request_entry_edits(
         max_tokens=6000,
     )
     try:
-        entries = _extract_json_object(raw_reply).get("entries")
+        entries = extract_json_object(raw_reply).get("entries")
     except HTTPException as exc:
         logger.warning("Wiki merge reply was unusable, drafts are appended: %s", exc.detail)
         return {}
@@ -491,73 +496,24 @@ async def _upsert_index_and_log(
     log_line: str,
 ) -> tuple[str | None, str | None]:
     """Maintain `index` and `log` notes inside the Wiki folder."""
-    existing_rows = list(
-        (
-            await db.execute(
-                select(Note).where(
-                    Note.tenant_id == actor.tenant_id,
-                    Note.group_id == wiki_group_id,
-                    Note.deleted_at.is_(None),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    by_lower = {n.title.strip().lower(): n for n in existing_rows}
-
-    # Update or create index
-    index_note = by_lower.get("index") or by_lower.get("index.md")
-    new_lines: list[str] = []
     entry_map = {
         str(e.get("title", "")).strip(): str(e.get("one_liner", "")).strip()
         for e in index_entries
         if isinstance(e, dict) and e.get("title")
     }
-    for cn in compiled_notes:
-        desc_text = entry_map.get(cn.title) or cn.summary or "Wiki 词条"
-        bullet = f"- [[{cn.title}]] — {desc_text}"
-        new_lines.append(bullet)
+    summaries = {
+        cn.title: entry_map.get(cn.title) or cn.summary or "Wiki 词条" for cn in compiled_notes
+    }
+    index_id = await wiki_topics.update_index(db, actor, wiki_group_id, summaries)
 
-    index_id: str | None = None
-    if new_lines:
-        if index_note is None:
-            idx_content = (
-                "---\ntags:\n  - wiki-index\nstatus: wiki\n---\n\n"
-                "# Wiki 总目录\n\n"
-                + "\n".join(new_lines)
-                + "\n"
-            )
-            created_idx = await notes_service.create_note(
-                db,
-                actor,
-                NoteCreate(
-                    title="index",
-                    content=idx_content,
-                    group_id=wiki_group_id,
-                    tags=[WIKI_INDEX_TAG],
-                    is_pinned=True,
-                ),
-            )
-            index_id = created_idx.id
-        else:
-            missing_lines = [
-                line for line, cn in zip(new_lines, compiled_notes)
-                if f"[[{cn.title}]]" not in (index_note.content or "")
-            ]
-            if missing_lines:
-                await notes_service.update_note(
-                    db,
-                    actor,
-                    index_note.id,
-                    _tag_update(index_note, WIKI_INDEX_TAG),
-                    append_content="\n".join(missing_lines),
-                    change_source="llm_wiki",
-                    change_summary="LLM Wiki 更新总目录",
-                )
-            index_id = index_note.id
-    elif index_note is not None:
-        index_id = index_note.id
+    pages = await db.scalars(
+        select(Note).where(
+            Note.tenant_id == actor.tenant_id,
+            Note.group_id == wiki_group_id,
+            Note.deleted_at.is_(None),
+        )
+    )
+    by_lower = {n.title.strip().lower(): n for n in pages}
 
     # Update or create log
     log_note = by_lower.get("log") or by_lower.get("log.md")
@@ -710,6 +666,9 @@ async def compile_sources_to_wiki(
         for n in existing_wiki_notes
     ) or "（当前 Wiki 目录为空）"
 
+    topics = await wiki_topics.load_topics(db, actor.tenant_id, wiki_group.id)
+    has_topics = wiki_group.id == cfg.wiki_group_id
+
     system_prompt = (
         f"{cfg.effective_schema}\n\n"
         "请严格返回单个 JSON 对象（不要输出 JSON 以外的解释文字），格式如下：\n"
@@ -720,6 +679,7 @@ async def compile_sources_to_wiki(
         '      "action": "create 或 update",\n'
         '      "note_id": "若更新已有词条则填其 id，否则 null",\n'
         '      "title": "词条标题（不要包含 .md，不要使用 index 或 log）",\n'
+        '      "topic": "仅 create：词条所属主题的名称",\n'
         '      "tags": ["标签1", "标签2"],\n'
         '      "content": "create 时为完整 Markdown 正文（必须含 YAML frontmatter、[[词条双链]] 以及 [[kb:文档ID|文档标题]] 源文件引用）；update 时只写新资料带来的新增或更正内容（同样带引用，不含 frontmatter）",\n'
         '      "summary": "这篇词条的一句话摘要"\n'
@@ -731,10 +691,12 @@ async def compile_sources_to_wiki(
         "1. 每次编译生成或更新 1~5 篇高度提炼的主题词条，避免碎片化。\n"
         "2. 若新资料属于已有词条主题，务必使用 update。目录只显示原文开头，不要猜测或复述其余原文，系统随后会把你写的内容合并进去。\n"
         "3. 关键事实务必标注原始引用 `[[kb:文档ID|文档标题]]` 或 `[[笔记标题]]`。\n"
-        "4. 不要在 operations 中修改 index 或 log，系统会自动维护它们。"
+        "4. 不要在 operations 中修改 index 或 log，系统会自动维护它们。\n"
+        "5. topic 优先从「现有主题」中选最贴切的一个，名称逐字照抄；都不合适时才新建一个能容纳多篇词条的大类（2~8 个字），不要用词条标题当主题。"
     )
 
     user_prompt = (
+        f"## 现有主题\n{await wiki_topics.describe_topics(db, topics)}\n\n"
         f"## 现有 Wiki 词条目录\n{existing_catalog}\n\n"
         f"## 本次待编译的原始资料\n\n" + "\n\n---\n\n".join(sources_blocks)
     )
@@ -753,13 +715,14 @@ async def compile_sources_to_wiki(
         temperature=0.2,
         max_tokens=6000,
     )
-    data = _extract_json_object(raw_reply)
+    data = extract_json_object(raw_reply)
     ops = data.get("operations")
     if not isinstance(ops, list) or not ops:
         raise HTTPException(status_code=502, detail="大模型未生成任何 Wiki 词条操作，请重试")
 
     creations: list[NoteCreate] = []
     creation_summaries: list[str] = []
+    creation_topics: list[str | None] = []
     updates: dict[str, _EntryUpdate] = {}
     for op in ops[:8]:
         if not isinstance(op, dict):
@@ -787,6 +750,7 @@ async def compile_sources_to_wiki(
                 NoteCreate(title=title, content=content, group_id=wiki_group.id, tags=tags)
             )
             creation_summaries.append(op_summary)
+            creation_topics.append(wiki_topics.clean_topic_name(op.get("topic")))
 
     # Asked for before anything is written, so a failed request leaves the Wiki as it was.
     changes: dict[str, dict[str, Any]] = {}
@@ -825,7 +789,11 @@ async def compile_sources_to_wiki(
                 summary=update.summary,
             )
         )
-    for creation, op_summary in zip(creations, creation_summaries):
+    for creation, op_summary, topic in zip(creations, creation_summaries, creation_topics):
+        if has_topics:
+            creation.group_id = await topics.group_id_for(
+                db, actor, topic, limit=wiki_topics.MAX_AUTO_TOPICS
+            )
         created = await notes_service.create_note(db, actor, creation)
         compiled.append(
             WikiCompiledNoteOut(
@@ -982,7 +950,7 @@ async def query_wiki(
         temperature=0.2,
         max_tokens=4096,
     )
-    data = _extract_json_object(raw_reply)
+    data = extract_json_object(raw_reply)
     answer = str(data.get("answer") or "").strip() or raw_reply
     suggested_title = str(data.get("suggested_title") or payload.question[:40]).strip()[:120]
 
@@ -1122,7 +1090,7 @@ async def run_wiki_lint(
         max_tokens=2048,
     )
     try:
-        parsed = _extract_json_object(raw)
+        parsed = extract_json_object(raw)
         raw_issues = parsed.get("issues") or []
         valid_kinds = {"contradiction", "stale", "missing_link", "duplicate", "suggestion"}
         for item in raw_issues[:10]:

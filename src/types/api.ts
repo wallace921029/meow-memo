@@ -932,6 +932,12 @@ export interface AutomationStatus {
   wiki_failed_count: number;
 }
 
+export interface WikiTopicSuggestions {
+  suggestions: { note_id: string; title: string; topic: string | null }[];
+  /** Entries without a topic that did not fit into one request. */
+  remaining: number;
+}
+
 export interface WikiBrokenLink {
   source_note_id: string;
   source_note_title: string;

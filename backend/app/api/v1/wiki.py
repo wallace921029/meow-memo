@@ -17,8 +17,13 @@ from app.schemas.wiki import (
     WikiQueryOut,
     WikiQueryRequest,
     WikiSaveAnswerRequest,
+    WikiTopicAssignRequest,
+    WikiTopicRenameRequest,
+    WikiTopicsChangedOut,
+    WikiTopicSuggestOut,
 )
 from app.services import wiki_engine as wiki_service
+from app.services import wiki_topics
 from app.services.audit import ActorContext
 
 router = APIRouter(prefix="/wiki", tags=["wiki"])
@@ -94,3 +99,30 @@ async def save_answer_to_wiki(
     db: AsyncSession = Depends(get_db),
 ) -> NoteOut:
     return await wiki_service.save_answer_to_wiki(db, actor, payload)
+
+
+@router.post("/topics/suggest", response_model=WikiTopicSuggestOut)
+async def suggest_topics(
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> WikiTopicSuggestOut:
+    return await wiki_topics.suggest_topics(db, actor)
+
+
+@router.post("/topics/assign", response_model=WikiTopicsChangedOut)
+async def assign_topics(
+    payload: WikiTopicAssignRequest,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> WikiTopicsChangedOut:
+    return await wiki_topics.assign_topics(db, actor, payload.assignments)
+
+
+@router.patch("/topics/{group_id}", response_model=WikiTopicsChangedOut)
+async def rename_topic(
+    group_id: str,
+    payload: WikiTopicRenameRequest,
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> WikiTopicsChangedOut:
+    return await wiki_topics.rename_topic(db, actor, group_id, payload.name)

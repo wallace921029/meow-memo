@@ -206,6 +206,36 @@ class AutomationStatusOut(BaseModel):
     wiki_failed_count: int = 0
 
 
+class WikiTopicAssignment(BaseModel):
+    note_id: str
+    # None takes the entry out of its topic. A topic that does not exist yet is created.
+    topic: str | None = Field(default=None, max_length=60)
+
+
+class WikiTopicAssignRequest(BaseModel):
+    assignments: list[WikiTopicAssignment] = Field(min_length=1, max_length=500)
+
+
+class WikiTopicRenameRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+class WikiTopicsChangedOut(BaseModel):
+    changed: int
+
+
+class WikiTopicSuggestionOut(BaseModel):
+    note_id: str
+    title: str
+    topic: str | None = None
+
+
+class WikiTopicSuggestOut(BaseModel):
+    suggestions: list[WikiTopicSuggestionOut] = Field(default_factory=list)
+    # Entries without a topic that did not fit into this request.
+    remaining: int = 0
+
+
 class WikiBrokenLinkOut(BaseModel):
     source_note_id: str
     source_note_title: str

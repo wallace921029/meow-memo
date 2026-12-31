@@ -12,8 +12,7 @@ import {
   Download,
   FilePenLine,
   FilePlus2,
-  FileText,
-  Globe,
+  FolderInput,
   History,
   List,
   LoaderCircle,
@@ -35,6 +34,14 @@ import { api, getApiError } from "@/lib/api";
 import { downloadNote } from "@/lib/export-note";
 import { parseFrontmatter, replaceFrontmatterBody } from "@/lib/frontmatter";
 import { preprocessWikilinks, WIKI_KB_SCHEME, WIKI_NOTE_SCHEME } from "@/lib/wikilinks";
+import {
+  isWikiSystemPage,
+  NO_TOPICS,
+  readTopics,
+  topicOf,
+  type WikiTopic,
+  type WikiTopics,
+} from "@/lib/wiki-topics";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { markIndexed, useEmbeddingProgress } from "@/hooks/use-embedding-progress";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
@@ -49,6 +56,12 @@ import {
   WikilinkAutocomplete,
   type WikiAutocompleteMatch,
 } from "@/components/wiki/wikilink-autocomplete";
+import { WikiPageList } from "@/components/wiki/wiki-page-list";
+import {
+  MoveToTopicDialog,
+  OrganizeTopicsDialog,
+  RenameTopicDialog,
+} from "@/components/wiki/wiki-topic-dialogs";
 import { WikiWorkbenchDialog } from "@/components/wiki/wiki-workbench-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -69,14 +82,34 @@ import { toast } from "@/components/ui/toast";
 import type {
   AutomationStatus,
   Note,
+  NoteGroup,
   NoteLinksResponse,
   NoteSummary,
   WikiConfig,
   WikiQueryResult,
 } from "@/types/api";
 
-type WikiPageRef = Pick<Note, "id" | "title" | "is_shared">;
+type WikiPageRef = Pick<Note, "id" | "title" | "is_shared" | "group_id">;
 type WorkbenchTab = "compile" | "lint" | "config" | "query";
+
+/** The most the server returns in one request. */
+const PAGE_SIZE = 500;
+
+/** All pages of the Wiki, or all that match. */
+async function fetchWikiPages(
+  params: { q?: string } = {},
+  signal?: AbortSignal,
+): Promise<NoteSummary[]> {
+  const byId = new Map<string, NoteSummary>();
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const { data } = await api.get<NoteSummary[]>("/notes", {
+      params: { ...params, wiki_only: true, limit: PAGE_SIZE, offset },
+      signal,
+    });
+    for (const note of data) byId.set(note.id, note);
+    if (data.length < PAGE_SIZE) return [...byId.values()];
+  }
+}
 
 export default function WikiPage() {
   const { t } = useTranslation();
@@ -90,6 +123,7 @@ export default function WikiPage() {
   const [config, setConfig] = useState<WikiConfig | null>(null);
   const [automation, setAutomation] = useState<AutomationStatus | null>(null);
   const [pages, setPages] = useState<NoteSummary[]>([]);
+  const [topics, setTopics] = useState<WikiTopics>(NO_TOPICS);
   const [allNotes, setAllNotes] = useState<NoteSummary[]>([]);
   const [loadingList, setLoadingList] = useState(true);
   const [filterQuery, setFilterQuery] = useState("");
@@ -123,6 +157,9 @@ export default function WikiPage() {
   const [revisionsOpen, setRevisionsOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<WikiPageRef | null>(null);
   const [shareTarget, setShareTarget] = useState<WikiPageRef | null>(null);
+  const [moveTarget, setMoveTarget] = useState<WikiPageRef | null>(null);
+  const [renameTarget, setRenameTarget] = useState<WikiTopic | null>(null);
+  const [organizeOpen, setOrganizeOpen] = useState(false);
 
   const openWorkbench = (nextTab: WorkbenchTab) => {
     setWorkbenchTab(nextTab);
@@ -131,15 +168,17 @@ export default function WikiPage() {
 
   const loadWorkspace = useCallback(async () => {
     try {
-      const [cfgRes, autoRes, wikiRes, notesRes] = await Promise.all([
+      const [cfgRes, autoRes, wikiPages, groupsRes, notesRes] = await Promise.all([
         api.get<WikiConfig>("/wiki/config"),
         api.get<AutomationStatus>("/wiki/automation"),
-        api.get<NoteSummary[]>("/notes", { params: { wiki_only: true, limit: 300 } }),
+        fetchWikiPages(),
+        api.get<NoteGroup[]>("/note-groups", { params: { wiki_only: true } }),
         api.get<NoteSummary[]>("/notes", { params: { limit: 300 } }),
       ]);
       setConfig(cfgRes.data);
       setAutomation(autoRes.data);
-      setPages(wikiRes.data);
+      setPages(wikiPages);
+      setTopics(readTopics(groupsRes.data));
       setAllNotes(notesRes.data);
     } catch (err) {
       toast.add({ title: getApiError(err), type: "error" });
@@ -229,15 +268,47 @@ export default function WikiPage() {
     [pages],
   );
 
-  const regularPages = useMemo(() => {
-    const q = filterQuery.trim().toLowerCase();
-    return pages.filter((p) => {
-      const low = p.title.trim().toLowerCase();
-      if (low === "index" || low === "index.md" || low === "log" || low === "log.md") return false;
-      if (q && !low.includes(q)) return false;
-      return true;
-    });
-  }, [pages, filterQuery]);
+  const entries = useMemo(
+    () =>
+      pages
+        .filter((p) => !isWikiSystemPage(p))
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at)),
+    [pages],
+  );
+
+  /** Those with entries. A topic that was emptied is used again when its name is entered. */
+  const usedTopics = useMemo(() => {
+    const used = new Set(entries.map((p) => topicOf(topics, p)?.id));
+    return topics.list.filter((topic) => used.has(topic.id));
+  }, [entries, topics]);
+
+  // The titles match at once, the server adds the entries with a match in their text or tags.
+  const query = filterQuery.trim();
+  const [found, setFound] = useState<{ query: string; ids: Set<string> } | null>(null);
+  useEffect(() => {
+    if (!query) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const notes = await fetchWikiPages({ q: query }, controller.signal);
+        setFound({ query, ids: new Set(notes.map((n) => n.id)) });
+      } catch (err) {
+        if (!controller.signal.aborted) toast.add({ title: getApiError(err), type: "error" });
+      }
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query]);
+  const searching = Boolean(query) && found?.query !== query;
+  const matches = useMemo(() => {
+    if (!query) return null;
+    const low = query.toLowerCase();
+    const byTitle = entries.filter((p) => p.title.toLowerCase().includes(low));
+    if (found?.query !== query) return byTitle;
+    return [...byTitle, ...entries.filter((p) => found.ids.has(p.id) && !byTitle.includes(p))];
+  }, [query, found, entries]);
 
   const frontmatter = useMemo(() => parseFrontmatter(draftContent), [draftContent]);
   const editorBody = useMemo(
@@ -347,7 +418,7 @@ export default function WikiPage() {
       jumpToTargetNote(outlink.target_note_id);
       return;
     }
-    const local = allNotes.find(
+    const local = [...pages, ...allNotes].find(
       (n) => n.id === ref || n.title.trim().toLowerCase() === ref.trim().toLowerCase(),
     );
     if (local) {
@@ -445,6 +516,12 @@ export default function WikiPage() {
     setActiveNote((prev) => (prev?.id === id ? { ...prev, is_shared: shared } : prev));
   };
 
+  /** The entries keep their version, only the table of contents is written. */
+  const handleTopicsChanged = () => {
+    void loadWorkspace();
+    if (indexPage && selectedId === indexPage.id && !dirty) void loadNoteDetail(indexPage.id);
+  };
+
   /** The same for a row of the list and for the open entry. */
   const pageMenuItems = (page: WikiPageRef) => (
     <>
@@ -461,6 +538,17 @@ export default function WikiPage() {
         <Download className="size-3.5" />
         {t("notes.exportMd")}
       </DropdownMenuItem>
+      {!isWikiSystemPage(page) && (
+        <DropdownMenuItem
+          onClick={() => {
+            setDrawerOpen(false);
+            setMoveTarget(page);
+          }}
+        >
+          <FolderInput className="size-3.5" />
+          {t("wiki.moveToTopic")}
+        </DropdownMenuItem>
+      )}
       <DropdownMenuSeparator />
       <DropdownMenuItem
         variant="destructive"
@@ -508,7 +596,11 @@ export default function WikiPage() {
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="flex items-center gap-1.5 px-1 pb-2.5 md:px-0">
         <div className="glass-pill flex h-8.5 min-w-0 flex-1 items-center gap-2 rounded-[11px] px-2.5 transition-colors focus-within:border-primary/60">
-          <Search className="size-3.5 shrink-0 text-muted-foreground/75" />
+          {searching ? (
+            <LoaderCircle className="size-3.5 shrink-0 animate-spin text-muted-foreground/75" />
+          ) : (
+            <Search className="size-3.5 shrink-0 text-muted-foreground/75" />
+          )}
           <input
             placeholder={t("wiki.filterPagesPlaceholder")}
             value={filterQuery}
@@ -587,85 +679,35 @@ export default function WikiPage() {
           )}
         </div>
 
-        {/* Wiki Pages List */}
-        <div className="space-y-1">
-          <div className="flex items-center justify-between px-2 text-[11px] font-semibold text-muted-foreground">
-            <span>{t("wiki.pagesList")}</span>
-            <span className="font-mono">{regularPages.length}</span>
-          </div>
-
-          {loadingList ? (
-            <div className="py-8 text-center text-xs text-muted-foreground">
-              {t("common.loading")}
-            </div>
-          ) : regularPages.length === 0 ? (
-            <div className="px-2 py-6 text-center text-xs text-muted-foreground">
-              {filterQuery ? t("wiki.noMatchingItems") : t("wiki.pagesEmptyTitle")}
-            </div>
-          ) : (
-            <div className="space-y-0.5">
-              {regularPages.map((p) => {
-                const active = selectedId === p.id;
-                return (
-                  <div
-                    key={p.id}
-                    className={`group flex w-full items-center gap-1 rounded-xl pr-1.5 transition-colors ${
-                      active
-                        ? "glass-active-row text-foreground"
-                        : "text-foreground/85 hover:bg-foreground/[0.045]"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => selectPage(p.id)}
-                      className="flex min-w-0 flex-1 items-center gap-2 py-2 pl-2.5 text-left"
-                    >
-                      <EmbeddingBadge
-                        status={p.embedding_status}
-                        side="right"
-                        className="size-3.5"
-                        fallback={
-                          <FileText
-                            className={`size-3.5 shrink-0 ${
-                              active ? "text-primary" : "text-muted-foreground/70"
-                            }`}
-                          />
-                        }
-                      />
-                      <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
-                        {p.title}
-                      </span>
-                      {p.is_shared && (
-                        <SimpleTooltip content={t("notes.sharedBadge")} side="right">
-                          <span className="shrink-0 text-emerald-500/85">
-                            <Globe className="size-3" />
-                          </span>
-                        </SimpleTooltip>
-                      )}
-                    </button>
-                    <DropdownMenu>
-                      <SimpleTooltip content={t("notes.moreActions")} side="right">
-                        <DropdownMenuTrigger
-                          aria-label={t("notes.moreActions")}
-                          className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-opacity outline-none hover:bg-foreground/[0.08] hover:text-foreground md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100 data-[popup-open]:opacity-100"
-                        >
-                          <MoreHorizontal className="size-3.5" />
-                        </DropdownMenuTrigger>
-                      </SimpleTooltip>
-                      <DropdownMenuContent align="end" className="w-44">
-                        <DropdownMenuItem onClick={() => editPage(p.id)}>
-                          <FilePenLine className="size-3.5" />
-                          {t("common.edit")}
-                        </DropdownMenuItem>
-                        {pageMenuItems(p)}
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </div>
-                );
-              })}
-            </div>
+        <WikiPageList
+          pages={entries}
+          topics={topics}
+          matches={matches}
+          loading={loadingList}
+          selectedId={selectedId}
+          onSelect={selectPage}
+          onRenameTopic={(topic) => {
+            setDrawerOpen(false);
+            setRenameTarget(topic);
+          }}
+          onOrganize={
+            config?.has_active_llm
+              ? () => {
+                  setDrawerOpen(false);
+                  setOrganizeOpen(true);
+                }
+              : undefined
+          }
+          renderMenu={(p) => (
+            <>
+              <DropdownMenuItem onClick={() => editPage(p.id)}>
+                <FilePenLine className="size-3.5" />
+                {t("common.edit")}
+              </DropdownMenuItem>
+              {pageMenuItems(p)}
+            </>
           )}
-        </div>
+        />
       </div>
     </div>
   );
@@ -871,7 +913,7 @@ export default function WikiPage() {
                     onClick={() => setDrawerOpen(true)}
                     className="glass-card rounded-2xl p-3.5 text-left transition-colors hover:border-primary/40"
                   >
-                    <div className="font-mono text-lg font-bold">{regularPages.length}</div>
+                    <div className="font-mono text-lg font-bold">{entries.length}</div>
                     <div className="text-[11px] text-muted-foreground">{t("wiki.pagesList")}</div>
                   </button>
                   <button
@@ -902,7 +944,7 @@ export default function WikiPage() {
               )}
 
               {/* Recent Wiki Pages or Empty State */}
-              {regularPages.length === 0 ? (
+              {entries.length === 0 ? (
                 <div className="flex flex-col items-center rounded-3xl border border-dashed border-border/80 bg-card/50 px-6 py-10 text-center">
                   <MeowEmptyCat variant="sleeping" size={64} className="mb-3 opacity-90" />
                   <h3 className="text-sm font-semibold">{t("wiki.pagesEmptyTitle")}</h3>
@@ -947,7 +989,7 @@ export default function WikiPage() {
                     )}
                   </div>
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    {regularPages.slice(0, 8).map((p) => (
+                    {entries.slice(0, 8).map((p) => (
                       <button
                         key={p.id}
                         type="button"
@@ -1110,7 +1152,7 @@ export default function WikiPage() {
                         );
                         const exists =
                           Boolean(outlink && !outlink.is_broken) ||
-                          allNotes.some(
+                          [...pages, ...allNotes].some(
                             (n) =>
                               n.id === ref ||
                               n.title.trim().toLowerCase() === ref.trim().toLowerCase(),
@@ -1194,6 +1236,32 @@ export default function WikiPage() {
         noteId={shareTarget?.id ?? null}
         noteTitle={shareTarget?.title ?? ""}
         onShareStatusChanged={setPageShared}
+      />
+
+      <MoveToTopicDialog
+        target={
+          moveTarget && {
+            id: moveTarget.id,
+            title: moveTarget.title,
+            topic: topicOf(topics, moveTarget),
+          }
+        }
+        topics={usedTopics}
+        onClose={() => setMoveTarget(null)}
+        onChanged={handleTopicsChanged}
+      />
+
+      <RenameTopicDialog
+        topic={renameTarget}
+        onClose={() => setRenameTarget(null)}
+        onChanged={handleTopicsChanged}
+      />
+
+      <OrganizeTopicsDialog
+        open={organizeOpen}
+        topics={usedTopics}
+        onClose={() => setOrganizeOpen(false)}
+        onChanged={handleTopicsChanged}
       />
 
       {unsavedChanges.dialog}
