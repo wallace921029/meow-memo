@@ -489,3 +489,24 @@ async def test_mcp_task_tools_scopes_board_move_and_batch_subtasks(client):
         )
     )
     assert {p["key"] for p in projects_list["projects"]} == {"OPS", "APP"}
+
+
+@pytest.mark.asyncio
+async def test_a_restored_plan_has_its_tasks(client):
+    headers, _ = await register_and_headers(client, "planback", "planback@example.com")
+    plan = (await client.post("/api/v1/task-projects", json={"name": "旅行"}, headers=headers)).json()
+
+    async def add(title: str) -> str:
+        data = {"project_id": plan["id"], "title": title}
+        resp = await client.post("/api/v1/tasks", json=data, headers=headers)
+        assert resp.status_code in (200, 201), resp.text
+        return resp.json()["id"]
+
+    kept, gone = await add("订票"), await add("先删")
+    await client.delete(f"/api/v1/tasks/{gone}", headers=headers)
+    await client.delete(f"/api/v1/task-projects/{plan['id']}", headers=headers)
+    assert (await client.get(f"/api/v1/tasks/{kept}", headers=headers)).status_code == 404
+    resp = await client.post(f"/api/v1/trash/task_project/{plan['id']}/restore", headers=headers)
+    assert resp.status_code == 204, resp.text
+    assert (await client.get(f"/api/v1/tasks/{kept}", headers=headers)).status_code == 200
+    assert (await client.get(f"/api/v1/tasks/{gone}", headers=headers)).status_code == 404

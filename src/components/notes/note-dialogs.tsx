@@ -24,6 +24,10 @@ import { useValidation } from "@/hooks/use-validation";
 import { z } from "zod";
 import { requiredText } from "@/lib/validation";
 
+function countNotes(group: NoteGroup): number {
+  return group.children.reduce((sum, child) => sum + countNotes(child), group.note_count);
+}
+
 type ShareDialogProps = ComponentProps<typeof NoteShareDialog>;
 
 export interface NoteConflict {
@@ -258,7 +262,10 @@ export const NoteDialogs = memo(function NoteDialogs({
         open={Boolean(deleteGroupTarget)}
         onOpenChange={(open) => !open && actions.closeDeleteGroup()}
         title={t("notes.deleteGroupTitle")}
-        description={t("notes.deleteGroupDesc", { name: deleteGroupTarget?.name || "" })}
+        description={t("notes.deleteGroupDesc", {
+          name: deleteGroupTarget?.name || "",
+          count: deleteGroupTarget ? countNotes(deleteGroupTarget) : 0,
+        })}
         confirmLabel={t("notes.confirmDelete")}
         destructive
         onConfirm={() => {

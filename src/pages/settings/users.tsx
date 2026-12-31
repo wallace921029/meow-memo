@@ -95,7 +95,7 @@ export default function UsersAdminPage() {
   }, [query]);
 
   const loadUsers = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
+    if (signal) setLoading(true);
     try {
       const params: Record<string, string | number> = {
         limit: PAGE_SIZE,

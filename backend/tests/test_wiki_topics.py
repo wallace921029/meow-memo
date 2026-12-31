@@ -282,17 +282,30 @@ async def test_delete_topic(client, model):
     url = f"/api/v1/wiki/topics/{notes['协程']['group_id']}"
     assert (await client.delete(url, headers=headers)).json() == {"changed": 1}
     assert (await client.delete(url, headers=headers)).status_code == 404
-    topics, notes = await _wiki(client, headers)
-    assert topics == {"协程": None}
-    assert "编程" not in await _index(client, headers)
-    # It can be sorted again, and what was in the trash comes back to the Wiki.
-    assert await _suggest(client, headers, model, moves={"开发": ["协程"]}) == {"协程": (None, "开发")}
+    entry = notes["协程"]
+    assert (await _wiki(client, headers))[0] == {}
+    index = await _index(client, headers)
+    assert "编程" not in index and "协程" not in index
     trash = (await client.get("/api/v1/trash", headers=headers)).json()
-    items = trash["items"] if isinstance(trash, dict) else trash
-    assert [i["title"] for i in items] == ["旧文"]
-    resp = await client.post(f"/api/v1/trash/note/{items[0]['id']}/restore", headers=headers)
-    assert resp.status_code in (200, 204), resp.text
-    assert (await _wiki(client, headers))[0] == {"协程": None, "旧文": None}
+    items = {i["title"]: i for i in (trash["items"] if isinstance(trash, dict) else trash)}
+    assert set(items) == {"旧文", "协程", "编程"}
+
+    async def restore(title: str) -> None:
+        item = items[title]
+        resp = await client.post(
+            f"/api/v1/trash/{item['resource_type']}/{item['id']}/restore", headers=headers
+        )
+        assert resp.status_code in (200, 204), resp.text
+
+    # Alone, an entry comes back to the Wiki. The topic brings what was deleted with it.
+    await restore("旧文")
+    assert (await _wiki(client, headers))[0] == {"旧文": None}
+    await restore("编程")
+    topics, notes = await _wiki(client, headers)
+    assert topics == {"旧文": None, "协程": "编程"}
+    assert notes["协程"]["id"] == entry["id"]
+    index = await _index(client, headers)
+    assert "## 编程" in index and index.count("[[协程]]") == 1
 
 
 async def _next_run(value) -> None:

@@ -14,7 +14,7 @@ from app.core.embedding_chunks import move_embeddings
 from app.core.embedding_models import move_embedding_configs
 from app.models.models import EmbeddingChunk, Note
 from app.services import embedding as embedding_service
-from tests.conftest import new_invite_code, register_and_headers
+from tests.conftest import new_invite_code, register_and_headers, turn_on_vectors
 
 URL = "/api/v1/settings/embedding"
 OPENROUTER = {
@@ -51,6 +51,7 @@ def provider(monkeypatch) -> Provider:
 
 
 async def _add(client, headers, body, status=201) -> dict:
+    await turn_on_vectors(client, headers)
     resp = await client.post(f"{URL}/models", json=body, headers=headers)
     assert resp.status_code == status, resp.text
     return resp.json()

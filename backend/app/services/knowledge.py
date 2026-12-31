@@ -43,6 +43,7 @@ from app.schemas.knowledge import (
     KnowledgeTextCreate,
     KnowledgeUrlCreate,
 )
+from app.services import wiki_sources
 from app.services.audit import ActorContext, record_audit
 from app.services.document_text import (
     DOCUMENT_EXTENSIONS,
@@ -171,11 +172,20 @@ async def update_base(
 async def delete_base(db: AsyncSession, actor: ActorContext, base_id: str) -> None:
     """Its documents stay as they are: hidden with the base and back when it is restored."""
     base = await get_base(db, actor.tenant_id, base_id)
-    base.deleted_at = utcnow()
+    documents = await db.scalars(
+        select(KnowledgeDocument.id).where(
+            KnowledgeDocument.base_id == base.id, KnowledgeDocument.deleted_at.is_(None)
+        )
+    )
+    deleted = {("document", id_) for id_ in documents}
+    now = utcnow()
+    dropped = await wiki_sources.trash_entries(db, actor, actor.tenant_id, deleted, now)
+    base.deleted_at = now
     await record_audit(
         db, actor, "delete_knowledge_base", "knowledge_base", base.id, f"软删除知识库「{base.name}」"
     )
     await db.commit()
+    await wiki_sources.update_index(db, actor.tenant_id, dropped)
 
 
 # --- Documents ---------------------------------------------------------------
@@ -599,7 +609,11 @@ async def update_document(
 
 async def delete_document(db: AsyncSession, actor: ActorContext, document_id: str) -> None:
     document, base = await get_document_row(db, actor.tenant_id, document_id)
-    document.deleted_at = utcnow()
+    now = utcnow()
+    dropped = await wiki_sources.trash_entries(
+        db, actor, actor.tenant_id, {("document", document.id)}, now
+    )
+    document.deleted_at = now
     await record_audit(
         db,
         actor,
@@ -609,6 +623,7 @@ async def delete_document(db: AsyncSession, actor: ActorContext, document_id: st
         f"软删除知识库「{base.name}」的文档「{document.title}」",
     )
     await db.commit()
+    await wiki_sources.update_index(db, actor.tenant_id, dropped)
 
 
 async def retry_document(

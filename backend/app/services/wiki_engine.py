@@ -111,7 +111,7 @@ async def get_wiki_config(db: AsyncSession, tenant_id: str) -> WikiConfigOut:
         wiki_group_name=group_name,
         custom_schema=custom_schema,
         effective_schema=_build_effective_schema(custom_schema),
-        auto_embedding=bool(cfg.auto_embedding) if cfg is not None else True,
+        auto_embedding=bool(cfg.auto_embedding) if cfg is not None else False,
         auto_wiki_compile=bool(cfg.auto_wiki_compile) if cfg is not None else False,
         auto_wiki_organize=bool(cfg.auto_wiki_organize) if cfg is not None else False,
         has_active_llm=(active_llm is not None),
@@ -121,7 +121,7 @@ async def get_wiki_config(db: AsyncSession, tenant_id: str) -> WikiConfigOut:
 
 
 async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationStatusOut:
-    from app.services.wiki_worker import get_automation_runtime
+    from app.services.wiki_worker import get_automation_runtime, wiki_group_ids
 
     # Read first: the counts of a run that has ended have to be the final ones.
     runtime = get_automation_runtime(tenant_id)
@@ -131,7 +131,8 @@ async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationS
     active_emb = next((m for m in emb_overview.models if m.is_active), None)
     lint = await wiki_links_service.lint_wiki_graph(db, tenant_id, group_id=cfg.wiki_group_id)
     embedding_missing = active_emb is not None and emb_overview.indexed_count < emb_overview.indexable_count
-    jobs = await wiki_jobs.get_status(db, tenant_id) if cfg.auto_wiki_compile else wiki_jobs.JobStatus()
+    jobs = await wiki_jobs.get_status(db, tenant_id)
+    wiki_groups = await wiki_group_ids(db, tenant_id)
     part: tuple[int, int] | None = runtime["wiki_current_part"]  # type: ignore[assignment]
     return AutomationStatusOut(
         auto_embedding=cfg.auto_embedding,
@@ -149,9 +150,12 @@ async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationS
         active_llm_model=cfg.active_llm_model,
         wiki_compiled_docs=lint.stats.cited_document_count,
         wiki_uncompiled_docs=lint.stats.uncompiled_document_count,
+        wiki_source_count=await wiki_jobs.count_sources(db, tenant_id, wiki_groups),
+        wiki_unbuilt_count=await wiki_jobs.count_unbuilt(db, tenant_id, wiki_groups),
         # The item in progress still counts as waiting in the database.
         wiki_queue_pending=max(0, jobs.waiting - int(runtime["wiki_current_item"] is not None)),
         wiki_running=bool(runtime["wiki_running"]),
+        wiki_build_requested=bool(row.wiki_build_requested) if row else False,
         wiki_current_item=runtime["wiki_current_item"],  # type: ignore[arg-type]
         wiki_current_part=part[0] if part else None,
         wiki_current_parts=part[1] if part else None,
@@ -160,7 +164,8 @@ async def get_automation_status(db: AsyncSession, tenant_id: str) -> AutomationS
             for item in jobs.held
         ],
         wiki_last_error=jobs.last_error,
-        wiki_retry_at=jobs.retry_at,
+        # Only automatic building tries again by itself.
+        wiki_retry_at=jobs.retry_at if cfg.auto_wiki_compile else None,
         wiki_failed_count=jobs.failed,
         auto_wiki_organize=cfg.auto_wiki_organize,
         wiki_organized_at=ensure_utc(row.topics_organized_at) if row else None,
@@ -183,7 +188,7 @@ async def update_wiki_config(
         cfg = WikiConfig(
             tenant_id=actor.tenant_id,
             custom_schema="",
-            auto_embedding=True,
+            auto_embedding=False,
             auto_wiki_compile=False,
         )
         db.add(cfg)
@@ -236,10 +241,40 @@ async def update_wiki_config(
         # Also when it was on before: that is how failed items are tried again.
         if payload.auto_wiki_compile:
             await resume_auto_wiki(db, actor.tenant_id)
-        else:
+        elif not cfg.wiki_build_requested:
             stop_tenant_wiki_worker(actor.tenant_id)
 
     return await get_wiki_config(db, actor.tenant_id)
+
+
+async def build_wiki_once(db: AsyncSession, actor: ActorContext) -> None:
+    """Build everything that is not in the Wiki yet. What is saved later is left for the next time."""
+    from app.services.wiki_worker import resume_auto_wiki
+
+    if await llm_service.get_active_llm_model(db, actor.tenant_id) is None:
+        raise HTTPException(status_code=400, detail="请先在「设置 → AI 配置」启用一个大模型")
+    cfg = await _get_or_init_config_row(db, actor.tenant_id)
+    if cfg is None:
+        cfg = WikiConfig(tenant_id=actor.tenant_id, custom_schema="")
+        db.add(cfg)
+    cfg.wiki_build_requested = True
+    await db.flush()
+    await record_audit(db, actor, "build_wiki", "wiki", cfg.id, "手动构建 Wiki")
+    await db.commit()
+    await resume_auto_wiki(db, actor.tenant_id)
+
+
+async def stop_building_wiki(db: AsyncSession, actor: ActorContext) -> None:
+    """What is not done yet stays in the queue for the next time."""
+    from app.services.wiki_worker import stop_tenant_wiki_worker
+
+    cfg = await _get_or_init_config_row(db, actor.tenant_id)
+    if cfg is None or not cfg.wiki_build_requested:
+        return
+    cfg.wiki_build_requested = False
+    await db.commit()
+    if not cfg.auto_wiki_compile:
+        stop_tenant_wiki_worker(actor.tenant_id)
 
 
 async def ensure_wiki_group(

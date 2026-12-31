@@ -739,6 +739,9 @@ async def _take_step(
         )
     # Ends the read transaction, so that edits made in the meantime are seen below.
     await db.commit()
+    if parts and not await _any_left(db, parts):
+        # Deleted while the model was working, so no entry may be made from them any more.
+        plan = _Plan(refused=plan.refused)
 
     compiled = await _write_entries(
         db, actor, plan, wiki_group.id, topics if wiki_group.id == config.wiki_group_id else None
@@ -765,10 +768,13 @@ async def _take_step(
     done = {source.key: source.progress for source in queue.finished}
     progress_out: list[WikiSourceProgressOut] = []
     entry_ids = [note.note_id for note in compiled]
+    created_ids = [note.note_id for note in compiled if note.action == "created"]
     for part in parts:
         source = part.source
         progress = replace(
-            source.progress.add(source.text, part.end, entry_ids, refused=plan.refused),
+            source.progress.add(
+                source.text, part.end, entry_ids, created=created_ids, refused=plan.refused
+            ),
             parts=part.total,
         )
         if part.is_last:
@@ -804,6 +810,16 @@ async def _take_step(
         index_note_id=index_id,
         log_note_id=log_id,
     )
+
+
+async def _any_left(db: AsyncSession, parts: list[_Part]) -> bool:
+    for source in {part.source.key: part.source for part in parts}.values():
+        model = KnowledgeDocument if source.kind == "document" else Note
+        if await db.scalar(
+            select(model.id).where(model.id == source.id, model.deleted_at.is_(None))
+        ):
+            return True
+    return False
 
 
 def _log_line(

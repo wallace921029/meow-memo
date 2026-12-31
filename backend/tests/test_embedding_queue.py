@@ -15,7 +15,7 @@ from app.core import database
 from app.models.models import EmbeddingChunk, Note
 from app.services import embedding as embedding_service
 from app.services import embedding_queue, wiki_compile, wiki_jobs
-from tests.conftest import new_invite_code, register_and_headers
+from tests.conftest import new_invite_code, register_and_headers, turn_on_vectors
 
 MODEL = {"provider": "openrouter", "api_key": "sk-or-v1-abc", "model": "m"}
 
@@ -60,6 +60,7 @@ async def _account(client, name: str, invite_code: str | None = None) -> dict:
     headers, _ = await register_and_headers(
         client, name, f"{name}@example.com", invite_code=invite_code
     )
+    await turn_on_vectors(client, headers)
     resp = await client.post("/api/v1/settings/embedding/models", json=MODEL, headers=headers)
     assert resp.status_code == 201, resp.text
     return headers

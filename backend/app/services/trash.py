@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 from fastapi import HTTPException
-from sqlalchemy import and_, delete, desc, or_, select
+from sqlalchemy import and_, delete, desc, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import ensure_utc, utcnow
@@ -32,6 +34,7 @@ from app.services.embedding import (
 from app.services.embedding_queue import embed_after_save
 from app.services.files import cleanup_storage_objects, delete_files_for_resources
 from app.services.knowledge_queue import wake_workers
+from app.services import wiki_sources
 from app.services.notes import make_excerpt
 
 # Records restored and purged without side effects on others: resource type -> (model, name column, label used in messages).
@@ -318,6 +321,77 @@ async def list_trash(db: AsyncSession, tenant_id: str) -> list[TrashItemOut]:
     return items
 
 
+async def _live_group_id(db: AsyncSession, group_id: str | None) -> str | None:
+    """The folder, or the closest one above it that is not in the trash itself."""
+    while group_id is not None:
+        group = await db.get(NoteGroup, group_id)
+        if group is None:
+            return None
+        if group.deleted_at is None:
+            return group.id
+        group_id = group.parent_id
+    return None
+
+
+async def _restore_notes(db: AsyncSession, actor: ActorContext, notes: list[Note]) -> None:
+    """Commits. The notes have to be in folders that are not in the trash."""
+    from app.services.wiki_links import relink_broken_links_for_note, sync_note_links
+    from app.services.wiki_topics import list_restored
+
+    for note in notes:
+        note.deleted_at = None
+    await db.flush()
+    for note in notes:
+        await sync_note_links(db, note)
+        await relink_broken_links_for_note(db, note)
+    await db.commit()
+    await list_restored(db, actor, notes)
+    for note in notes:
+        await embed_after_save(db, actor.tenant_id, "note", note.id, build_note_texts(note))
+
+
+async def _entries_of(
+    db: AsyncSession, actor: ActorContext, notes: list[Note], deleted_at: datetime | None
+) -> list[Note]:
+    """Wiki entries that went to the trash because these notes did."""
+    if deleted_at is None:
+        return []
+    ids = {note.id for note in notes}
+    sources = {("note", note.id): note.title for note in notes}
+    found = await wiki_sources.find_trashed_entries(db, actor.tenant_id, sources, {deleted_at})
+    return [entry for entry in found if entry.id not in ids]
+
+
+async def _restore_group(db: AsyncSession, actor: ActorContext, group: NoteGroup) -> None:
+    """Also restores what was deleted together with the folder, but nothing deleted before that."""
+    deleted_at = group.deleted_at
+    group.parent_id = await _live_group_id(db, group.parent_id)
+    deleted = await db.scalars(
+        select(NoteGroup).where(
+            NoteGroup.tenant_id == actor.tenant_id, NoteGroup.deleted_at == deleted_at
+        )
+    )
+    children: dict[str | None, list[NoteGroup]] = {}
+    for other in deleted.all():
+        if other.id != group.id:
+            children.setdefault(other.parent_id, []).append(other)
+    groups = [group]
+    for parent in groups:
+        groups.extend(children.get(parent.id, []))
+    notes = await db.scalars(
+        select(Note).where(
+            Note.tenant_id == actor.tenant_id,
+            Note.group_id.in_([g.id for g in groups]),
+            Note.deleted_at == deleted_at,
+        )
+    )
+    restored = list(notes.all())
+    restored += await _entries_of(db, actor, restored, deleted_at)
+    for g in groups:
+        g.deleted_at = None
+    await _restore_notes(db, actor, restored)
+
+
 async def restore_trash_item(
     db: AsyncSession, actor: ActorContext, resource_type: str, item_id: str
 ) -> None:
@@ -330,14 +404,10 @@ async def restore_trash_item(
         item = res.scalar_one_or_none()
         if not item:
             raise HTTPException(status_code=404, detail="回收站中未找到该笔记")
-        item.deleted_at = None
-        from app.services.wiki_links import relink_broken_links_for_note, sync_note_links
-
-        await sync_note_links(db, item)
-        await relink_broken_links_for_note(db, item)
+        entries = await _entries_of(db, actor, [item], item.deleted_at)
+        item.group_id = await _live_group_id(db, item.group_id)
         await record_audit(db, actor, "restore_note", "note", item.id, f"从回收站恢复笔记「{item.title}」")
-        await db.commit()
-        await embed_after_save(db, actor.tenant_id, "note", item.id, build_note_texts(item))
+        await _restore_notes(db, actor, [item, *entries])
         return
 
     if resource_type == "memory":
@@ -368,9 +438,8 @@ async def restore_trash_item(
         item = res.scalar_one_or_none()
         if not item:
             raise HTTPException(status_code=404, detail="回收站中未找到该分组")
-        item.deleted_at = None
         await record_audit(db, actor, "restore_note_group", "note_group", item.id, f"从回收站恢复分组「{item.name}」")
-        await db.commit()
+        await _restore_group(db, actor, item)
         return
 
     if resource_type == "todo":
@@ -385,6 +454,10 @@ async def restore_trash_item(
         if not item:
             raise HTTPException(status_code=404, detail="回收站中未找到该待办")
         item.deleted_at = None
+        if item.list_id is not None:
+            lst = await db.get(TodoList, item.list_id)
+            if lst is None or lst.deleted_at is not None:
+                item.list_id = None
         await record_audit(db, actor, "restore_todo", "todo", item.id, f"从回收站恢复待办「{item.title}」")
         await db.commit()
         return
@@ -400,6 +473,12 @@ async def restore_trash_item(
         item = res.scalar_one_or_none()
         if not item:
             raise HTTPException(status_code=404, detail="回收站中未找到该待办清单")
+        # Also what was deleted together with the list, but nothing deleted before that.
+        await db.execute(
+            update(TodoItem)
+            .where(TodoItem.list_id == item.id, TodoItem.deleted_at == item.deleted_at)
+            .values(deleted_at=None)
+        )
         item.deleted_at = None
         await record_audit(db, actor, "restore_todo_list", "todo_list", item.id, f"从回收站恢复待办清单「{item.name}」")
         await db.commit()
@@ -436,6 +515,11 @@ async def restore_trash_item(
         item = res.scalar_one_or_none()
         if not item:
             raise HTTPException(status_code=404, detail="回收站中未找到该计划")
+        await db.execute(
+            update(TaskItem)
+            .where(TaskItem.project_id == item.id, TaskItem.deleted_at == item.deleted_at)
+            .values(deleted_at=None)
+        )
         item.deleted_at = None
         await record_audit(
             db, actor, "restore_task_project", "task_project", item.id, f"从回收站恢复计划「{item.name}」"
@@ -445,16 +529,28 @@ async def restore_trash_item(
 
     if resource_type in KNOWLEDGE_RESOURCES:
         item, name, label = await _get_deleted_knowledge(db, actor.tenant_id, resource_type, item_id)
+        times = {item.deleted_at}
+        base_id = item.id
         if isinstance(item, KnowledgeDocument):
             # A document is only visible in a base that is not deleted itself.
+            base_id = item.base_id
             base = await db.get(KnowledgeBase, item.base_id)
-            if base is not None:
+            if base is not None and base.deleted_at is not None:
+                times.add(base.deleted_at)
                 base.deleted_at = None
         item.deleted_at = None
+        await db.flush()
+        documents = await db.execute(
+            select(KnowledgeDocument.id, KnowledgeDocument.title).where(
+                KnowledgeDocument.base_id == base_id, KnowledgeDocument.deleted_at.is_(None)
+            )
+        )
+        sources = {("document", id_): title for id_, title in documents}
+        entries = await wiki_sources.find_trashed_entries(db, actor.tenant_id, sources, times)
         await record_audit(
             db, actor, f"restore_{resource_type}", resource_type, item_id, f"从回收站恢复{label}「{name}」"
         )
-        await db.commit()
+        await _restore_notes(db, actor, entries)
         # It may have been deleted before it was processed.
         wake_workers()
         return

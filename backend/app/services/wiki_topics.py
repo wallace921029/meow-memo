@@ -125,7 +125,7 @@ async def load_topics(db: AsyncSession, tenant_id: str, root_id: str) -> WikiTop
     return topics
 
 
-async def _load_entries(db: AsyncSession, topics: WikiTopics) -> list[Note]:
+async def load_entries(db: AsyncSession, topics: WikiTopics) -> list[Note]:
     rows = await db.scalars(
         select(Note)
         .where(
@@ -143,7 +143,7 @@ async def _load_entries(db: AsyncSession, topics: WikiTopics) -> list[Note]:
 async def describe_topics(db: AsyncSession, topics: WikiTopics) -> str:
     """The list of topics for a prompt."""
     counts = Counter(
-        topics.name_by_group.get(note.group_id or "") for note in await _load_entries(db, topics)
+        topics.name_by_group.get(note.group_id or "") for note in await load_entries(db, topics)
     )
     lines = [f"- {name}（{counts[name]} 篇）" for name in topics.names if counts[name]]
     return "\n".join(lines) or "（还没有主题）"
@@ -226,6 +226,15 @@ def _put_entry(lines: list[str], section: str | None, entry: list[str]) -> None:
     lines.extend(["", f"## {section}", "", *entry])
 
 
+def _drop_entries(content: str, titles: Iterable[str]) -> str:
+    lines = content.split("\n")
+    keys = {title.strip().casefold() for title in titles}
+    for line in list(lines):
+        if (match := _ENTRY_LINE_RE.match(line)) and match.group(1).strip().casefold() in keys:
+            _take_entry(lines, match.group(1).strip().casefold())
+    return "\n".join(lines)
+
+
 def arrange_index(
     content: str, entries: Iterable[IndexEntry], topics: list[str], removed: Iterable[str] = ()
 ) -> str:
@@ -281,8 +290,12 @@ async def update_index(
     *,
     renamed: tuple[str, str] | None = None,
     removed: Iterable[str] = (),
+    dropped: Iterable[str] = (),
 ) -> str | None:
-    """Bring the table of contents in line with the topics, and add the entries with a summary."""
+    """Bring the table of contents in line with the topics, and add the entries with a summary.
+
+    The lines of the entries that were `dropped` are removed, unless another one has that title.
+    """
     summaries = summaries or {}
     pages = await db.scalars(
         select(Note)
@@ -311,11 +324,13 @@ async def update_index(
             topics.name_by_group.get(note.group_id or ""),
             summaries.get(note.title),
         )
-        for note in await _load_entries(db, topics)
+        for note in await load_entries(db, topics)
     ]
     # New entries are listed in the order in which they were written.
     order = {title: i for i, title in enumerate(summaries)}
     entries.sort(key=lambda entry: order.get(entry.title, -1))
+    live = {entry.title.strip().casefold() for entry in entries}
+    content = _drop_entries(content, [t for t in dropped if t.strip().casefold() not in live])
     arranged = arrange_index(content, entries, topics.names, removed)
 
     if index is None:
@@ -426,7 +441,7 @@ async def _propose(db: AsyncSession, tenant_id: str) -> _Proposal:
     from app.services.wiki_engine import extract_json_object
 
     topics = await _need_topics(db, tenant_id)
-    entries = await _load_entries(db, topics)
+    entries = await load_entries(db, topics)
     current = {n.id: topics.name_by_group.get(n.group_id or "") for n in entries}
     pinned = set((await _load_config(db, tenant_id)).topic_pins or [])
     # What the user keeps out of all topics is none of the model's business.
@@ -525,7 +540,7 @@ async def is_due(db: AsyncSession, tenant_id: str) -> bool:
     root_id = await get_root_id(db, tenant_id)
     if root_id is None:
         return False
-    entries = await _load_entries(db, await load_topics(db, tenant_id, root_id))
+    entries = await load_entries(db, await load_topics(db, tenant_id, root_id))
     organized_at = ensure_utc((await _load_config(db, tenant_id)).topics_organized_at)
     if organized_at is None:
         return bool(entries)
@@ -616,7 +631,7 @@ async def _move_entries(
     """
     topics = await _need_topics(db, actor.tenant_id)
     topic_of = {gid: topic_id for topic_id, ids in topics.members.items() for gid in ids}
-    group_of = {note.id: note.group_id or "" for note in await _load_entries(db, topics)}
+    group_of = {note.id: note.group_id or "" for note in await load_entries(db, topics)}
     moved: dict[str, str | None] = {}
     left: set[str] = set()
     for note_id, name in wanted.items():
@@ -659,7 +674,7 @@ async def assign_topics(
     *,
     reviewed: bool = False,
 ) -> WikiTopicsChangedOut:
-    entries = {n.id for n in await _load_entries(db, await _need_topics(db, actor.tenant_id))}
+    entries = {n.id for n in await load_entries(db, await _need_topics(db, actor.tenant_id))}
     wanted = {a.note_id: clean_topic_name(a.topic) for a in assignments if a.note_id in entries}
     if not wanted:
         raise HTTPException(status_code=404, detail="词条不存在或已被删除")
@@ -704,17 +719,40 @@ async def rename_topic(
 async def delete_topic(
     db: AsyncSession, actor: ActorContext, group_id: str
 ) -> WikiTopicsChangedOut:
-    """Remove the topic. Its entries stay in the Wiki and are up for sorting again."""
-    topics = await _need_topics(db, actor.tenant_id)
-    _need_topic(topics, group_id)
-    members = set(topics.members[group_id])
-    ids = [n.id for n in await _load_entries(db, topics) if n.group_id in members]
-    if ids:
-        await _move_entries(db, actor, dict.fromkeys(ids))
-    else:
-        await _remove_empty_topics(db, topics, [group_id])
-    config = await _load_config(db, actor.tenant_id)
-    config.topic_pins = [i for i in config.topic_pins or [] if i not in ids]
-    config.topics_organized_at = None
-    await db.commit()
-    return WikiTopicsChangedOut(changed=len(ids))
+    """Move the topic to the trash, with its entries."""
+    _need_topic(await _need_topics(db, actor.tenant_id), group_id)
+    return WikiTopicsChangedOut(changed=len(await delete_folder(db, actor, group_id)))
+
+
+async def delete_folder(
+    db: AsyncSession, actor: ActorContext, group_id: str, *, delete_notes: bool = True
+) -> list[Note]:
+    """Delete any folder. If it is in the Wiki, the table of contents follows."""
+    root_id = await get_root_id(db, actor.tenant_id)
+    topics = await load_topics(db, actor.tenant_id, root_id) if root_id else None
+    if root_id is None or topics is None or group_id not in topics.name_by_group:
+        return await notes_service.delete_group(db, actor, group_id, delete_notes)
+    removed = [group.name for group in topics.groups if group.id == group_id]
+    # Entries that are kept stay in the Wiki.
+    notes = await notes_service.delete_group(
+        db, actor, group_id, delete_notes, keep_notes_in=root_id
+    )
+    dropped = [note.title for note in notes] if delete_notes else []
+    await update_index(db, actor, root_id, removed=removed, dropped=dropped)
+    return notes
+
+
+async def list_restored(db: AsyncSession, actor: ActorContext, notes: list[Note]) -> None:
+    """Put entries that are back from the trash into the table of contents, if they are missing."""
+    root_id = await get_root_id(db, actor.tenant_id)
+    if root_id is None:
+        return
+    topics = await load_topics(db, actor.tenant_id, root_id)
+    summaries = {
+        note.title: notes_service.make_excerpt(note.content or "", 80) or "Wiki 词条"
+        for note in notes
+        if note.group_id in {root_id, *topics.name_by_group}
+        and not is_wiki_system_title(note.title)
+    }
+    if summaries:
+        await update_index(db, actor, root_id, summaries)

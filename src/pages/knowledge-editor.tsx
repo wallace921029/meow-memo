@@ -5,9 +5,6 @@ import dayjs from "dayjs";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowLeft,
-  Columns2,
-  Edit3,
-  Eye,
   Hash,
   Library,
   Save,
@@ -21,7 +18,7 @@ import {
   resolvePreferredBaseId,
   setLastKnowledgeBaseId,
 } from "@/lib/knowledge";
-import { SPRING_GENTLE, SPRING_SNAPPY } from "@/lib/motion";
+import { SPRING_GENTLE } from "@/lib/motion";
 import type {
   KnowledgeBase,
   KnowledgeDocument,
@@ -31,14 +28,18 @@ import { BaseSelect } from "@/components/knowledge/base-select";
 import { DocumentPreview } from "@/components/knowledge/document-preview";
 import { SidebarExpandLogoButton } from "@/components/layout/app-shell";
 import { MarkdownSlashEditor } from "@/components/notes/markdown-slash-editor";
+import {
+  SPLIT_EDITOR_CLASS,
+  SPLIT_PREVIEW_CLASS,
+  ViewModeSwitch,
+  type EditorViewMode,
+} from "@/components/notes/view-mode-switch";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { Button } from "@/components/ui/button";
 import { SimpleTooltip } from "@/components/ui/simple-tooltip";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { TruncatedText } from "@/components/ui/truncated-tooltip";
-
-type EditorViewMode = "edit" | "split" | "preview";
 
 function deriveTitleFromContent(content: string): string {
   const fm = parseFrontmatter(content);
@@ -94,9 +95,7 @@ function Editor({
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [metaExpanded, setMetaExpanded] = useState(false);
-  const [viewMode, setViewMode] = useState<EditorViewMode>(() =>
-    typeof window !== "undefined" && window.innerWidth < 768 ? "edit" : "split",
-  );
+  const [viewMode, setViewMode] = useState<EditorViewMode>("split");
   const [loading, setLoading] = useState(Boolean(initialDocumentId));
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -260,38 +259,13 @@ function Editor({
           </Button>
 
           <div className="flex shrink-0 items-center gap-1">
-            {/* Mobile Edit / Preview Switcher */}
-            <div className="glass-pill flex rounded-[10px] p-0.5">
-              {(
-                [
-                  { id: "edit", label: t("notes.viewEdit"), icon: Edit3 },
-                  { id: "preview", label: t("notes.viewPreview"), icon: Eye },
-                ] as const
-              ).map(({ id, label, icon: Icon }) => {
-                const active =
-                  id === "edit" ? viewMode === "edit" || viewMode === "split" : viewMode === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => setViewMode(id)}
-                    className={`relative inline-flex items-center gap-1 rounded-[7px] px-2 py-1 text-[11.5px] font-medium transition-colors ${
-                      active ? "text-foreground" : "text-muted-foreground"
-                    }`}
-                  >
-                    {active && (
-                      <motion.span
-                        layoutId="knowledge-view-mode-pill-mobile"
-                        transition={SPRING_SNAPPY}
-                        className="glass-active-row absolute inset-0 rounded-[7px]"
-                      />
-                    )}
-                    <Icon className="relative z-10 size-3" />
-                    <span className="relative z-10">{label}</span>
-                  </button>
-                );
-              })}
-            </div>
+            {/* Mobile View Mode Switcher */}
+            <ViewModeSwitch
+              value={viewMode}
+              onChange={setViewMode}
+              layoutId="knowledge-view-mode-pill-mobile"
+              compact
+            />
 
             {/* Mobile Meta Toggle */}
             <Button
@@ -438,40 +412,11 @@ function Editor({
 
         <div className="flex shrink-0 items-center gap-1 @xl/toolbar:gap-1.5">
           {/* Markdown View Mode Switcher (Edit / Split / Preview) */}
-          <div className="glass-pill flex rounded-[11px] p-0.5">
-            {(
-              [
-                { id: "edit", label: t("notes.viewEdit"), icon: Edit3 },
-                { id: "split", label: t("notes.viewSplit"), icon: Columns2 },
-                { id: "preview", label: t("notes.viewPreview"), icon: Eye },
-              ] as const
-            ).map(({ id, label, icon: Icon }) => {
-              const active = viewMode === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  aria-label={label}
-                  title={label}
-                  aria-pressed={active}
-                  onClick={() => setViewMode(id)}
-                  className={`relative inline-flex items-center gap-1 rounded-[8px] px-2 py-1 text-[11.5px] font-medium transition-colors @2xl/toolbar:px-2.5 ${
-                    active ? "text-foreground" : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="knowledge-view-mode-pill-desktop"
-                      transition={SPRING_SNAPPY}
-                      className="glass-active-row absolute inset-0 rounded-[8px]"
-                    />
-                  )}
-                  <Icon className="relative z-10 size-3" />
-                  <span className="relative z-10 hidden @2xl/toolbar:inline">{label}</span>
-                </button>
-              );
-            })}
-          </div>
+          <ViewModeSwitch
+            value={viewMode}
+            onChange={setViewMode}
+            layoutId="knowledge-view-mode-pill-desktop"
+          />
 
           <SimpleTooltip
             content={metaExpanded ? t("notes.metaHide") : t("notes.metaShow")}
@@ -577,30 +522,26 @@ function Editor({
         initial={{ opacity: 0, y: 10 }}
         animate={{ opacity: 1, y: 0 }}
         transition={SPRING_GENTLE}
-        className="flex min-h-0 flex-1 overflow-hidden"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row"
       >
         {(viewMode === "edit" || viewMode === "split") && (
-          <MarkdownSlashEditor
-            inputRef={bodyInputRef}
-            value={text}
-            onChange={(nextValue) => {
-              setText(nextValue);
-              setDirty(true);
-            }}
-            placeholder={t("knowledge.editorBodyPlaceholder")}
-            className={
-              viewMode === "split"
-                ? "w-full md:w-1/2 md:border-r md:border-border/60"
-                : "w-full"
-            }
-          />
+          <div className={viewMode === "split" ? SPLIT_EDITOR_CLASS : "h-full w-full"}>
+            <MarkdownSlashEditor
+              inputRef={bodyInputRef}
+              value={text}
+              onChange={(nextValue) => {
+                setText(nextValue);
+                setDirty(true);
+              }}
+              placeholder={t("knowledge.editorBodyPlaceholder")}
+              className="h-full w-full"
+            />
+          </div>
         )}
         {(viewMode === "preview" || viewMode === "split") && (
           <div
-            className={`markdown-body h-full overflow-y-auto ${
-              viewMode === "split"
-                ? "hidden px-5 py-5 sm:px-8 sm:py-6 md:block md:w-1/2"
-                : "min-w-0 flex-1"
+            className={`markdown-body overflow-y-auto ${
+              viewMode === "split" ? SPLIT_PREVIEW_CLASS : "h-full min-w-0 flex-1"
             }`}
           >
             <div

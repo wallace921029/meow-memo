@@ -575,11 +575,15 @@ async def delete_group(
     db: AsyncSession,
     actor: ActorContext,
     group_id: str,
-    delete_notes: bool = False,
+    delete_notes: bool = True,
     *,
     keep_notes_in: str | None = None,
-) -> None:
-    """Without `delete_notes`, the notes go to `keep_notes_in`, by default outside of all folders."""
+) -> list[Note]:
+    """Move the folder to the trash, with the folders and notes in it. Returns these notes.
+
+    All of them get the same `deleted_at`, by which restoring the folder finds them again.
+    Without `delete_notes`, the notes go to `keep_notes_in`, by default outside of all folders.
+    """
     group, role, root_gid = await resolve_note_group_access(db, actor.tenant_id, group_id)
     if role != "owner":
         if not role_at_least(role, "editor") or root_gid == group.id:
@@ -604,10 +608,6 @@ async def delete_group(
         for child in children_map.get(gid, []):
             stack.append(child.id)
 
-    for g in all_groups:
-        if g.id in to_delete_ids:
-            g.deleted_at = now
-
     notes_res = await db.execute(
         select(Note).where(
             Note.tenant_id == group.tenant_id,
@@ -616,9 +616,24 @@ async def delete_group(
         )
     )
     fallback_parent = group.parent_id if role != "owner" else keep_notes_in
-    for note in notes_res.scalars().all():
+    notes = list(notes_res.scalars().all())
+    dropped: list[str] = []
+    if delete_notes:
+        from app.services import wiki_sources
+
+        # Its own entries, if the folder is in the Wiki, are deleted anyway.
+        deleted = {("note", note.id) for note in notes}
+        # Before anything is changed here, as it reads the folders again.
+        dropped = await wiki_sources.trash_entries(db, actor, group.tenant_id, deleted, now)
+    for g in all_groups:
+        if g.id in to_delete_ids:
+            g.deleted_at = now
+    for note in notes:
         if delete_notes:
             note.deleted_at = now
+            note.updated_by_user_id = actor.tenant_id
+            await sync_note_links(db, note)
+            await clear_inbound_links_for_note(db, note.id)
         else:
             note.group_id = fallback_parent
 
@@ -626,6 +641,9 @@ async def delete_group(
         db, actor, "delete_note_group", "note_group", group.id, f"软删除分组「{group.name}」"
     )
     await db.commit()
+    if dropped:
+        await wiki_sources.update_index(db, group.tenant_id, dropped)
+    return notes
 
 
 async def list_notes_page(
@@ -1097,7 +1115,13 @@ async def soft_delete_note(db: AsyncSession, actor: ActorContext, note_id: str) 
     if role != "owner":
         if not (role == "editor" and inherited_root_id is not None):
             raise HTTPException(status_code=403, detail="只有所有者可以删除该共享笔记")
-    note.deleted_at = utcnow()
+    from app.services import wiki_sources
+
+    now = utcnow()
+    dropped = await wiki_sources.trash_entries(
+        db, actor, note.tenant_id, {("note", note.id)}, now
+    )
+    note.deleted_at = now
     note.updated_by_user_id = actor.tenant_id
     await sync_note_links(db, note)
     await clear_inbound_links_for_note(db, note.id)
@@ -1105,6 +1129,7 @@ async def soft_delete_note(db: AsyncSession, actor: ActorContext, note_id: str) 
         db, actor, "delete_note", "note", note.id, f"软删除笔记「{note.title}」"
     )
     await db.commit()
+    await wiki_sources.update_index(db, note.tenant_id, dropped)
 
 
 async def export_all_notes_zip(db: AsyncSession, tenant_id: str) -> bytes:

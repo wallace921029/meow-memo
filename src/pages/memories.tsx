@@ -272,7 +272,8 @@ export default function MemoriesPage() {
         setLoadingMore(true);
         setLoadMoreError(false);
       } else {
-        setLoading(true);
+        // Reloading what is shown already happens in the background.
+        if (signal) setLoading(true);
         setLoadMoreError(false);
       }
       try {

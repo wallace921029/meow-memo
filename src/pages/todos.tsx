@@ -279,7 +279,8 @@ export default function TodosPage() {
         setLoadingMore(true);
         setLoadMoreError(false);
       } else {
-        setLoading(true);
+        // Reloading what is shown already happens in the background.
+        if (signal) setLoading(true);
         setLoadMoreError(false);
       }
       try {
@@ -1985,7 +1986,10 @@ export default function TodosPage() {
         open={Boolean(deleteListTarget)}
         onOpenChange={(open) => !open && setDeleteListTarget(null)}
         title={t("todos.listDeleteConfirmTitle")}
-        description={t("todos.listDeleteConfirmDesc", { name: deleteListTarget?.name || "" })}
+        description={t("todos.listDeleteConfirmDesc", {
+          name: deleteListTarget?.name || "",
+          count: deleteListTarget?.total_count ?? 0,
+        })}
         confirmLabel={t("common.delete")}
         destructive
         onConfirm={() => {

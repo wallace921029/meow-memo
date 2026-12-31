@@ -169,7 +169,7 @@ async def test_a_note_interrupted_by_a_stop_is_compiled_after_the_start(client, 
 
     model.during = None
     async with wiki_worker.run_automation_workers():
-        await _until(_no_jobs)
+        await _until(_settled)
     assert len(model.prompts) == 2
 
 

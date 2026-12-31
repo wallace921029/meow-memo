@@ -31,6 +31,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, getApiError } from "@/lib/api";
+import { toggleTaskLine } from "@/lib/toggle-task";
 import { cn } from "@/lib/utils";
 import { describeCompiling } from "@/lib/wiki-automation";
 import { downloadNote } from "@/lib/export-note";
@@ -51,17 +52,26 @@ import {
 } from "@/lib/wiki-topics";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { markIndexed, useEmbeddingProgress } from "@/hooks/use-embedding-progress";
+import { useStableHandlers } from "@/hooks/use-stable-handlers";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { useWikiAsk } from "@/hooks/use-wiki-ask";
 import { SidebarExpandLogoButton, SidebarPortal } from "@/components/layout/app-shell";
 import { useHideMobileDock } from "@/components/layout/shell-sidebar-context";
 import { MarkdownSlashEditor } from "@/components/notes/markdown-slash-editor";
+import { NotePreview, type NotePreviewActions } from "@/components/notes/note-preview";
+import {
+  SPLIT_EDITOR_CLASS,
+  SPLIT_PREVIEW_CLASS,
+  ViewModeSwitch,
+  type EditorViewMode,
+} from "@/components/notes/view-mode-switch";
 import { NoteShareDialog } from "@/components/notes/note-share-dialog";
 import { NoteLinksPanel } from "@/components/wiki/note-links-panel";
 import { NoLlmHint } from "@/components/wiki/no-llm-hint";
 import { NoteRevisionsDialog } from "@/components/wiki/note-revisions-dialog";
 import { WikilinkAutocomplete } from "@/components/wiki/wikilink-autocomplete";
 import { detectWikilinkQuery, type WikiAutocompleteMatch } from "@/components/wiki/wikilink-query";
+import { WikiBuildCard } from "@/components/wiki/wiki-build-card";
 import { WikiPageList } from "@/components/wiki/wiki-page-list";
 import {
   MoveToTopicDialog,
@@ -96,8 +106,10 @@ import type {
   WikiConfig,
 } from "@/types/api";
 
+const NO_FILE_RENDERERS = {};
+
 type WikiPageRef = Pick<Note, "id" | "title" | "is_shared" | "group_id">;
-type WorkbenchTab = "compile" | "lint" | "config" | "query";
+type WorkbenchTab = "lint" | "config" | "query";
 
 /** The most the server returns in one request. */
 const PAGE_SIZE = 500;
@@ -141,6 +153,7 @@ export default function WikiPage() {
   const [noteLinks, setNoteLinks] = useState<NoteLinksResponse | null>(null);
   const [loadingNote, setLoadingNote] = useState(!!selectedId);
   const [editing, setEditing] = useState(false);
+  const [viewMode, setViewMode] = useState<EditorViewMode>("split");
   const [creating, setCreating] = useState(false);
   // The new entry to open in the editor once it is loaded.
   const editOnLoadId = useRef<string | null>(null);
@@ -158,7 +171,7 @@ export default function WikiPage() {
 
   // Modals
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
-  const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>("compile");
+  const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>("lint");
   const [revisionsOpen, setRevisionsOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<WikiPageRef | null>(null);
   const [shareTarget, setShareTarget] = useState<WikiPageRef | null>(null);
@@ -198,12 +211,12 @@ export default function WikiPage() {
 
   // Poll automation status while background auto-wiki is actively running
   useEffect(() => {
-    if (!automation?.wiki_running) return;
+    if (!automation?.wiki_running && !automation?.wiki_build_requested) return;
     const timer = window.setInterval(() => {
       void loadWorkspace();
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [automation?.wiki_running, loadWorkspace]);
+  }, [automation?.wiki_running, automation?.wiki_build_requested, loadWorkspace]);
 
   const embeddingItems = useMemo(() => [...pages, activeNote], [pages, activeNote]);
   useEmbeddingProgress("note", embeddingItems, (ids) => {
@@ -212,7 +225,6 @@ export default function WikiPage() {
   });
 
   const loadNoteDetail = useCallback(async (id: string, signal?: AbortSignal) => {
-    if (!signal) setLoadingNote(true);
     try {
       const [noteRes, linksRes] = await Promise.all([
         api.get<Note>(`/notes/${id}`, { signal }),
@@ -225,6 +237,7 @@ export default function WikiPage() {
       setDraftContent(noteRes.data.content);
       setDirty(false);
       setEditing(editOnLoadId.current === id);
+      setViewMode("split");
       if (editOnLoadId.current === id) editOnLoadId.current = null;
     } catch (err) {
       if (signal?.aborted) return;
@@ -475,15 +488,33 @@ export default function WikiPage() {
     });
   };
 
+  const linkTargets = useMemo(() => [...pages, ...allNotes], [pages, allNotes]);
+  const previewActions = useStableHandlers<NotePreviewActions>({
+    openNoteRef: openWikilinkNote,
+    openKnowledgeRef: openWikilinkKb,
+    openNote: jumpToTargetNote,
+    openKnowledgeDoc: (docId) => navigate(`/knowledge/${docId}`),
+    createMissingNote: (title) => handleCreateWikiPage(title),
+    toggleTask: (line) => {
+      setDraftContent(replaceFrontmatterBody(draftContent, toggleTaskLine(editorBody, line)));
+      setDirty(true);
+    },
+  });
+
   const handleAnswerSaved = async (note: Note) => {
     await loadWorkspace();
     selectPage(note.id);
   };
 
+  const startEditing = () => {
+    setViewMode("split");
+    setEditing(true);
+  };
+
   const editPage = (id: string) => {
     if (activeNote?.id === id) {
       setDrawerOpen(false);
-      setEditing(true);
+      startEditing();
       return;
     }
     unsavedChanges.guard(() => {
@@ -516,6 +547,10 @@ export default function WikiPage() {
     try {
       await api.delete(`/wiki/topics/${deleteTopicTarget.id}`);
       setDeleteTopicTarget(null);
+      if (activeNote && topicOf(topics, activeNote)?.id === deleteTopicTarget.id) {
+        unsavedChanges.release();
+        selectPage(null);
+      }
       handleTopicsChanged();
     } catch (err) {
       toast.add({ title: getApiError(err), type: "error" });
@@ -571,10 +606,6 @@ export default function WikiPage() {
         </DropdownMenuTrigger>
       </SimpleTooltip>
       <DropdownMenuContent align="end" className="w-48">
-        <DropdownMenuItem onClick={() => openWorkbench("compile")}>
-          <Sparkles className="size-3.5 text-primary" />
-          {t("wiki.compileToWiki")}
-        </DropdownMenuItem>
         <DropdownMenuItem onClick={() => openWorkbench("lint")}>
           <Stethoscope className="size-3.5" />
           {t("wiki.tabLint")}
@@ -769,7 +800,7 @@ export default function WikiPage() {
           <div className="flex-1 overflow-y-auto px-4 py-6 pb-[calc(6rem+env(safe-area-inset-bottom))] sm:px-8 md:pb-10">
             <div className="mx-auto max-w-3xl space-y-6">
               {/* Auto-Wiki live banner */}
-              {automation?.wiki_running && (
+              {automation?.wiki_running && inConversation && (
                 <div className="flex items-center gap-2.5 rounded-2xl border border-primary/30 bg-primary/[0.06] px-4 py-2.5 text-xs text-primary">
                   <LoaderCircle className="size-4 shrink-0 animate-spin" />
                   <span className="min-w-0 flex-1 truncate font-medium">
@@ -806,6 +837,10 @@ export default function WikiPage() {
                 {config && !config.has_active_llm && <NoLlmHint />}
               </div>
 
+              {automation && !inConversation && (
+                <WikiBuildCard status={automation} onChanged={() => void loadWorkspace()} />
+              )}
+
               {/* Stats & Quick Actions Strip */}
               {automation && !inConversation && (
                 <div className="grid grid-cols-3 gap-2.5">
@@ -817,30 +852,18 @@ export default function WikiPage() {
                     <div className="font-mono text-lg font-bold">{entries.length}</div>
                     <div className="text-[11px] text-muted-foreground">{t("wiki.pagesList")}</div>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => openWorkbench("compile")}
-                    className="glass-card rounded-2xl p-3.5 text-left transition-colors hover:border-primary/40"
-                  >
+                  <div className="glass-card rounded-2xl p-3.5">
                     <div className="font-mono text-lg font-bold text-cyan-600 dark:text-cyan-400">
-                      {automation.wiki_compiled_docs}
+                      {Math.max(0, automation.wiki_source_count - automation.wiki_unbuilt_count)}
                     </div>
-                    <div className="text-[11px] text-muted-foreground">
-                      {t("wiki.statCitedDocs")}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openWorkbench("compile")}
-                    className="glass-card rounded-2xl p-3.5 text-left transition-colors hover:border-primary/40"
-                  >
+                    <div className="text-[11px] text-muted-foreground">{t("wiki.statBuilt")}</div>
+                  </div>
+                  <div className="glass-card rounded-2xl p-3.5">
                     <div className="font-mono text-lg font-bold text-amber-600 dark:text-amber-400">
-                      {automation.wiki_uncompiled_docs}
+                      {automation.wiki_unbuilt_count}
                     </div>
-                    <div className="text-[11px] text-muted-foreground">
-                      {t("wiki.statUncompiledDocs")}
-                    </div>
-                  </button>
+                    <div className="text-[11px] text-muted-foreground">{t("wiki.statUnbuilt")}</div>
+                  </div>
                 </div>
               )}
 
@@ -853,14 +876,6 @@ export default function WikiPage() {
                     {t("wiki.pagesEmptyDesc")}
                   </p>
                   <div className="mt-4 flex flex-wrap justify-center gap-2">
-                    <Button
-                      size="sm"
-                      className="rounded-xl"
-                      onClick={() => openWorkbench("compile")}
-                    >
-                      <Sparkles className="size-3.5" />
-                      {t("wiki.compileToWiki")}
-                    </Button>
                     <Button
                       size="sm"
                       variant="outline"
@@ -922,7 +937,7 @@ export default function WikiPage() {
       ) : (
         /* Wiki Page Reader & Editor */
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div className="flex h-12.5 shrink-0 items-center gap-1.5 border-b border-border/60 px-3 sm:px-4">
+          <div className="@container/toolbar flex h-12.5 shrink-0 items-center gap-1.5 border-b border-border/60 px-3 sm:px-4">
             <SidebarExpandLogoButton />
             <Button
               variant="ghost"
@@ -953,6 +968,13 @@ export default function WikiPage() {
 
             {editing ? (
               <>
+                <div className="hidden md:block">
+                  <ViewModeSwitch
+                    value={viewMode}
+                    onChange={setViewMode}
+                    layoutId="wiki-view-mode-pill-desktop"
+                  />
+                </div>
                 <Button
                   variant="outline"
                   size="sm"
@@ -1002,7 +1024,7 @@ export default function WikiPage() {
                   aria-label={t("common.edit")}
                   className="h-8 shrink-0 rounded-[10px] px-2 text-xs sm:px-3"
                   disabled={!activeNote}
-                  onClick={() => setEditing(true)}
+                  onClick={startEditing}
                 >
                   <FilePenLine className="size-3.5" />
                   <span className="hidden sm:inline">{t("common.edit")}</span>
@@ -1016,26 +1038,64 @@ export default function WikiPage() {
               {t("common.loading")}
             </div>
           ) : editing ? (
-            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-              <MarkdownSlashEditor
-                inputRef={bodyInput}
-                value={editorBody}
-                onChange={(nextBody) => {
-                  setDraftContent(replaceFrontmatterBody(draftContent, nextBody));
-                  setDirty(true);
-                  const caret = bodyInput.current?.selectionStart ?? nextBody.length;
-                  setWikiAutoMatch(detectWikilinkQuery(nextBody, caret));
-                }}
-                className="h-full w-full"
-              />
-              <WikilinkAutocomplete
-                match={wikiAutoMatch}
-                notes={allNotes}
-                currentNoteId={activeNote?.id}
-                onSelect={handleInsertWikilink}
-                onClose={() => setWikiAutoMatch(null)}
-              />
-            </div>
+            <>
+              <div className="flex shrink-0 justify-center border-b border-border/60 py-1.5 md:hidden">
+                <ViewModeSwitch
+                  value={viewMode}
+                  onChange={setViewMode}
+                  layoutId="wiki-view-mode-pill-mobile"
+                  compact
+                />
+              </div>
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+                {viewMode !== "preview" && (
+                  <div
+                    className={`relative flex min-h-0 flex-col overflow-hidden ${
+                      viewMode === "split" ? SPLIT_EDITOR_CLASS : "h-full w-full"
+                    }`}
+                  >
+                    <MarkdownSlashEditor
+                      inputRef={bodyInput}
+                      value={editorBody}
+                      onChange={(nextBody) => {
+                        setDraftContent(replaceFrontmatterBody(draftContent, nextBody));
+                        setDirty(true);
+                        const caret = bodyInput.current?.selectionStart ?? nextBody.length;
+                        setWikiAutoMatch(detectWikilinkQuery(nextBody, caret));
+                      }}
+                      className="h-full w-full"
+                    />
+                    <WikilinkAutocomplete
+                      match={wikiAutoMatch}
+                      notes={allNotes}
+                      currentNoteId={activeNote?.id}
+                      onSelect={handleInsertWikilink}
+                      onClose={() => setWikiAutoMatch(null)}
+                    />
+                  </div>
+                )}
+                {viewMode !== "edit" && (
+                  <div
+                    className={`markdown-body overflow-y-auto ${
+                      viewMode === "split"
+                        ? SPLIT_PREVIEW_CLASS
+                        : "h-full min-w-0 flex-1 px-5 py-6 sm:px-8"
+                    }`}
+                  >
+                    <div className={viewMode === "split" ? "" : "mx-auto max-w-3xl"}>
+                      <NotePreview
+                        body={editorBody}
+                        fileRenderers={NO_FILE_RENDERERS}
+                        notes={linkTargets}
+                        links={noteLinks}
+                        readOnly={false}
+                        actions={previewActions}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </>
           ) : (
             <div className="markdown-body flex-1 overflow-y-auto px-5 py-6 pb-[calc(env(safe-area-inset-bottom)+28px)] sm:px-8">
               <div className="mx-auto max-w-3xl">
@@ -1172,7 +1232,10 @@ export default function WikiPage() {
         open={Boolean(deleteTopicTarget)}
         onOpenChange={(open) => !open && setDeleteTopicTarget(null)}
         title={t("wiki.deleteTopicTitle")}
-        description={t("wiki.deleteTopicDesc", { topic: deleteTopicTarget?.name ?? "" })}
+        description={t("wiki.deleteTopicDesc", {
+          topic: deleteTopicTarget?.name ?? "",
+          count: pages.filter((page) => topicOf(topics, page)?.id === deleteTopicTarget?.id).length,
+        })}
         confirmLabel={t("common.delete")}
         destructive
         onConfirm={() => void handleDeleteTopic()}

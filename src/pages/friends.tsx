@@ -77,7 +77,6 @@ export default function FriendsPage() {
   const remarkForm = useValidation(remarkSchema, { remark: remarkValue });
 
   const loadAll = useCallback(async (signal?: AbortSignal) => {
-    if (!signal) setLoading(true);
     try {
       const [friendsRes, reqRes] = await Promise.all([
         api.get<FriendItem[]>("/friends", { signal }),

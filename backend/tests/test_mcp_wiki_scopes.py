@@ -190,7 +190,7 @@ async def test_nothing_of_the_other_part_can_be_changed(client):
             ("manage_note_group", {"action": "update", **folder, "parent_id": own.folder}),
             ("manage_note_group", {"action": "update", "group_id": own.sub, "parent_id": other.sub}),
             ("manage_note_group", {"action": "delete", **folder}),
-            ("manage_note_group", {"action": "delete", **folder, "delete_notes": True}),
+            ("manage_note_group", {"action": "delete", **folder, "delete_notes": False}),
             ("manage_note_group", {"action": "restore", "group_id": other.old}),
             ("manage_file", {"action": "upload", "resource_type": "note", "resource_id": other.note, "filename": "a.txt", "text": "x"}),
             ("manage_file", {"action": "create_upload_url", "resource_type": "note", "resource_id": other.note}),
@@ -207,7 +207,7 @@ async def test_nothing_of_the_other_part_can_be_changed(client):
                 ("manage_note_group", {"action": "create", "name": "x"}),
                 ("manage_note_group", {"action": "update", "group_id": own.sub, "parent_id": ""}),
                 # Its notes would be put outside of all folders.
-                ("manage_note_group", {"action": "delete", "group_id": own.folder}),
+                ("manage_note_group", {"action": "delete", "group_id": own.folder, "delete_notes": False}),
                 # Which folder is the Wiki decides what this key may read.
                 ("manage_wiki", {"action": "update_config", "wiki_group_id": space.outer}),
                 ("manage_wiki", {"action": "update_config", "wiki_group_id": ""}),
@@ -217,7 +217,7 @@ async def test_nothing_of_the_other_part_can_be_changed(client):
         else:
             # The Wiki is in this folder, so that all of this would be done to the Wiki too.
             attempts += [
-                ("manage_note_group", {"action": "delete", "group_id": space.outer, "delete_notes": True}),
+                ("manage_note_group", {"action": "delete", "group_id": space.outer, "delete_notes": False}),
                 ("manage_note_group", {"action": "delete", "group_id": space.outer}),
                 ("manage_note_group", {"action": "update", "group_id": space.outer, "parent_id": ""}),
                 ("manage_collaborator", {"action": "set", "resource_type": "note_group", "resource_id": space.outer, "user": "u"}),
@@ -275,7 +275,7 @@ async def test_a_deleted_topic_leaves_its_entries_in_the_wiki(client):
         return (await _ok(client, key, "get_note", note_id=page["id"]))["content"]
 
     assert "## 主题" in await index()
-    await _ok(client, key, "manage_note_group", action="delete", group_id=topic["id"])
+    await _ok(client, key, "manage_note_group", action="delete", group_id=topic["id"], delete_notes=False)
     assert (await _ok(client, key, "get_note", note_id=entry["id"]))["group_id"] == root
     assert "## 主题" not in await index() and "[[乙]]" in await index()
 

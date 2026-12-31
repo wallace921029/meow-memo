@@ -176,6 +176,8 @@ NOT_EXPOSED = {
     "POST /wiki/lint": BUILT_IN_MODEL,
     "POST /wiki/compile": BUILT_IN_MODEL,
     "POST /wiki/compile/held": BUILT_IN_MODEL,
+    "POST /wiki/build": BUILT_IN_MODEL,
+    "DELETE /wiki/build": BUILT_IN_MODEL,
     "POST /wiki/query": BUILT_IN_MODEL,
     "POST /wiki/query/stream": BUILT_IN_MODEL,
     "DELETE /trash/empty": IRREVERSIBLE,

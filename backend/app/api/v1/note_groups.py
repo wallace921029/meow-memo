@@ -7,6 +7,7 @@ from app.api.deps import get_current_actor
 from app.core.database import get_db
 from app.schemas.notes import NoteGroupCreate, NoteGroupOut, NoteGroupUpdate
 from app.services import notes as notes_service
+from app.services import wiki_topics
 from app.services.audit import ActorContext
 
 router = APIRouter(prefix="/note-groups", tags=["note-groups"])
@@ -46,8 +47,8 @@ async def update_group(
 @router.delete("/{group_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_group(
     group_id: str,
-    delete_notes: bool = Query(default=False),
+    delete_notes: bool = Query(default=True),
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    await notes_service.delete_group(db, actor, group_id, delete_notes=delete_notes)
+    await wiki_topics.delete_folder(db, actor, group_id, delete_notes=delete_notes)

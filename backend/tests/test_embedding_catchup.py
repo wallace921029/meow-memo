@@ -12,7 +12,7 @@ import pytest_asyncio
 from app.core.database import ensure_utc, utcnow
 from app.services import embedding as embedding_service
 from app.services import wiki_worker
-from tests.conftest import register_and_headers
+from tests.conftest import register_and_headers, turn_on_vectors
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("file_database")]
 
@@ -46,6 +46,7 @@ async def headers(client, provider):
     headers, _ = await register_and_headers(client, "auto", "auto@example.com")
     for title in ("first", "second"):
         await client.post("/api/v1/notes", json={"title": title, "content": title}, headers=headers)
+    await turn_on_vectors(client, headers)
     return headers
 
 
@@ -99,7 +100,7 @@ async def test_adding_and_changing_the_model_computes_new_vectors(client, header
     assert [model for model, _ in provider.texts] == ["one", "one", "two", "two"]
 
 
-async def test_choosing_a_model_works_while_automatic_vectors_are_off(client, headers, provider):
+async def test_choosing_a_model_starts_nothing_while_automatic_vectors_are_off(client, headers, provider):
     await _switch(client, headers, False)
     async with wiki_worker.run_automation_workers():
         await _add(client, headers)
@@ -109,6 +110,10 @@ async def test_choosing_a_model_works_while_automatic_vectors_are_off(client, he
         assert provider.texts == []
 
         await client.put(f"{URL}/active", json={"model_id": second}, headers=headers)
+        assert (await _settled(client, headers))["embedding_indexed_count"] == 0
+        assert provider.texts == []
+
+        await _switch(client, headers, True)
         assert (await _settled(client, headers))["embedding_indexed_count"] == 2
         assert {model for model, _ in provider.texts} == {"two"}
 
@@ -148,3 +153,14 @@ async def test_a_failure_is_shown_and_tried_again_later(client, headers, provide
         status = await _settled(client, headers)
         assert status["embedding_indexed_count"] == 2
         assert status["embedding_last_error"] is None and status["embedding_retry_at"] is None
+
+
+async def test_a_new_account_has_automatic_vectors_off(client, provider):
+    headers, _ = await register_and_headers(client, "new", "new@example.com")
+    async with wiki_worker.run_automation_workers():
+        await _add(client, headers)
+        note = {"title": "t", "content": "c"}
+        await client.post("/api/v1/notes", json=note, headers=headers)
+        await wiki_worker._embed_due_accounts()
+        status = await _settled(client, headers)
+    assert status["auto_embedding"] is False and provider.texts == []

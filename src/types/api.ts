@@ -961,6 +961,12 @@ export interface AutomationStatus {
   active_llm_model: string | null;
   wiki_compiled_docs: number;
   wiki_uncompiled_docs: number;
+  /** Notes and documents that a build has to handle, also while it is switched off. */
+  wiki_unbuilt_count: number;
+  /** One build of everything was asked for and is not through yet. */
+  wiki_build_requested: boolean;
+  /** All notes and documents that the Wiki can be built from. */
+  wiki_source_count: number;
   wiki_queue_pending: number;
   wiki_running: boolean;
   wiki_current_item: string | null;
@@ -1050,31 +1056,6 @@ export interface WikiCompiledNote {
   title: string;
   action: "created" | "updated" | "unchanged";
   summary: string;
-}
-
-export interface WikiSourceProgress {
-  kind: "document" | "note";
-  id: string;
-  title: string;
-  parts_done: number;
-  /** An estimate until the last part is done. */
-  parts_total: number;
-  /** The model did not want to work with these. */
-  refused_parts: number;
-}
-
-export interface WikiCompileResult {
-  wiki_group_id: string;
-  summary: string;
-  notes: WikiCompiledNote[];
-  /** Otherwise the pending ids are to be sent again. */
-  complete: boolean;
-  pending_document_ids: string[];
-  pending_note_ids: string[];
-  progress: WikiSourceProgress[];
-  skipped_titles: string[];
-  index_note_id: string | null;
-  log_note_id: string | null;
 }
 
 export interface WikiQueryStep {

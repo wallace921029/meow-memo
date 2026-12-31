@@ -93,6 +93,12 @@ async def register_and_headers(
     return {"Authorization": f"Bearer {body['access_token']}"}, body
 
 
+async def turn_on_vectors(client: httpx.AsyncClient, headers: dict[str, str]) -> None:
+    """They are off by default, also with a model in use."""
+    resp = await client.put("/api/v1/wiki/config", json={"auto_embedding": True}, headers=headers)
+    assert resp.status_code == 200, resp.text
+
+
 async def new_invite_code(client: httpx.AsyncClient, headers: dict[str, str], **limits) -> str:
     resp = await client.post("/api/v1/admin/invite-codes", json=limits, headers=headers)
     assert resp.status_code == 201, resp.text

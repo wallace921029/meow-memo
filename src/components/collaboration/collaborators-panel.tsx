@@ -51,7 +51,7 @@ export function CollaboratorsPanel({
 
   const fetchData = useCallback(async (signal?: AbortSignal) => {
     if (!resourceId) return;
-    setLoading(true);
+    if (signal) setLoading(true);
     try {
       const [collabRes, friendsRes] = await Promise.all([
         api.get<ResourceCollaborators>(`/collaborations/${resourceType}/${resourceId}`, { signal }),

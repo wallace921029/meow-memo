@@ -15,7 +15,7 @@ from app.services import embedding as embedding_service
 from app.services import knowledge_worker
 from app.services import llm as llm_service
 from app.services.wiki_links import extract_wikilinks
-from tests.conftest import register_and_headers
+from tests.conftest import register_and_headers, turn_on_vectors
 
 
 def test_extract_wikilinks_ignores_code_and_parses_kb():
@@ -292,22 +292,22 @@ async def test_llm_config_and_wiki_compile_query_lint_and_mcp(client, monkeypatc
 
     # 7. Automation toggles (auto_embedding & auto_wiki_compile)
     auto_before = (await client.get("/api/v1/wiki/automation", headers=headers)).json()
-    assert auto_before["auto_embedding"] is True
+    assert auto_before["auto_embedding"] is False
     assert auto_before["auto_wiki_compile"] is False
     assert auto_before["has_active_llm"] is True
 
     updated_cfg = (
         await client.put(
             "/api/v1/wiki/config",
-            json={"auto_embedding": False, "auto_wiki_compile": True},
+            json={"auto_embedding": True, "auto_wiki_compile": True},
             headers=headers,
         )
     ).json()
-    assert updated_cfg["auto_embedding"] is False
+    assert updated_cfg["auto_embedding"] is True
     assert updated_cfg["auto_wiki_compile"] is True
 
     auto_after = (await client.get("/api/v1/wiki/automation", headers=headers)).json()
-    assert auto_after["auto_embedding"] is False
+    assert auto_after["auto_embedding"] is True
     assert auto_after["auto_wiki_compile"] is True
 
     # 8. Standalone Wiki vs Notes isolation filters (exclude_wiki & wiki_only) + citation is_wiki
@@ -384,6 +384,7 @@ async def _setup_wiki(client, monkeypatch, username: str, *, embedding: bool = T
     resp = await client.post("/api/v1/settings/llm/models", json=llm, headers=headers)
     assert resp.status_code == 201, resp.text
     if embedding:
+        await turn_on_vectors(client, headers)
         resp = await client.post(
             "/api/v1/settings/embedding/models", json=EMBEDDING_MODEL, headers=headers
         )

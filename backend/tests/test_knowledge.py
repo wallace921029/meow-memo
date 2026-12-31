@@ -17,7 +17,7 @@ from app.services import embedding as embedding_service
 from app.services import knowledge_worker
 from app.services.document_text import DocumentError, cut_text, decode_text, unwrap_lines
 from app.services.knowledge import search_terms
-from tests.conftest import new_invite_code, register_and_headers
+from tests.conftest import new_invite_code, register_and_headers, turn_on_vectors
 from tests.test_mcp_alignment import _call, _err, _key, _ok
 
 V1 = "/api/v1"
@@ -112,6 +112,7 @@ async def _use_model(client, headers, monkeypatch, vector_of=None) -> list[list[
         return [vector_of(t) if vector_of else [1.0, 0.0] for t in texts]
 
     monkeypatch.setattr(embedding_service, "fetch_embeddings", fake)
+    await turn_on_vectors(client, headers)
     resp = await client.post(
         f"{V1}/settings/embedding/models",
         json={"provider": "openrouter", "model": "m", "api_key": "sk-or-test"},

@@ -96,6 +96,25 @@ async def compile_to_wiki(
     return await wiki_compile.compile_sources_to_wiki(db, actor, payload)
 
 
+@router.post("/build", response_model=AutomationStatusOut)
+async def build_wiki_once(
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> AutomationStatusOut:
+    """Goes on in the background until everything there is now has been handled."""
+    await wiki_service.build_wiki_once(db, actor)
+    return await wiki_service.get_automation_status(db, actor.tenant_id)
+
+
+@router.delete("/build", response_model=AutomationStatusOut)
+async def stop_building_wiki(
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> AutomationStatusOut:
+    await wiki_service.stop_building_wiki(db, actor)
+    return await wiki_service.get_automation_status(db, actor.tenant_id)
+
+
 @router.post("/compile/held", response_model=AutomationStatusOut)
 async def decide_held_sources(
     payload: WikiHeldRequest,

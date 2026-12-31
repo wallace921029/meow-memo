@@ -13,6 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import ensure_utc, utcnow
+from app.core.wiki_pages import WIKI_SYSTEM_TITLES
 from app.models.models import (
     KnowledgeBase,
     KnowledgeDocument,
@@ -20,6 +21,7 @@ from app.models.models import (
     NoteLink,
     WikiCompileJob,
 )
+from app.services.embedding import note_has_embeddable_content
 
 Kind = Literal["document", "note"]
 
@@ -44,6 +46,10 @@ class Progress:
     marks: tuple[tuple[int, str, bool], ...] = ()
     # Entries that the parts went into, latest last.
     entries: tuple[str, ...] = ()
+    # Entries that did not exist before.
+    created: tuple[str, ...] = ()
+    # Of the whole text, once all of it is compiled.
+    digest: str | None = None
     # An estimate of all parts.
     parts: int = 0
     # The user agreed to compile it although it is very long.
@@ -57,10 +63,18 @@ class Progress:
     def refused(self) -> int:
         return sum(refused for _, _, refused in self.marks)
 
-    def add(self, text: str, end: int, entries: list[str], *, refused: bool) -> Progress:
+    def add(
+        self, text: str, end: int, entries: list[str], *, created: list[str], refused: bool
+    ) -> Progress:
         marks = (*self.marks, (end, _digest(text[:end]), refused))
         others = (e for e in self.entries if e not in entries)
-        return replace(self, marks=marks, entries=(*others, *entries)[-_MAX_ENTRIES:])
+        return replace(
+            self,
+            marks=marks,
+            entries=(*others, *entries)[-_MAX_ENTRIES:],
+            created=tuple(dict.fromkeys((*self.created, *created))),
+            digest=digest_of(text) if end >= len(text) else None,
+        )
 
     def still_valid(self, text: str) -> Progress:
         """Without the parts from the first change of the text on."""
@@ -80,6 +94,8 @@ class Progress:
             "group_id": self.group_id,
             "marks": [list(mark) for mark in self.marks],
             "entries": list(self.entries),
+            "created": list(self.created),
+            "digest": self.digest,
             "parts": self.parts,
             "approved": self.approved,
         }
@@ -98,9 +114,15 @@ def read_progress(job: WikiCompileJob | None) -> Progress:
         group_id=saved.get("group_id"),
         marks=tuple((int(end), str(digest), bool(refused)) for end, digest, refused in saved.get("marks", [])),
         entries=tuple(saved.get("entries", [])),
+        created=tuple(saved.get("created", [])),
+        digest=saved.get("digest"),
         parts=int(saved.get("parts", 0)),
         approved=bool(saved.get("approved")),
     )
+
+
+def digest_of(text: str) -> str:
+    return _digest(text.rstrip())
 
 
 @dataclass(frozen=True)
@@ -151,8 +173,8 @@ async def request(db: AsyncSession, tenant_id: str, kind: Kind, item_ids: list[s
     await _upsert(db, [_row(tenant_id, kind, item_id, "waiting") for item_id in item_ids])
 
 
-async def request_missed(db: AsyncSession, tenant_id: str) -> None:
-    """Queue the documents that no entry cites and that were never handled."""
+async def _find_missed_documents(db: AsyncSession, tenant_id: str) -> list[str]:
+    """Documents that no entry cites and that were never handled."""
     cited = (
         select(NoteLink.target_knowledge_doc_id)
         .join(Note, Note.id == NoteLink.source_note_id)
@@ -186,7 +208,105 @@ async def request_missed(db: AsyncSession, tenant_id: str) -> None:
         )
         .order_by(KnowledgeDocument.created_at)
     )
-    await request(db, tenant_id, "document", list(missed))
+    return list(missed)
+
+
+async def _find_missed_notes(
+    db: AsyncSession, tenant_id: str, wiki_group_ids: set[str]
+) -> list[str]:
+    """Notes outside of the Wiki that no entry cites, or that were changed since."""
+    cited = set(
+        await db.scalars(
+            select(NoteLink.target_note_id)
+            .join(Note, Note.id == NoteLink.source_note_id)
+            .where(
+                NoteLink.tenant_id == tenant_id,
+                NoteLink.target_note_id.is_not(None),
+                Note.group_id.in_(wiki_group_ids),
+                Note.deleted_at.is_(None),
+                func.lower(Note.title).not_in(WIKI_SYSTEM_TITLES),
+            )
+        )
+    )
+    rows = await db.execute(
+        select(Note.id, Note.group_id, Note.content, WikiCompileJob)
+        .outerjoin(
+            WikiCompileJob, (WikiCompileJob.kind == "note") & (WikiCompileJob.item_id == Note.id)
+        )
+        .where(
+            Note.tenant_id == tenant_id,
+            Note.deleted_at.is_(None),
+            WikiCompileJob.state.is_(None)
+            | (
+                (WikiCompileJob.state == "done") & (WikiCompileJob.requested_at < Note.updated_at)
+            ),
+        )
+        .order_by(Note.created_at)
+    )
+    missed = []
+    for note_id, group_id, content, job in rows:
+        if group_id in wiki_group_ids or not note_has_embeddable_content(content):
+            continue
+        # Moving or pinning a note counts as a change as well, but leaves nothing to compile.
+        if job is None:
+            due = note_id not in cited
+        else:
+            due = read_progress(job).digest != digest_of(content)
+        if due:
+            missed.append(note_id)
+    return missed
+
+
+async def request_missed(db: AsyncSession, tenant_id: str, wiki_group_ids: set[str]) -> None:
+    """Queue all documents and notes that are not in the Wiki yet."""
+    await request(db, tenant_id, "document", await _find_missed_documents(db, tenant_id))
+    await request(db, tenant_id, "note", await _find_missed_notes(db, tenant_id, wiki_group_ids))
+
+
+async def count_sources(db: AsyncSession, tenant_id: str, wiki_group_ids: set[str]) -> int:
+    """All documents and notes that the Wiki can be built from."""
+    documents = await db.scalar(
+        select(func.count())
+        .select_from(KnowledgeDocument)
+        .join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.base_id)
+        .where(
+            KnowledgeDocument.tenant_id == tenant_id,
+            KnowledgeDocument.status == "ready",
+            KnowledgeDocument.deleted_at.is_(None),
+            KnowledgeBase.deleted_at.is_(None),
+        )
+    )
+    notes = await db.scalar(
+        select(func.count())
+        .select_from(Note)
+        .where(
+            Note.tenant_id == tenant_id,
+            Note.deleted_at.is_(None),
+            Note.content != "",
+            Note.group_id.is_(None) | Note.group_id.not_in(wiki_group_ids),
+        )
+    )
+    return (documents or 0) + (notes or 0)
+
+
+async def count_unbuilt(db: AsyncSession, tenant_id: str, wiki_group_ids: set[str]) -> int:
+    """How much there is to do for `request_missed` and the queue."""
+    count = len(await _find_missed_documents(db, tenant_id))
+    count += len(await _find_missed_notes(db, tenant_id, wiki_group_ids))
+    for kind, model in (("document", KnowledgeDocument), ("note", Note)):
+        count += await db.scalar(
+            select(func.count())
+            .select_from(WikiCompileJob)
+            .join(model, model.id == WikiCompileJob.item_id)
+            .where(
+                WikiCompileJob.tenant_id == tenant_id,
+                WikiCompileJob.kind == kind,
+                # Also those that failed, or that wait for the user to agree.
+                WikiCompileJob.state != "done",
+                model.deleted_at.is_(None),
+            )
+        )
+    return count
 
 
 async def retry_all(db: AsyncSession, tenant_id: str) -> None:
@@ -349,7 +469,8 @@ async def mark_compiled(
     )
     for (kind, item_id), progress in compiled.items():
         # Of a long source, only what is changed later has to be compiled again.
-        saved = replace(progress, approved=False).dump() if len(progress.marks) > 1 else None
+        marks = progress.marks if len(progress.marks) > 1 else ()
+        saved = replace(progress, approved=False, marks=marks).dump()
         if item_id in newer:
             await db.execute(
                 update(WikiCompileJob)
@@ -357,15 +478,9 @@ async def mark_compiled(
                 .values(progress=saved)
                 .execution_options(synchronize_session=False)
             )
-        elif kind == "document" or saved is not None:
+        else:
             row = _row(tenant_id, kind, item_id, "done")
             await _upsert(db, [{**row, "requested_at": started_at, "progress": saved}])
-        else:
-            await db.execute(
-                delete(WikiCompileJob)
-                .where(WikiCompileJob.kind == kind, WikiCompileJob.item_id == item_id)
-                .execution_options(synchronize_session=False)
-            )
 
 
 async def delete_orphans(db: AsyncSession) -> None:

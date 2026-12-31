@@ -218,7 +218,9 @@ async def test_short_sources_share_a_request_and_none_is_left_out(client, monkey
     assert sorted(provider.facts()) == _all_facts(160)
     assert 1 < len(steps) < 8
     assert steps[-1]["skipped_titles"] == ["空的"]
-    assert await _job(notes[0]) is None
+    # Kept, so that a later build knows that the note is done.
+    assert (await _job(notes[0])).state == "done"
+    assert await _job(empty) is None
 
 
 async def test_a_stopped_run_goes_on_where_it_was(client, monkeypatch):

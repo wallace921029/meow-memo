@@ -9,8 +9,8 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
+import { WikiBuildButton } from "@/components/wiki/wiki-build-card";
 import { HeldSources } from "@/components/wiki/held-sources";
-import { WikiWorkbenchDialog } from "@/components/wiki/wiki-workbench-dialog";
 import { describeCompiling } from "@/lib/wiki-automation";
 import type { AutomationStatus } from "@/types/api";
 import { useSettingsData } from "./use-settings-data";
@@ -61,7 +61,6 @@ export default function AutomationSettingsPage() {
   const navigate = useNavigate();
   const [statusData, setStatusData] = useState<AutomationStatus | null>(null);
   const [savingKey, setSavingKey] = useState<"embedding" | "wiki" | "organize" | null>(null);
-  const [wikiOpen, setWikiOpen] = useState(false);
 
   const reload = useSettingsData("/wiki/automation", setStatusData);
 
@@ -74,7 +73,9 @@ export default function AutomationSettingsPage() {
   }, [reload]);
 
   // Live poll while background gradual workers are actively processing items
-  const activeRunning = Boolean(statusData?.embedding_running || statusData?.wiki_running);
+  const activeRunning = Boolean(
+    statusData?.embedding_running || statusData?.wiki_running || statusData?.wiki_build_requested,
+  );
   useEffect(() => {
     if (!activeRunning) return;
     const timer = window.setInterval(() => {
@@ -102,8 +103,7 @@ export default function AutomationSettingsPage() {
   const retryWiki = async () => {
     setSavingKey("wiki");
     try {
-      // Turning it on again, even if it is on, puts failed items back in the queue.
-      await api.put("/wiki/config", { auto_wiki_compile: true });
+      await api.post("/wiki/build");
       await reload();
     } catch (err) {
       toast.add({ title: getApiError(err), type: "error" });
@@ -129,10 +129,9 @@ export default function AutomationSettingsPage() {
       ? Math.round((statusData.embedding_indexed_count / statusData.embedding_total_count) * 100)
       : 0;
 
-  const wikiTotalDocs =
-    (statusData?.wiki_compiled_docs ?? 0) + (statusData?.wiki_uncompiled_docs ?? 0);
-  const wikiPct =
-    wikiTotalDocs > 0 ? Math.round(((statusData?.wiki_compiled_docs ?? 0) / wikiTotalDocs) * 100) : 0;
+  const wikiTotal = statusData?.wiki_source_count ?? 0;
+  const wikiBuilt = Math.max(0, wikiTotal - (statusData?.wiki_unbuilt_count ?? 0));
+  const wikiPct = wikiTotal > 0 ? Math.round((wikiBuilt / wikiTotal) * 100) : 0;
 
   return (
     <div className="space-y-5">
@@ -180,7 +179,10 @@ export default function AutomationSettingsPage() {
               </div>
               <Switch
                 checked={statusData.auto_embedding}
-                disabled={savingKey === "embedding"}
+                disabled={
+                  savingKey === "embedding" ||
+                  (!statusData.has_active_embedding && !statusData.auto_embedding)
+                }
                 onCheckedChange={(checked) => void toggleSwitch("auto_embedding", checked)}
                 aria-label={t("automation.autoEmbeddingTitle")}
               />
@@ -267,7 +269,10 @@ export default function AutomationSettingsPage() {
               </div>
               <Switch
                 checked={statusData.auto_wiki_compile}
-                disabled={savingKey === "wiki"}
+                disabled={
+                  savingKey === "wiki" ||
+                  (!statusData.has_active_llm && !statusData.auto_wiki_compile)
+                }
                 onCheckedChange={(checked) => void toggleSwitch("auto_wiki_compile", checked)}
                 aria-label={t("automation.autoWikiTitle")}
               />
@@ -277,8 +282,8 @@ export default function AutomationSettingsPage() {
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-medium text-foreground/85">
                   {t("automation.wikiProgress", {
-                    done: statusData.wiki_compiled_docs,
-                    pending: statusData.wiki_uncompiled_docs,
+                    done: wikiBuilt,
+                    pending: statusData.wiki_unbuilt_count,
                   })}
                 </span>
                 {statusData.wiki_running && (
@@ -306,36 +311,26 @@ export default function AutomationSettingsPage() {
                 next={
                   statusData.wiki_retry_at
                     ? t("automation.retryAt", { time: clock(statusData.wiki_retry_at) })
-                    : t("automation.wikiGivenUp", { count: statusData.wiki_failed_count })
+                    : statusData.wiki_failed_count > 0
+                      ? t("automation.wikiGivenUp", { count: statusData.wiki_failed_count })
+                      : null
                 }
                 disabled={savingKey === "wiki"}
                 onRetry={() => void retryWiki()}
               />
             )}
 
-            {(!statusData.has_active_llm || !statusData.auto_wiki_compile) && (
-              <div className="flex flex-wrap gap-2">
-                {!statusData.has_active_llm ? (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 rounded-xl text-xs"
-                    onClick={() => navigate("/settings/ai")}
-                  >
-                    {t("automation.goConfigureLlm")}
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 rounded-xl text-xs"
-                    onClick={() => setWikiOpen(true)}
-                  >
-                    <Sparkles className="size-3.5" />
-                    {t("automation.manualWiki")}
-                  </Button>
-                )}
-              </div>
+            <WikiBuildButton status={statusData} onChanged={() => void refresh()} />
+
+            {!statusData.has_active_llm && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-8 rounded-xl text-xs"
+                onClick={() => navigate("/settings/ai")}
+              >
+                {t("automation.goConfigureLlm")}
+              </Button>
             )}
           </section>
 
@@ -374,12 +369,6 @@ export default function AutomationSettingsPage() {
         </div>
       )}
 
-      <WikiWorkbenchDialog
-        open={wikiOpen}
-        onOpenChange={setWikiOpen}
-        initialTab="compile"
-        onWikiMutated={() => void refresh()}
-      />
     </div>
   );
 }

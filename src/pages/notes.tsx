@@ -50,12 +50,17 @@ import {
 } from "@/components/notes/note-dialogs";
 import {
   NoteHeader,
-  type EditorViewMode,
   type NoteHeaderActions,
 } from "@/components/notes/note-header";
 import { NotePreview, type NotePreviewActions } from "@/components/notes/note-preview";
+import {
+  SPLIT_EDITOR_CLASS,
+  SPLIT_PREVIEW_CLASS,
+  type EditorViewMode,
+} from "@/components/notes/view-mode-switch";
 import { NotesSidebar, type NotesSidebarActions } from "@/components/notes/notes-sidebar";
 import { markIndexed, useEmbeddingProgress } from "@/hooks/use-embedding-progress";
+import { toggleTaskLine } from "@/lib/toggle-task";
 import { useStableHandlers } from "@/hooks/use-stable-handlers";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { useAttachments } from "@/components/files/use-attachments";
@@ -171,9 +176,9 @@ export default function NotesPage() {
   const [dirty, setDirty] = useState(false);
   const [insertedImages, setInsertedImages] = useState<Set<string>>(() => new Set());
   const [saving, setSaving] = useState(false);
-  const [viewMode, setViewMode] = useState<EditorViewMode>(() =>
-    typeof window !== "undefined" && window.innerWidth < 768 ? "edit" : "split",
-  );
+  // Notes open for reading, only one that was just created opens for writing.
+  const [viewMode, setViewMode] = useState<EditorViewMode>("preview");
+  const [createdId, setCreatedId] = useState<string | null>(null);
   const [metaExpanded, setMetaExpanded] = useState(false);
   const [outlineOpen, setOutlineOpen] = useState(true);
   const [activeHeadingLine, setActiveHeadingLine] = useState<number | null>(null);
@@ -568,7 +573,6 @@ export default function NotesPage() {
   }, [t]);
 
   const loadNotes = useCallback(async (signal?: AbortSignal) => {
-    if (!signal) setLoadingList(true);
     try {
       const res = await api.get<NoteSummary[]>("/notes", {
         signal,
@@ -680,6 +684,8 @@ export default function NotesPage() {
     setNoteLinks(null);
     setDirty(false);
     setLoadingNote(!!selectedNoteId);
+    setViewMode(selectedNoteId && selectedNoteId === createdId ? "split" : "preview");
+    setCreatedId(null);
   }
 
   const loadSelection = useCallback(async (signal: AbortSignal) => {
@@ -778,6 +784,7 @@ export default function NotesPage() {
       if (targetGroupId) {
         setExpandedIds((prev) => new Set(prev).add(targetGroupId));
       }
+      setCreatedId(res.data.id);
       setSearchParams({ id: res.data.id });
       setStatusMsg(t("notes.created"));
       await Promise.all([loadNotes(), loadGroups()]);
@@ -1075,6 +1082,9 @@ export default function NotesPage() {
   const handleDeleteGroup = async (group: NoteGroup) => {
     try {
       await api.delete(`/note-groups/${group.id}`);
+      if (activeNote?.group_id && collectAncestorGroupIds([group], activeNote.group_id)) {
+        closeMissingNote();
+      }
       toast.add({ title: t("notes.groupDeleted", { name: group.name }), type: "info" });
       await Promise.all([loadGroups(), loadNotes()]);
     } catch (err) {
@@ -1114,15 +1124,7 @@ export default function NotesPage() {
     openKnowledgeDoc: (docId) => navigate(`/knowledge/${docId}`),
     createMissingNote: (missingTitle) => handleCreateNote(groupId || null, missingTitle),
     toggleTask: (line) => {
-      const bodyLines = editorBody.split("\n");
-      const idx = line - 1;
-      if (idx < 0 || idx >= bodyLines.length) return;
-      bodyLines[idx] = bodyLines[idx].replace(
-        /^((?:\s*>)*\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\])/,
-        (_, p1: string, state: string, p3: string) =>
-          `${p1}${state.toLowerCase() === "x" ? " " : "x"}${p3}`,
-      );
-      setContent(replaceFrontmatterBody(content, bodyLines.join("\n")));
+      setContent(replaceFrontmatterBody(content, toggleTaskLine(editorBody, line)));
       setDirty(true);
     },
   });
@@ -1555,14 +1557,12 @@ export default function NotesPage() {
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               transition={SPRING_GENTLE}
-              className="flex min-h-0 flex-1 overflow-hidden"
+              className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row"
             >
               {(viewMode === "edit" || viewMode === "split") && (
                 <div
                   className={`relative flex min-h-0 flex-col ${
-                    viewMode === "split"
-                      ? "w-full md:w-1/2 md:border-r md:border-border/60"
-                      : "w-full"
+                    viewMode === "split" ? SPLIT_EDITOR_CLASS : "h-full w-full"
                   }`}
                 >
                   <MarkdownSlashEditor
@@ -1594,10 +1594,8 @@ export default function NotesPage() {
                 <div
                   ref={previewContainerRef}
                   onScroll={handlePreviewScroll}
-                  className={`markdown-body h-full overflow-y-auto ${
-                    viewMode === "split"
-                      ? "hidden px-5 py-5 sm:px-8 sm:py-6 md:block md:w-1/2"
-                      : "min-w-0 flex-1"
+                  className={`markdown-body overflow-y-auto ${
+                    viewMode === "split" ? SPLIT_PREVIEW_CLASS : "h-full min-w-0 flex-1"
                   }`}
                 >
                   <div

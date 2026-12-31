@@ -1,12 +1,9 @@
 import { memo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
-import { motion } from "motion/react";
 import {
   ArrowLeft,
-  Columns2,
   Download,
-  Edit3,
   Eye,
   Folder,
   FolderInput,
@@ -23,11 +20,11 @@ import {
   Trash2,
   Users,
 } from "lucide-react";
-import { SPRING_SNAPPY } from "@/lib/motion";
 import type { FileAsset, Note } from "@/types/api";
 import { NoteAttachments } from "@/components/files/attachment-panel";
 import type { useAttachments } from "@/components/files/use-attachments";
 import { SidebarExpandLogoButton } from "@/components/layout/app-shell";
+import { ViewModeSwitch, type EditorViewMode } from "@/components/notes/view-mode-switch";
 import { Button } from "@/components/ui/button";
 import { CatAvatar } from "@/components/ui/cat-avatar";
 import {
@@ -42,8 +39,6 @@ import { SimpleTooltip } from "@/components/ui/simple-tooltip";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { TruncatedText } from "@/components/ui/truncated-tooltip";
 import { useIsMobile } from "@/hooks/use-mobile";
-
-export type EditorViewMode = "edit" | "split" | "preview";
 
 export type NoteHeaderActions = {
   back: () => void;
@@ -217,40 +212,13 @@ export const NoteHeader = memo(function NoteHeader({
           </Button>
 
           <div className="flex shrink-0 items-center gap-1">
-            {/* Mobile Edit / Preview Switcher */}
-            <div className="glass-pill flex rounded-[10px] p-0.5">
-              {(
-                [
-                  { id: "edit", label: t("notes.viewEdit"), icon: Edit3 },
-                  { id: "preview", label: t("notes.viewPreview"), icon: Eye },
-                ] as const
-              ).map(({ id, label, icon: Icon }) => {
-                const active =
-                  id === "edit"
-                    ? viewMode === "edit" || viewMode === "split"
-                    : viewMode === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => actions.setViewMode(id)}
-                    className={`relative inline-flex items-center gap-1 rounded-[7px] px-2 py-1 text-[11.5px] font-medium transition-colors ${
-                      active ? "text-foreground" : "text-muted-foreground"
-                    }`}
-                  >
-                    {active && (
-                      <motion.span
-                        layoutId="notes-view-mode-pill-mobile"
-                        transition={SPRING_SNAPPY}
-                        className="glass-active-row absolute inset-0 rounded-[7px]"
-                      />
-                    )}
-                    <Icon className="relative z-10 size-3" />
-                    <span className="relative z-10">{label}</span>
-                  </button>
-                );
-              })}
-            </div>
+            {/* Mobile View Mode Switcher */}
+            <ViewModeSwitch
+              value={viewMode}
+              onChange={actions.setViewMode}
+              layoutId="notes-view-mode-pill-mobile"
+              compact
+            />
 
             {/* Mobile Meta Toggle */}
             <Button
@@ -418,40 +386,11 @@ export const NoteHeader = memo(function NoteHeader({
 
         <div className="flex shrink-0 items-center gap-0.5 @xl/toolbar:gap-1.5">
           {/* Markdown View Mode Switcher */}
-          <div className="glass-pill flex rounded-[11px] p-0.5">
-            {(
-              [
-                { id: "edit", label: t("notes.viewEdit"), icon: Edit3 },
-                { id: "split", label: t("notes.viewSplit"), icon: Columns2 },
-                { id: "preview", label: t("notes.viewPreview"), icon: Eye },
-              ] as const
-            ).map(({ id, label, icon: Icon }) => {
-              const active = viewMode === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  aria-label={label}
-                  title={label}
-                  aria-pressed={active}
-                  onClick={() => actions.setViewMode(id)}
-                  className={`relative inline-flex items-center gap-1 rounded-[8px] px-2 py-1 @2xl/toolbar:px-2.5 text-[11.5px] font-medium transition-colors ${
-                    active ? "text-foreground" : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="notes-view-mode-pill-desktop"
-                      transition={SPRING_SNAPPY}
-                      className="glass-active-row absolute inset-0 rounded-[8px]"
-                    />
-                  )}
-                  <Icon className="relative z-10 size-3" />
-                  <span className="relative z-10 hidden @2xl/toolbar:inline">{label}</span>
-                </button>
-              );
-            })}
-          </div>
+          <ViewModeSwitch
+            value={viewMode}
+            onChange={actions.setViewMode}
+            layoutId="notes-view-mode-pill-desktop"
+          />
 
           {viewMode === "preview" && (
             <SimpleTooltip

@@ -19,7 +19,6 @@ from sqlalchemy import (
     UniqueConstraint,
     false,
     text,
-    true,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -902,9 +901,13 @@ class WikiConfig(Base):
     )
     custom_schema: Mapped[str] = mapped_column(Text, default="", nullable=False)
     auto_embedding: Mapped[bool] = mapped_column(
-        Boolean, default=True, server_default=true(), nullable=False
+        Boolean, default=False, server_default=false(), nullable=False
     )
     auto_wiki_compile: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    # The user asked for one build of everything there is. Off again once the queue is through.
+    wiki_build_requested: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
     auto_wiki_organize: Mapped[bool] = mapped_column(

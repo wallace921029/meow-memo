@@ -102,8 +102,8 @@ async def use_embedding_model(
 ) -> EmbeddingOverviewOut:
     await embedding_service.use_embedding_model(db, actor, payload.model_id)
     if payload.model_id:
-        # The user agreed to the new vectors by choosing the model.
-        start_embedding_catchup(actor.tenant_id, manual=True)
+        # Only if automatic vectors are on. Choosing a model alone does not start anything.
+        start_embedding_catchup(actor.tenant_id)
     else:
         stop_tenant_embedding_worker(actor.tenant_id)
     return await embedding_service.get_embedding_overview(db, actor.tenant_id)

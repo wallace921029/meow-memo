@@ -69,7 +69,6 @@ export default function TrashPage() {
   const [emptyConfirmOpen, setEmptyConfirmOpen] = useState(false);
 
   const loadTrash = useCallback(async (signal?: AbortSignal) => {
-    if (!signal) setLoading(true);
     try {
       const res = await api.get<TrashItem[]>("/trash", { signal });
       setItems(res.data);

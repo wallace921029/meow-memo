@@ -195,7 +195,7 @@ class WikiConfigOut(BaseModel):
     wiki_group_name: str | None = None
     custom_schema: str = ""
     effective_schema: str
-    auto_embedding: bool = True
+    auto_embedding: bool = False
     auto_wiki_compile: bool = False
     auto_wiki_organize: bool = False
     has_active_llm: bool = False
@@ -227,7 +227,7 @@ class WikiHeldRequest(BaseModel):
 
 
 class AutomationStatusOut(BaseModel):
-    auto_embedding: bool = True
+    auto_embedding: bool = False
     auto_wiki_compile: bool = False
     has_active_embedding: bool = False
     active_embedding_model: str | None = None
@@ -241,8 +241,14 @@ class AutomationStatusOut(BaseModel):
     active_llm_model: str | None = None
     wiki_compiled_docs: int = 0
     wiki_uncompiled_docs: int = 0
+    # Documents and notes that a build has to handle, also while it is switched off.
+    wiki_unbuilt_count: int = 0
+    # All documents and notes outside of the Wiki that have text.
+    wiki_source_count: int = 0
     wiki_queue_pending: int = 0
     wiki_running: bool = False
+    # One build of everything was asked for and is not through yet.
+    wiki_build_requested: bool = False
     wiki_current_item: str | None = None
     wiki_last_error: str | None = None
     # Where the current item is, if it is a long one that is compiled in parts.

@@ -156,3 +156,53 @@ async def test_notes_groups_import_export_and_trash(client):
     empty = (await client.delete("/api/v1/trash/empty", headers=headers)).json()
     assert empty["purged"] >= 1
     assert (await client.get("/api/v1/trash", headers=headers)).json() == []
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_folder_deletes_everything_in_it(client):
+    headers, _ = await register_and_headers(client, "folders", "folders@example.com")
+
+    async def create(path: str, **data) -> str:
+        resp = await client.post(f"/api/v1/{path}", json=data, headers=headers)
+        assert resp.status_code in (200, 201), resp.text
+        return resp.json()["id"]
+
+    async def titles() -> set[str]:
+        return {n["title"] for n in (await client.get("/api/v1/notes", headers=headers)).json()}
+
+    async def restore(kind: str, item_id: str) -> None:
+        resp = await client.post(f"/api/v1/trash/{kind}/{item_id}/restore", headers=headers)
+        assert resp.status_code in (200, 204), resp.text
+
+    top = await create("note-groups", name="外")
+    sub = await create("note-groups", name="内", parent_id=top)
+    outside = await create("notes", title="外面", content="[[里面]]")
+    upper = await create("notes", title="上面", content="a", group_id=top)
+    inner = await create("notes", title="里面", content="b", group_id=sub)
+    earlier = await create("notes", title="先删", content="c", group_id=sub)
+    await client.delete(f"/api/v1/notes/{earlier}", headers=headers)
+
+    async def link_is_broken() -> bool:
+        links = await client.get(f"/api/v1/notes/{outside}/links", headers=headers)
+        return links.json()["outlinks"][0]["is_broken"]
+
+    assert not await link_is_broken()
+    assert (await client.delete(f"/api/v1/note-groups/{top}", headers=headers)).status_code == 204
+    assert await titles() == {"外面"}
+    assert await link_is_broken()
+    assert (await client.get("/api/v1/note-groups", headers=headers)).json() == []
+
+    # The folder comes back with what was deleted with it, but not with what was deleted before.
+    await restore("note_group", top)
+    assert await titles() == {"外面", "上面", "里面"}
+    assert not await link_is_broken()
+    tree = (await client.get("/api/v1/note-groups", headers=headers)).json()
+    assert [g["id"] for g in tree] == [top] and tree[0]["children"][0]["id"] == sub
+
+    # A note alone goes to the closest folder that is still there.
+    await client.delete(f"/api/v1/note-groups/{sub}", headers=headers)
+    await restore("note", inner)
+    assert (await client.get(f"/api/v1/notes/{inner}", headers=headers)).json()["group_id"] == top
+    await client.delete(f"/api/v1/note-groups/{top}", headers=headers)
+    await restore("note", upper)
+    assert (await client.get(f"/api/v1/notes/{upper}", headers=headers)).json()["group_id"] is None

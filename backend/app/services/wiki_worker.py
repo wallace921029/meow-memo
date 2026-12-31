@@ -125,6 +125,24 @@ async def _is_auto_wiki_enabled(db: AsyncSession, tenant_id: str) -> bool:
     )
 
 
+async def _is_build_requested(db: AsyncSession, tenant_id: str) -> bool:
+    return bool(
+        await db.scalar(
+            select(WikiConfig.wiki_build_requested).where(WikiConfig.tenant_id == tenant_id)
+        )
+    )
+
+
+async def _end_build(db: AsyncSession, tenant_id: str) -> None:
+    await db.execute(
+        update(WikiConfig)
+        .where(WikiConfig.tenant_id == tenant_id, WikiConfig.wiki_build_requested.is_(True))
+        .values(wiki_build_requested=False)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+
+
 async def request_auto_wiki(
     db: AsyncSession, tenant_id: str, kind: wiki_jobs.Kind, item_id: str
 ) -> None:
@@ -136,11 +154,19 @@ async def request_auto_wiki(
     _wake_wiki_worker(tenant_id)
 
 
+async def wiki_group_ids(db: AsyncSession, tenant_id: str) -> set[str]:
+    """The Wiki folder and those in it."""
+    root_id = await wiki_topics.get_root_id(db, tenant_id)
+    if root_id is None:
+        return set()
+    return await wiki_links_service._collect_subtree_group_ids(db, tenant_id, root_id)
+
+
 async def resume_auto_wiki(db: AsyncSession, tenant_id: str) -> None:
     """Queue what was missed so far and give failed items another chance."""
     if not _WORKERS_ACTIVE:
         return
-    await wiki_jobs.request_missed(db, tenant_id)
+    await wiki_jobs.request_missed(db, tenant_id, await wiki_group_ids(db, tenant_id))
     await wiki_jobs.retry_all(db, tenant_id)
     await db.commit()
     _wake_wiki_worker(tenant_id)
@@ -151,6 +177,12 @@ async def decide_held(
 ) -> None:
     """The user's answer for sources that are too long to be compiled without being asked."""
     await wiki_jobs.decide_held(db, tenant_id, item_ids, start=start)
+    if start:
+        await db.execute(
+            update(WikiConfig)
+            .where(WikiConfig.tenant_id == tenant_id, WikiConfig.auto_wiki_compile.is_(False))
+            .values(wiki_build_requested=True)
+        )
     await db.commit()
     if start and _WORKERS_ACTIVE:
         _wake_wiki_worker(tenant_id)
@@ -167,8 +199,17 @@ async def _catch_up_after_start() -> None:
                 )
             )
             for tenant_id in tenant_ids:
-                await wiki_jobs.request_missed(db, tenant_id)
+                await wiki_jobs.request_missed(db, tenant_id, await wiki_group_ids(db, tenant_id))
                 await db.commit()
+                _wake_wiki_worker(tenant_id)
+            # A build that the stop of the server has interrupted.
+            building = await db.scalars(
+                select(WikiConfig.tenant_id).where(
+                    WikiConfig.wiki_build_requested.is_(True),
+                    WikiConfig.auto_wiki_compile.is_(False),
+                )
+            )
+            for tenant_id in building:
                 _wake_wiki_worker(tenant_id)
     except Exception:
         logger.exception("Looking for uncompiled documents after the start failed")
@@ -286,15 +327,21 @@ async def _run_wiki_queue(tenant_id: str, st: _WikiWorkerState) -> None:
 async def _process_next(tenant_id: str, st: _WikiWorkerState) -> float | None:
     """Handle the next job. Returns the seconds until another look, or None if nothing waits."""
     async with database.AsyncSessionLocal() as db:
-        if not await _is_auto_wiki_enabled(db, tenant_id):
+        automatic = await _is_auto_wiki_enabled(db, tenant_id)
+        if not automatic and not await _is_build_requested(db, tenant_id):
             return None
         job = await wiki_jobs.next_waiting(db, tenant_id)
         if job is None:
+            await _end_build(db, tenant_id)
             return None
         if await llm_service.get_active_llm_model(db, tenant_id) is None:
             return POLL_SECONDS
         delay = (ensure_utc(job.run_after) - utcnow()).total_seconds()
         if delay > 0:
+            if not automatic and job.attempts > 0:
+                # The rest has failed. Without automatic building, the user decides when to retry.
+                await _end_build(db, tenant_id)
+                return None
             return delay
         # Used after rollbacks as well, when the attributes of a loaded row are gone.
         db.expunge(job)

@@ -7,13 +7,13 @@ from collections.abc import Sequence
 WIKI_INDEX_TAG = "wiki-index"
 WIKI_LOG_TAG = "wiki-log"
 
-_SYSTEM_TITLES = frozenset({"index", "index.md", "log", "log.md"})
+WIKI_SYSTEM_TITLES = frozenset({"index", "index.md", "log", "log.md"})
 _SYSTEM_TAGS = frozenset({WIKI_INDEX_TAG, WIKI_LOG_TAG})
 
 
 def is_wiki_system_title(title: str) -> bool:
     """Only meaningful for notes known to be in the Wiki."""
-    return title.strip().lower() in _SYSTEM_TITLES
+    return title.strip().lower() in WIKI_SYSTEM_TITLES
 
 
 def is_wiki_system_page(title: str, tags: Sequence[str] | None) -> bool:

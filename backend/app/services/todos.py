@@ -379,8 +379,9 @@ async def update_todo_list(
 
 
 async def delete_todo_list(
-    db: AsyncSession, actor: ActorContext, list_id: str, delete_todos: bool = False
+    db: AsyncSession, actor: ActorContext, list_id: str, delete_todos: bool = True
 ) -> None:
+    """Its todos get the same `deleted_at`, by which restoring the list finds them again."""
     lst, role = await resolve_todo_list_access(db, actor.tenant_id, list_id)
     if role != "owner":
         raise HTTPException(status_code=403, detail="只有清单所有者可以删除待办清单")

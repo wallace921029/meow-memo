@@ -712,10 +712,12 @@ async def _store_item(
 
 
 async def is_auto_embedding_enabled(db: AsyncSession, tenant_id: str) -> bool:
-    val = await db.scalar(
-        select(WikiConfig.auto_embedding).where(WikiConfig.tenant_id == tenant_id)
+    """Off until the user turns it on, also with a model in use."""
+    return bool(
+        await db.scalar(
+            select(WikiConfig.auto_embedding).where(WikiConfig.tenant_id == tenant_id)
+        )
     )
-    return True if val is None else bool(val)
 
 
 async def _mark_outdated(db: AsyncSession, item: _Item) -> None:

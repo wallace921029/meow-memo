@@ -57,7 +57,7 @@ async def update_todo_list(
 @router.delete("/todo-lists/{list_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_todo_list(
     list_id: str,
-    delete_todos: bool = Query(default=False),
+    delete_todos: bool = Query(default=True),
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> None:

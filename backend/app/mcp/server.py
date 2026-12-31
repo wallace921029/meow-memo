@@ -747,8 +747,8 @@ async def manage_note_group(
     parent_id: Annotated[str | None, Field(description="上级分组 id；\"\" 移回根目录")] = None,
     sort_order: Annotated[int | None, Field(description="同级排序，小的在前")] = None,
     delete_notes: Annotated[
-        bool, Field(description="仅 delete：组内笔记一并移入回收站；默认保留并移回根目录，Wiki 主题的词条则移回 Wiki 目录")
-    ] = False,
+        bool, Field(description="仅 delete：默认连同子分组和其中的笔记一并移入回收站；false 则保留笔记并移回根目录，Wiki 主题的词条移回 Wiki 目录")
+    ] = True,
 ) -> dict[str, Any]:
     """新建、重命名、移动、删除、恢复笔记分组（文件夹 folder）。查看分组树用 list_notes(include_groups=true)。"""
     actor = _require_family("notes", "write")
@@ -783,21 +783,14 @@ async def manage_note_group(
         if action == "restore":
             return await _restore(db, actor, "note_group", group_id)
 
-        # The entries of a topic stay in the Wiki.
-        root_id = await wiki_topics_service.get_root_id(db, actor.tenant_id)
-        topics = (
-            await wiki_topics_service.load_topics(db, actor.tenant_id, root_id) if root_id else None
-        )
-        in_topic = topics is not None and group_id in topics.name_by_group
-        keep_notes_in = root_id if in_topic else None
         if not delete_notes:
-            await note_ranges.check_folder(db, actor, keep_notes_in, "write")
-        removed = [g.name for g in topics.groups if g.id == group_id] if topics else []
-        await notes_service.delete_group(
-            db, actor, group_id, delete_notes=delete_notes, keep_notes_in=keep_notes_in
-        )
-        if in_topic:
-            await wiki_topics_service.update_index(db, actor, root_id, removed=removed)
+            # The entries of a topic stay in the Wiki.
+            root_id = await wiki_topics_service.get_root_id(db, actor.tenant_id)
+            in_topic = root_id is not None and group_id in (
+                await wiki_topics_service.load_topics(db, actor.tenant_id, root_id)
+            ).name_by_group
+            await note_ranges.check_folder(db, actor, root_id if in_topic else None, "write")
+        await wiki_topics_service.delete_folder(db, actor, group_id, delete_notes=delete_notes)
         return {"status": "soft_deleted", "group_id": group_id, "delete_notes": delete_notes}
 
 
@@ -947,8 +940,8 @@ async def manage_todo_list(
     color: Color = None,
     sort_order: Annotated[int | None, Field(description="排序，小的在前")] = None,
     delete_todos: Annotated[
-        bool, Field(description="仅 delete：清单内待办一并移入回收站；默认保留到未归类")
-    ] = False,
+        bool, Field(description="仅 delete：默认连同清单内待办一并移入回收站；false 则保留待办并移到未归类")
+    ] = True,
 ) -> dict[str, Any]:
     """新建、重命名、改色、删除、恢复待办清单（待办的分类容器）。查看清单用 list_todos(include_lists=true)。"""
     actor = _require_actor("todos:write")

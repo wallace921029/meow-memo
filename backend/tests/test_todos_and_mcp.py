@@ -192,12 +192,22 @@ async def test_todos_lists_subtasks_views_trash_search_and_isolation(client):
     assert (await client.get(f"/api/v1/todos/{overdue_todo['id']}", headers=headers_b)).status_code == 404
     assert (await client.get("/api/v1/todos", headers=headers_b)).json()["total"] == 0
 
-    # 7. Soft-delete list keeps its todos in Inbox; both list & soft-deleted todo appear in Trash and restore
-    assert (await client.delete(f"/api/v1/todo-lists/{lst['id']}", headers=headers_a)).status_code == 204
-    refetched = (await client.get(f"/api/v1/todos/{overdue_todo['id']}", headers=headers_a)).json()
-    assert refetched["list_id"] is None
+    # 7. A list takes its todos to the Trash, and brings them back
+    todo_url, list_url = f"/api/v1/todos/{overdue_todo['id']}", f"/api/v1/todo-lists/{lst['id']}"
+    assert (await client.delete(list_url, headers=headers_a)).status_code == 204
+    assert (await client.get(todo_url, headers=headers_a)).status_code == 404
+    restored = await client.post(f"/api/v1/trash/todo_list/{lst['id']}/restore", headers=headers_a)
+    assert restored.status_code == 204
+    assert (await client.get(todo_url, headers=headers_a)).json()["list_id"] == lst["id"]
 
-    assert (await client.delete(f"/api/v1/todos/{overdue_todo['id']}", headers=headers_a)).status_code == 204
+    # A todo that was deleted before the list stays in the Trash
+    await client.delete(todo_url, headers=headers_a)
+    await client.delete(list_url, headers=headers_a)
+    await client.post(f"/api/v1/trash/todo_list/{lst['id']}/restore", headers=headers_a)
+    assert (await client.get(todo_url, headers=headers_a)).status_code == 404
+
+    # Alone, a todo comes back without the list. The list can also leave its todos alone
+    await client.delete(list_url, headers=headers_a)
     trash = (await client.get("/api/v1/trash", headers=headers_a)).json()
     trash_types = {(item["resource_type"], item["id"]) for item in trash}
     assert ("todo", overdue_todo["id"]) in trash_types
@@ -206,7 +216,11 @@ async def test_todos_lists_subtasks_views_trash_search_and_isolation(client):
     assert (
         await client.post(f"/api/v1/trash/todo/{overdue_todo['id']}/restore", headers=headers_a)
     ).status_code == 204
-    assert (await client.get(f"/api/v1/todos/{overdue_todo['id']}", headers=headers_a)).status_code == 200
+    assert (await client.get(todo_url, headers=headers_a)).json()["list_id"] is None
+    await client.post(f"/api/v1/trash/todo_list/{lst['id']}/restore", headers=headers_a)
+    await client.patch(todo_url, json={"list_id": lst["id"]}, headers=headers_a)
+    await client.delete(list_url, params={"delete_todos": False}, headers=headers_a)
+    assert (await client.get(todo_url, headers=headers_a)).json()["list_id"] is None
 
 
 @pytest.mark.asyncio

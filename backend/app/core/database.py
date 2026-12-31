@@ -249,11 +249,15 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
                 cols = {c["name"] for c in inspector.get_columns("wiki_configs")}
                 if "auto_embedding" not in cols:
                     sync_conn.execute(
-                        text("ALTER TABLE wiki_configs ADD COLUMN auto_embedding BOOLEAN NOT NULL DEFAULT 1")
+                        text("ALTER TABLE wiki_configs ADD COLUMN auto_embedding BOOLEAN NOT NULL DEFAULT 0")
                     )
                 if "auto_wiki_compile" not in cols:
                     sync_conn.execute(
                         text("ALTER TABLE wiki_configs ADD COLUMN auto_wiki_compile BOOLEAN NOT NULL DEFAULT 0")
+                    )
+                if "wiki_build_requested" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE wiki_configs ADD COLUMN wiki_build_requested BOOLEAN NOT NULL DEFAULT 0")
                     )
                 if "auto_wiki_organize" not in cols:
                     sync_conn.execute(

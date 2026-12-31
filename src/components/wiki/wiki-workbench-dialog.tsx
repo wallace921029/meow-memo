@@ -6,9 +6,7 @@ import {
   AlertTriangle,
   Bot,
   Check,
-  CheckCircle2,
   Copy,
-  LoaderCircle,
   MessageSquareText,
   MoreHorizontal,
   RefreshCw,
@@ -34,9 +32,7 @@ import {
   ResponsiveModalHeader,
   ResponsiveModalTitle,
 } from "@/components/ui/responsive-modal";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Progress } from "@/components/ui/progress";
 import {
   Select,
   SelectContent,
@@ -48,38 +44,24 @@ import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { NoLlmHint } from "@/components/wiki/no-llm-hint";
 import { NewConversationButton, WikiAskPanel } from "@/components/wiki/wiki-ask-panel";
-import {
-  KnowledgeBaseDocPicker,
-  NoteTreePicker,
-} from "@/components/wiki/wiki-source-picker";
 import { useWikiAsk } from "@/hooks/use-wiki-ask";
 import type {
-  KnowledgeBase,
-  KnowledgeDocument,
-  KnowledgeDocumentPage,
   Note,
   NoteGroup,
-  NoteSummary,
-  WikiCompileResult,
   WikiConfig,
   WikiLintReport,
-  WikiSourceProgress,
 } from "@/types/api";
 import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { useValidation } from "@/hooks/use-validation";
 import { z } from "zod";
 import { optionalText } from "@/lib/validation";
 
-type TabId = "compile" | "query" | "lint" | "config";
-
-/** Of a kind, in one request. */
-const MAX_SOURCES = 50;
+type TabId = "query" | "lint" | "config";
 
 interface WikiWorkbenchDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initialTab?: TabId;
-  initialNoteIds?: string[];
   onOpenNote?: (noteId: string) => void;
   onWikiMutated?: () => void;
 }
@@ -94,14 +76,12 @@ function flattenGroups(groups: NoteGroup[], depth = 0): Array<{ id: string; labe
   return out;
 }
 
-const compileSchema = z.object({ instruction: optionalText(2000) });
 const configSchema = z.object({ customSchema: optionalText(12_000) });
 
 export function WikiWorkbenchDialog({
   open,
   onOpenChange,
   initialTab = "query",
-  initialNoteIds,
   onOpenNote,
   onWikiMutated,
 }: WikiWorkbenchDialogProps) {
@@ -110,23 +90,6 @@ export function WikiWorkbenchDialog({
   const [tab, setTab] = useState<TabId>(initialTab);
   const [config, setConfig] = useState<WikiConfig | null>(null);
   const [groups, setGroups] = useState<NoteGroup[]>([]);
-  const [bases, setBases] = useState<KnowledgeBase[]>([]);
-  const [docs, setDocs] = useState<KnowledgeDocument[]>([]);
-  const [notes, setNotes] = useState<NoteSummary[]>([]);
-
-  // Compile state
-  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
-  const [selectedNoteIds, setSelectedNoteIds] = useState<string[]>([]);
-  const [instruction, setInstruction] = useState("");
-  const [compiling, setCompiling] = useState(false);
-  const [compileProgress, setCompileProgress] = useState<{
-    done: number;
-    total: number;
-    /** A long source with more parts to come. */
-    current: WikiSourceProgress | null;
-  } | null>(null);
-  const [compileResult, setCompileResult] = useState<WikiCompileResult | null>(null);
-  const compileAbortRef = useRef<AbortController | null>(null);
 
   // Query state
   const wikiAsk = useWikiAsk();
@@ -140,26 +103,19 @@ export function WikiWorkbenchDialog({
   // Config form state
   const [cfgGroupId, setCfgGroupId] = useState<string>("__auto__");
   const [cfgSchema, setCfgSchema] = useState("");
-  const compileForm = useValidation(compileSchema, { instruction });
   const configForm = useValidation(configSchema, { customSchema: cfgSchema });
   const [savingCfg, setSavingCfg] = useState(false);
 
   const loadBasics = useCallback(async (signal?: AbortSignal) => {
     try {
-      const [cfgRes, grpRes, baseRes, docRes, noteRes] = await Promise.all([
+      const [cfgRes, grpRes] = await Promise.all([
         api.get<WikiConfig>("/wiki/config", { signal }),
         api.get<NoteGroup[]>("/note-groups", { signal }),
-        api.get<KnowledgeBase[]>("/knowledge/bases", { signal }),
-        api.get<KnowledgeDocumentPage>("/knowledge/documents", { signal, params: { limit: 100 } }),
-        api.get<NoteSummary[]>("/notes", { signal, params: { limit: 300, exclude_wiki: true } }),
       ]);
       setConfig(cfgRes.data);
       setCfgGroupId(cfgRes.data.wiki_group_id ?? "__auto__");
       setCfgSchema(cfgRes.data.custom_schema);
       setGroups(grpRes.data);
-      setBases(baseRes.data);
-      setDocs(docRes.data.items.filter((d) => d.status === "ready"));
-      setNotes(noteRes.data);
     } catch (err) {
       if (signal?.aborted) return;
       toast.add({ title: getApiError(err), type: "error" });
@@ -205,15 +161,12 @@ export function WikiWorkbenchDialog({
     setWasOpen(open);
     if (open) {
       setTab(initialTab);
-      if (initialNoteIds?.length) setSelectedNoteIds(initialNoteIds);
-      setCompileResult(null);
     }
   }
   useAbortableLoad(loadBasics, open);
   const loadLint = useCallback((signal: AbortSignal) => runLint(false, signal), [runLint]);
   useAbortableLoad(loadLint, open && initialTab === "lint");
 
-  const refusedSources = compileResult?.progress.filter((s) => s.refused_parts > 0) ?? [];
   const flatGroups = useMemo(() => flattenGroups(groups), [groups]);
 
   const jumpToNote = (noteId: string) => {
@@ -228,86 +181,6 @@ export function WikiWorkbenchDialog({
   const jumpToKb = (docId: string) => {
     onOpenChange(false);
     navigate(`/knowledge/${docId}`);
-  };
-
-  const handleCompile = async () => {
-    let documentIds = selectedDocIds;
-    let noteIds = selectedNoteIds;
-    const total = documentIds.length + noteIds.length;
-    if (!total) return;
-
-    if (!compileForm.validate()) return;
-    const controller = new AbortController();
-    compileAbortRef.current = controller;
-    setCompiling(true);
-    setCompileResult(null);
-    setCompileProgress({ done: 0, total, current: null });
-
-    const mergedNotesMap = new Map<string, WikiCompileResult["notes"][number]>();
-    const sources = new Map<string, WikiSourceProgress>();
-    const skipped = new Set<string>();
-
-    try {
-      // Every request is one step: as many sources as fit, or one part of a long one.
-      while (documentIds.length || noteIds.length) {
-        const { data } = await api.post<WikiCompileResult>(
-          "/wiki/compile",
-          {
-            document_ids: documentIds.slice(0, MAX_SOURCES),
-            note_ids: noteIds.slice(0, MAX_SOURCES),
-            instruction: instruction.trim() || null,
-          },
-          { signal: controller.signal },
-        );
-        documentIds = [...data.pending_document_ids, ...documentIds.slice(MAX_SOURCES)];
-        noteIds = [...data.pending_note_ids, ...noteIds.slice(MAX_SOURCES)];
-        // Whatever ends this run, the next one goes on with the rest.
-        setSelectedDocIds(documentIds);
-        setSelectedNoteIds(noteIds);
-        for (const cn of data.notes) {
-          // A later step without news must not hide what an earlier one did.
-          if (cn.action === "unchanged" && mergedNotesMap.has(cn.note_id)) continue;
-          mergedNotesMap.set(cn.note_id, cn);
-        }
-        for (const source of data.progress) sources.set(source.id, source);
-        for (const title of data.skipped_titles) skipped.add(title);
-        const current = data.progress.find((source) => source.parts_done < source.parts_total);
-        setCompileProgress({
-          done: total - documentIds.length - noteIds.length,
-          total,
-          current: current ?? null,
-        });
-        setCompileResult({
-          ...data,
-          notes: Array.from(mergedNotesMap.values()),
-          progress: Array.from(sources.values()),
-          skipped_titles: Array.from(skipped),
-        });
-        onWikiMutated?.();
-      }
-      toast.add({
-        title: t("wiki.compileSuccess", { count: mergedNotesMap.size }),
-        type: "success",
-      });
-      void loadBasics();
-    } catch (err) {
-      if (controller.signal.aborted) {
-        toast.add({
-          title: t("wiki.compileStopped", { count: mergedNotesMap.size }),
-          type: "info",
-        });
-      } else {
-        toast.add({
-          title: getApiError(err),
-          description: sources.size ? t("wiki.compileResumable") : undefined,
-          type: "error",
-        });
-      }
-    } finally {
-      compileAbortRef.current = null;
-      setCompiling(false);
-      setCompileProgress(null);
-    }
   };
 
   const handleCreateMissing = async (title: string) => {
@@ -345,7 +218,6 @@ export function WikiWorkbenchDialog({
 
   const tabs: Array<{ id: TabId; label: string; icon: typeof Sparkles }> = [
     { id: "query", label: t("wiki.tabQuery"), icon: MessageSquareText },
-    { id: "compile", label: t("wiki.tabCompile"), icon: Sparkles },
     { id: "lint", label: t("wiki.tabLint"), icon: Stethoscope },
     { id: "config", label: t("wiki.tabConfig"), icon: Settings2 },
   ];
@@ -408,188 +280,11 @@ export function WikiWorkbenchDialog({
       </ResponsiveModalHeader>
 
       <ResponsiveModalBody className="space-y-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:max-h-[68dvh] sm:pb-5">
-          {config && !config.has_active_llm && (tab === "compile" || tab === "query") && (
+          {config && !config.has_active_llm && tab === "query" && (
             <NoLlmHint onNavigate={() => onOpenChange(false)} />
           )}
 
-          {/* TAB 1: COMPILE / INGEST */}
-          {tab === "compile" && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                <KnowledgeBaseDocPicker
-                  bases={bases}
-                  docs={docs}
-                  selectedIds={selectedDocIds}
-                  onChange={setSelectedDocIds}
-                />
-                <NoteTreePicker
-                  key={config?.wiki_group_id ?? "no-wiki-group"}
-                  groups={groups}
-                  notes={notes}
-                  wikiGroupId={config?.wiki_group_id ?? null}
-                  selectedIds={selectedNoteIds}
-                  onChange={setSelectedNoteIds}
-                />
-              </div>
-
-              <Field {...compileForm.group("instruction")} className="gap-1.5">
-                <FieldLabel className="text-xs">{t("wiki.compileInstruction")}</FieldLabel>
-                <Input
-                  className="h-9.5 rounded-xl bg-secondary"
-                  placeholder={t("wiki.compileInstructionPlaceholder")}
-                  value={instruction}
-                  onChange={(e) => setInstruction(e.target.value)}
-                  {...compileForm.field("instruction")}
-                />
-                <FieldError {...compileForm.error("instruction")} />
-              </Field>
-
-              {compiling && compileProgress && (
-                <div className="space-y-2 rounded-2xl border border-primary/25 bg-primary/[0.04] p-3.5">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="inline-flex items-center gap-1.5 font-medium text-primary">
-                      <LoaderCircle className="size-3.5 animate-spin" />
-                      {compileProgress.current
-                        ? t("wiki.compilingPart", {
-                            title: compileProgress.current.title,
-                            part: compileProgress.current.parts_done + 1,
-                            parts: compileProgress.current.parts_total,
-                            done: compileProgress.done,
-                            total: compileProgress.total,
-                          })
-                        : compileProgress.total > 1
-                          ? t("wiki.compilingSources", {
-                              done: compileProgress.done,
-                              total: compileProgress.total,
-                            })
-                          : t("wiki.compiling")}
-                    </span>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 rounded-lg px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
-                      onClick={() => compileAbortRef.current?.abort()}
-                    >
-                      <Square className="size-3 fill-current" />
-                      {t("wiki.stopCompile")}
-                    </Button>
-                  </div>
-                  <Progress
-                    value={Math.max(
-                      8,
-                      Math.round(
-                        ((compileProgress.done +
-                          (compileProgress.current
-                            ? compileProgress.current.parts_done /
-                              compileProgress.current.parts_total
-                            : 0)) /
-                          Math.max(1, compileProgress.total)) *
-                          100,
-                      ),
-                    )}
-                    className="h-1.5"
-                  />
-                </div>
-              )}
-
-              <div className="flex justify-end">
-                <Button
-                  className="rounded-xl"
-                  disabled={
-                    compiling ||
-                    !config?.has_active_llm ||
-                    (selectedDocIds.length === 0 && selectedNoteIds.length === 0)
-                  }
-                  onClick={() => void handleCompile()}
-                >
-                  {compiling ? (
-                    <LoaderCircle className="size-4 animate-spin" />
-                  ) : (
-                    <Sparkles className="size-4" />
-                  )}
-                  {compiling ? t("wiki.compiling") : t("wiki.compileAction")}
-                </Button>
-              </div>
-
-              {compileResult && (
-                <div className="space-y-3 rounded-2xl border border-emerald-500/30 bg-emerald-500/[0.05] p-4">
-                  <div className="flex items-start gap-2 text-xs font-medium text-emerald-800 dark:text-emerald-200">
-                    <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
-                    <span>{compileResult.summary}</span>
-                  </div>
-                  {(compileResult.skipped_titles.length > 0 || refusedSources.length > 0) && (
-                    <div className="space-y-1 text-[11.5px] leading-5 text-amber-700 dark:text-amber-300">
-                      {compileResult.skipped_titles.length > 0 && (
-                        <p>
-                          {t("wiki.compileSkipped", {
-                            titles: compileResult.skipped_titles.join("、"),
-                          })}
-                        </p>
-                      )}
-                      {refusedSources.map((source) => (
-                        <p key={source.id}>
-                          {t("wiki.compileRefused", {
-                            title: source.title,
-                            count: source.refused_parts,
-                          })}
-                        </p>
-                      ))}
-                    </div>
-                  )}
-                  <div className="space-y-1.5">
-                    {compileResult.notes.map((cn) => (
-                      <button
-                        key={cn.note_id}
-                        type="button"
-                        onClick={() => jumpToNote(cn.note_id)}
-                        className="flex w-full items-center justify-between gap-2 rounded-xl border border-border/60 bg-background/85 px-3 py-2 text-left text-xs transition-colors hover:border-primary/40"
-                      >
-                        <div className="min-w-0">
-                          <div className="truncate font-semibold text-primary">[[{cn.title}]]</div>
-                          {cn.summary && (
-                            <div className="truncate text-[11px] text-muted-foreground">
-                              {cn.summary}
-                            </div>
-                          )}
-                        </div>
-                        <Badge variant="secondary" className="shrink-0 rounded-md text-[10px]">
-                          {cn.action === "created"
-                            ? t("wiki.compiledCreated")
-                            : cn.action === "updated"
-                              ? t("wiki.compiledUpdated")
-                              : t("wiki.compiledUnchanged")}
-                        </Badge>
-                      </button>
-                    ))}
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {compileResult.index_note_id && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="h-7 rounded-lg text-[11px]"
-                        onClick={() => jumpToNote(compileResult.index_note_id!)}
-                      >
-                        {t("wiki.openIndex")}
-                      </Button>
-                    )}
-                    {compileResult.log_note_id && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="h-7 rounded-lg text-[11px]"
-                        onClick={() => jumpToNote(compileResult.log_note_id!)}
-                      >
-                        {t("wiki.openLog")}
-                      </Button>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* TAB 2: QUERY & FILE BACK */}
+          {/* QUERY & FILE BACK */}
           {tab === "query" && (
             <WikiAskPanel
               autoFocus
@@ -604,7 +299,7 @@ export function WikiWorkbenchDialog({
             />
           )}
 
-          {/* TAB 3: LINT */}
+          {/* LINT */}
           {tab === "lint" && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center gap-2">
@@ -759,17 +454,6 @@ export function WikiWorkbenchDialog({
                             >
                               {doc.title}
                             </button>
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              className="h-7 shrink-0 rounded-lg text-[11px]"
-                              onClick={() => {
-                                setSelectedDocIds([doc.document_id]);
-                                setTab("compile");
-                              }}
-                            >
-                              {t("wiki.sendToCompile")}
-                            </Button>
                           </div>
                         ))}
                       </div>
@@ -800,7 +484,7 @@ export function WikiWorkbenchDialog({
             </div>
           )}
 
-          {/* TAB 4: CONFIG & SCHEMA */}
+          {/* CONFIG & SCHEMA */}
           {tab === "config" && (
             <div className="space-y-4">
               <div className="space-y-1.5">
