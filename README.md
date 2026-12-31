@@ -33,7 +33,7 @@
 - **MCP server**: 27 tools over Streamable HTTP at `/mcp`. Each account can issue several API keys, with separate read and write access for each module. Writes by AI are recorded in the audit log. Deleted content goes to the trash first, and only the web app can delete it permanently.
 - **Multi-tenant, two databases**: Each account's data is isolated. Run on **SQLite** (default) or **PostgreSQL**.
 
-For details, see the [product and technical design](docs/v1-design.md) (in Chinese).
+For details, see the [product and technical design](docs/design.md) (in Chinese).
 
 ## Screenshots
 
@@ -120,7 +120,7 @@ Sign in, issue an API key under **Settings → MCP API Keys**, and add it to you
 
 This is the default Docker Compose address. With `./scripts/dev.sh`, use `http://127.0.0.1:28419/mcp`. For a public site, use your own domain.
 
-The scopes are `wiki`, `notes`, `todos`, `tasks`, `knowledge`, `memories`, `friends` and `account`, each with `:read` and `:write`. Clients only see the tools their key can use. The design document (in Chinese) has the [list of tools](docs/v1-design.md#6-mcp-接口设计mcp-streamable-http) and [examples for plans](docs/v1-design.md#611-计划与待办).
+The scopes are `wiki`, `notes`, `todos`, `tasks`, `knowledge`, `memories`, `friends` and `account`, each with `:read` and `:write`. Clients only see the tools their key can use. The design document (in Chinese) has the [list of tools](docs/design.md#6-mcp-接口设计mcp-streamable-http) and [examples for plans](docs/design.md#611-计划与待办).
 
 ## User guide
 

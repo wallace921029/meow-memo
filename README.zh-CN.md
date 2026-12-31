@@ -33,7 +33,7 @@
 - **MCP 接口**：通过 Streamable HTTP `/mcp` 提供 27 个工具。每个账户可签发多把 API Key，并按模块分别授予读、写权限。AI 的写操作会记入审计日志，删除的内容先进回收站，彻底删除只能在网页端操作。
 - **多租户与双数据库**：每个账户的数据相互隔离，数据库可选 **SQLite**（默认）或 **PostgreSQL**。
 
-详细设计见 [产品与技术设计文档](docs/v1-design.md)。
+详细设计见 [产品与技术设计文档](docs/design.md)。
 
 ## 界面截图
 
@@ -120,7 +120,7 @@ Docker Compose 只提供 HTTP，端口用 `WEB_PORT` 修改。对外提供服务
 
 以上是 Docker Compose 的默认地址。使用 `./scripts/dev.sh` 时改为 `http://127.0.0.1:28419/mcp`，对外部署时改为自己的域名。
 
-权限分为 `wiki`、`notes`、`todos`、`tasks`、`knowledge`、`memories`、`friends`、`account`，各有 `:read` 和 `:write`，客户端只会看到 Key 有权使用的工具。工具清单见[设计文档第 6 节](docs/v1-design.md#6-mcp-接口设计mcp-streamable-http)，计划相关的调用示例见 [MCP 计划操作](docs/v1-design.md#611-计划与待办)。
+权限分为 `wiki`、`notes`、`todos`、`tasks`、`knowledge`、`memories`、`friends`、`account`，各有 `:read` 和 `:write`，客户端只会看到 Key 有权使用的工具。工具清单见[设计文档第 6 节](docs/design.md#6-mcp-接口设计mcp-streamable-http)，计划相关的调用示例见 [MCP 计划操作](docs/design.md#611-计划与待办)。
 
 ## 使用说明
 

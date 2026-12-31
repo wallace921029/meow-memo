@@ -1,10 +1,10 @@
-# Meow Memo v1 产品与技术设计方案
+# Meow Memo 产品与技术设计方案
 
 > 面向人类与 AI Agent 协同使用的多租户笔记与分层记忆系统。
 
 ---
 
-## 1. 产品定位与 v1 目标
+## 1. 产品定位与目标
 
 **Meow Memo** 由三大核心模块（另有待办与计划）和一套面向 AI Agent 的 MCP 接口组成：
 
@@ -13,14 +13,14 @@
 3. **知识库（Library）**：收集来的外部资料，只读，用来搜索、引用和查证。与笔记（自己写的）、记忆（提炼出的事实）分工。
 4. **MCP 接口（Streamable HTTP）**：提供标准 MCP Tools & Resources，使外部 AI Agent（如 Claude Desktop、Cursor、Windsurf、自定义 Agent）能在细粒度权限与审计保护下安全读写用户的笔记、记忆与知识库。
 
-### v1 核心架构特性
+### 核心架构特性
 
 - **多租户隔离**：账号级多租户（`1 Account = 1 Tenant`），所有业务表严格按 `tenant_id`（即 `user_id`）隔离。
 - **双数据库可切换**：通过环境变量 `DATABASE_URL` 自由切换 **SQLite**（默认轻量开箱）与 **PostgreSQL**（生产扩展）。SQLite 由应用启动时自动建表和升级，PostgreSQL 只由 Alembic 迁移，版本不符时应用拒绝启动。
 - **渐进式语义检索**：允许每个账户添加 Embedding 模型（OpenRouter、阿里云百炼或自定义的 OpenAI 兼容接口），配置后自动启用语义/混合检索；未配置或外部接口异常时无感降级为纯文本关键词检索。
 - **AI 操作安全可控**：多把精细权限 MCP API Key、写操作标注来源、全量 MCP 审计日志、删除一律进入回收站软删除。
 
-### v1 明确非目标（Non-Goals）
+### 明确非目标（Non-Goals）
 
 - 不包含团队/组织协作、成员邀请与复杂 RBAC 权限。
 - 后端 v1 不内置 LLM 自动定时总结任务（记忆提炼由用户手动或外部 AI Agent 通过 MCP 工具触发）。
@@ -342,7 +342,7 @@ meow-memo/
 │   ├── pages/                   # Login, Notes, Memories, Trash, Settings
 │   └── router/                  # 受保护路由与页面注册
 └── docs/
-    └── v1-design.md             # 本文档
+    └── design.md                # 本文档
 ```
 
 ---
